@@ -1,0 +1,96 @@
+// Package config loads backend configuration from the environment with
+// defaults and startup validation.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// Config carries every tunable the backend reads at startup.
+type Config struct {
+	HTTPAddr           string
+	DatabaseURL        string
+	RedisURL           string
+	GitHubClientID     string
+	GitHubClientSecret string
+	AuthCallbackURL    string
+	StateTTL           time.Duration
+	SessionDays        int
+	CookieSecure       bool
+	GitHubAuthorizeURL string
+	GitHubTokenURL     string
+	GitHubAPIURL       string
+	LogLevel           string
+}
+
+// Load reads the environment through getenv and validates the result.
+func Load(getenv func(string) string) (Config, error) {
+	cfg := Config{
+		HTTPAddr:           value(getenv, "HTTP_ADDR", ":8080"),
+		DatabaseURL:        getenv("DATABASE_URL"),
+		RedisURL:           getenv("REDIS_URL"),
+		GitHubClientID:     getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret: getenv("GITHUB_CLIENT_SECRET"),
+		AuthCallbackURL:    getenv("AUTH_CALLBACK_URL"),
+		GitHubAuthorizeURL: value(getenv, "GITHUB_AUTHORIZE_URL", "https://github.com/login/oauth/authorize"),
+		GitHubTokenURL:     value(getenv, "GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
+		GitHubAPIURL:       value(getenv, "GITHUB_API_URL", "https://api.github.com"),
+		LogLevel:           value(getenv, "LOG_LEVEL", "info"),
+	}
+
+	seconds, err := integer(getenv, "AUTH_STATE_TTL_SECONDS", 600)
+	if err != nil {
+		return Config{}, err
+	}
+	if seconds <= 0 {
+		return Config{}, errors.New("AUTH_STATE_TTL_SECONDS must be positive")
+	}
+	cfg.StateTTL = time.Duration(seconds) * time.Second
+
+	days, err := integer(getenv, "AUTH_SESSION_TTL_DAYS", 30)
+	if err != nil {
+		return Config{}, err
+	}
+	if days < 1 {
+		days = 1
+	}
+	cfg.SessionDays = days
+
+	if raw := getenv("AUTH_COOKIE_SECURE"); raw != "" {
+		secure, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("AUTH_COOKIE_SECURE: %w", err)
+		}
+		cfg.CookieSecure = secure
+	}
+
+	if cfg.DatabaseURL == "" {
+		return Config{}, errors.New("DATABASE_URL is required")
+	}
+	if cfg.RedisURL == "" {
+		return Config{}, errors.New("REDIS_URL is required")
+	}
+	return cfg, nil
+}
+
+func value(getenv func(string) string, key, fallback string) string {
+	if raw := getenv(key); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func integer(getenv func(string) string, key string, fallback int) (int, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return parsed, nil
+}
