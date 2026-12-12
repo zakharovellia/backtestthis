@@ -79,7 +79,7 @@ func (h *Handlers) Callback(w http.ResponseWriter, r *http.Request) {
 // Me answers with the current session's user.
 func (h *Handlers) Me(w http.ResponseWriter, r *http.Request) {
 	actor, ok := ActorFromContext(r.Context())
-	if !ok || actor.User == nil {
+	if !ok {
 		unauthorized(w)
 		return
 	}
@@ -135,7 +135,7 @@ func (h *Handlers) UpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, ok := ActorFromContext(r.Context())
-	if !ok || actor.User == nil {
+	if !ok {
 		forbidden(w)
 		return
 	}

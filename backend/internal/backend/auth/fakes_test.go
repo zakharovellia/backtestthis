@@ -103,7 +103,7 @@ func (f *fakeStore) CreateSession(_ context.Context, session auth.Session) error
 	return nil
 }
 
-func (f *fakeStore) SessionUser(_ context.Context, tokenHash string) (auth.Session, auth.User, error) {
+func (f *fakeStore) SessionUser(ctx context.Context, tokenHash string) (auth.Session, auth.User, error) {
 	if f.sessionErr != nil {
 		return auth.Session{}, auth.User{}, f.sessionErr
 	}
@@ -111,7 +111,7 @@ func (f *fakeStore) SessionUser(_ context.Context, tokenHash string) (auth.Sessi
 	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(time.Now()) {
 		return auth.Session{}, auth.User{}, auth.ErrNotFound
 	}
-	u, err := f.GetUser(context.Background(), sess.UserID)
+	u, err := f.GetUser(ctx, sess.UserID)
 	if err != nil {
 		return auth.Session{}, auth.User{}, err
 	}
