@@ -47,11 +47,12 @@ e2e_apply_migrations() {
   done
 }
 
-# e2e_build builds the backend and the GitHub OAuth stub into backend/bin/.
+# e2e_build builds the backend, the GitHub OAuth stub, and the provider
+# stub into backend/bin/.
 e2e_build() {
   mkdir -p "$E2E_BIN_DIR"
   docker run --rm -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build -w /w/backend \
-    golang:1.27-alpine sh -c "CGO_ENABLED=0 go build -o bin/backend ./cmd/backend && CGO_ENABLED=0 go build -o bin/githubstub ./scripts/githubstub"
+    golang:1.27-alpine sh -c "CGO_ENABLED=0 go build -o bin/backend ./cmd/backend && CGO_ENABLED=0 go build -o bin/githubstub ./scripts/githubstub && CGO_ENABLED=0 go build -o bin/providerstub ./scripts/providerstub"
 }
 
 # e2e_run_backend starts the backend container on the host network. Extra

@@ -13,7 +13,8 @@ e2e_build
 e2e_run_backend \
   -e HTTP_ADDR=":$E2E_BACKEND_PORT" \
   -e DATABASE_URL="postgres://postgres:pass@localhost:$E2E_PG_PORT/postgres" \
-  -e REDIS_URL="redis://localhost:$E2E_REDIS_PORT/0"
+  -e REDIS_URL="redis://localhost:$E2E_REDIS_PORT/0" \
+  -e PROVIDER_SECRETS_KEY="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 sql() { docker exec -i "$E2E_PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -qtA -c "$1"; }
 

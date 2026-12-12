@@ -20,6 +20,7 @@ e2e_run_backend \
   -e HTTP_ADDR=":$E2E_BACKEND_PORT" \
   -e DATABASE_URL="postgres://postgres:pass@localhost:$E2E_PG_PORT/postgres" \
   -e REDIS_URL="redis://localhost:$E2E_REDIS_PORT/0" \
+  -e PROVIDER_SECRETS_KEY="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" \
   -e GITHUB_CLIENT_ID=test-id \
   -e GITHUB_CLIENT_SECRET=test-secret \
   -e GITHUB_AUTHORIZE_URL="http://localhost:$STUB_PORT/login/oauth/authorize" \
