@@ -46,6 +46,7 @@ func (h *Handlers) FetchNotes(w http.ResponseWriter, r *http.Request) {
 	filter := Filter{}
 	var err error
 	if filter.DateFrom, filter.DateTo, err = dateRange(query); err != nil {
+		h.fail(w, err)
 		return
 	}
 	if raw := query.Get("symbol"); raw != "" {
