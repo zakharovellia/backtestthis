@@ -53,7 +53,7 @@ func (s *Service) Jobs(ctx context.Context) ([]Job, error) {
 // computed from the schedule.
 func (s *Service) CreateJob(ctx context.Context, in CreateInput) (Job, error) {
 	job := in.job()
-	if err := job.validateAndCompute(time.Now().UTC()); err != nil {
+	if err := job.validateAndCompute(time.Now().UTC(), true); err != nil {
 		return Job{}, err
 	}
 	return s.store.InsertJob(ctx, job)
@@ -88,6 +88,7 @@ func (s *Service) UpdateJob(ctx context.Context, id uuid.UUID, expectedUpdatedAt
 	case KindOnce:
 		setOptional(in.RunAt, &job.RunAt)
 	}
+	setRunAt := in.RunAt.Provided() && !in.RunAt.IsNull()
 	if v, ok := valueIfSet(in.OverlapPolicy); ok {
 		job.OverlapPolicy = v
 	}
@@ -100,7 +101,7 @@ func (s *Service) UpdateJob(ctx context.Context, id uuid.UUID, expectedUpdatedAt
 	if v, ok := valueIfSet(in.Enabled); ok {
 		job.Enabled = v
 	}
-	if err := job.validateAndCompute(time.Now().UTC()); err != nil {
+	if err := job.validateAndCompute(time.Now().UTC(), setRunAt); err != nil {
 		return Job{}, err
 	}
 	return s.store.UpdateJob(ctx, job, expectedUpdatedAt)
@@ -158,7 +159,7 @@ func (s *Service) SeedSystemJobs(ctx context.Context) error {
 			seconds := t.systemSchedule.IntervalSeconds
 			job.IntervalSeconds = &seconds
 		}
-		if err := job.validateAndCompute(now); err != nil {
+		if err := job.validateAndCompute(now, true); err != nil {
 			return fmt.Errorf("seed %s: %w", t.Code, err)
 		}
 		jobs = append(jobs, job)
@@ -167,8 +168,11 @@ func (s *Service) SeedSystemJobs(ctx context.Context) error {
 }
 
 // validateAndCompute checks the job against its registry type, fills the
-// type-pinned limits and defaults, and computes next_run_at.
-func (j *Job) validateAndCompute(now time.Time) error {
+// type-pinned limits, and computes next_run_at. The once schedule demands a
+// future run_at only when setRunAt says a run_at is being set: the spec pins
+// the future constraint to creation, so stored past run_at values keep
+// expired once jobs editable.
+func (j *Job) validateAndCompute(now time.Time, setRunAt bool) error {
 	if n := utf8.RuneCountInString(j.Name); n < 1 || n > 120 {
 		return &ValidationError{"Имя задания должно быть от 1 до 120 символов после обрезки пробелов"}
 	}
@@ -209,7 +213,7 @@ func (j *Job) validateAndCompute(now time.Time) error {
 		if j.RunAt == nil {
 			return &ValidationError{"Не указано время запуска run_at"}
 		}
-		if !j.RunAt.After(now) {
+		if setRunAt && !j.RunAt.After(now) {
 			return &ValidationError{"Время запуска run_at должно быть в будущем"}
 		}
 	default:
@@ -218,13 +222,13 @@ func (j *Job) validateAndCompute(now time.Time) error {
 	j.TimeoutSeconds = t.TimeoutSeconds
 	j.MaxAttempts = t.MaxAttempts
 	if j.OverlapPolicy == "" {
-		j.OverlapPolicy = PolicyForbid
+		return &ValidationError{"Не указана политика пересечения запусков"}
 	}
 	if j.OverlapPolicy != PolicyForbid && j.OverlapPolicy != PolicyAllow {
 		return &ValidationError{"Неизвестная политика пересечения запусков: " + j.OverlapPolicy}
 	}
 	if j.MisfirePolicy == "" {
-		j.MisfirePolicy = t.DefaultMisfirePolicy
+		return &ValidationError{"Не указана политика пропуска запусков"}
 	}
 	if j.MisfirePolicy != MisfireSkip && j.MisfirePolicy != MisfireRunOnce {
 		return &ValidationError{"Неизвестная политика пропуска запусков: " + j.MisfirePolicy}

@@ -192,6 +192,9 @@ func (in CreateInput) job() Job {
 	if v, ok := valueIfSet(in.OverlapPolicy); ok {
 		job.OverlapPolicy = v
 	}
+	if t, ok := JobTypeByCode(in.JobType); ok {
+		job.MisfirePolicy = t.DefaultMisfirePolicy
+	}
 	if v, ok := valueIfSet(in.MisfirePolicy); ok {
 		job.MisfirePolicy = v
 	}

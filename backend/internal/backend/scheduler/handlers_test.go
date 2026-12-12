@@ -237,19 +237,32 @@ func TestSchedulerRoutesNeedJSONContentType(t *testing.T) {
 	assertStatus(t, rec, http.StatusUnsupportedMediaType)
 }
 
+// typeView mirrors the API's job type shape with its own JSON tags, so a
+// wrong field name or type cannot pass by matching the production struct.
+type typeView struct {
+	Code               string          `json:"code"`
+	Title              string          `json:"title"`
+	Description        string          `json:"description"`
+	ParamsSchema       string          `json:"params_schema"`
+	DefaultParams      json.RawMessage `json:"default_params"`
+	MinIntervalSeconds int             `json:"min_interval_seconds"`
+	TimeoutSeconds     int             `json:"timeout_seconds"`
+	MaxAttempts        int             `json:"max_attempts"`
+}
+
 func TestFetchJobTypes(t *testing.T) {
 	handler := newSchedulerServer(newFakeStore())
 	rec := doRequest(t, handler, http.MethodGet, "/api/FetchJobTypes", withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 
 	var body struct {
-		Types []scheduler.TypeView `json:"types"`
+		Types []typeView `json:"types"`
 	}
 	decodeBody(t, rec, &body)
 	if len(body.Types) != 5 {
 		t.Fatalf("types %d, want 5", len(body.Types))
 	}
-	byCode := map[string]scheduler.TypeView{}
+	byCode := map[string]typeView{}
 	for _, typ := range body.Types {
 		byCode[typ.Code] = typ
 	}
@@ -618,6 +631,42 @@ func TestUpdateJobNullClearsCronTimezone(t *testing.T) {
 	}
 }
 
+func TestUpdateJobExpiredOnceStaysEditable(t *testing.T) {
+	store := newFakeStore()
+	handler := newSchedulerServer(store)
+	past := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	job := seedJob(store, scheduler.Job{
+		Name: "expired", JobType: "quotes.freshness.moex", ScheduleKind: scheduler.KindOnce,
+		Enabled: true, OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: 300, MaxAttempts: 3, RunAt: &past, Params: json.RawMessage(`{}`),
+	})
+
+	rec := doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"name":"expired-2"}`, job.ID, job.UpdatedAt.Format(time.RFC3339)),
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+
+	rec = doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"run_at":%q}`, job.ID, job.UpdatedAt.Format(time.RFC3339), past.Format(time.RFC3339)),
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusUnprocessableEntity)
+	assertDetail(t, rec, "Время запуска run_at должно быть в будущем")
+
+	rec = doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"run_at":%q}`, job.ID, job.UpdatedAt.Format(time.RFC3339), future.Format(time.RFC3339)),
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	var updated jobView
+	decodeBody(t, rec, &updated)
+	if updated.RunAt == nil || *updated.RunAt != future.Format(time.RFC3339) {
+		t.Errorf("run_at %v, want %s", updated.RunAt, future.Format(time.RFC3339))
+	}
+	if updated.NextRunAt == nil || *updated.NextRunAt != future.Format(time.RFC3339) {
+		t.Errorf("next_run_at %v, want %s", updated.NextRunAt, future.Format(time.RFC3339))
+	}
+}
+
 func TestUpdateJobUnknownID(t *testing.T) {
 	handler := newSchedulerServer(newFakeStore())
 	rec := doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
@@ -893,6 +942,12 @@ func TestFetchJobRunsPaginationFiltersAndSorting(t *testing.T) {
 	decodeBody(t, rec, &page)
 	if page.Total != 3 {
 		t.Errorf("pending filter total %d, want 3", page.Total)
+	}
+
+	rec = doRequest(t, handler, http.MethodGet, "/api/FetchJobRuns?job_id="+job.ID.String()+"&offset=10", withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"runs":[],"total":3}` {
+		t.Errorf("offset past the end body %q, want runs [] with total 3", got)
 	}
 
 	for _, bad := range []string{
