@@ -170,6 +170,8 @@ type UpdateInput struct {
 }
 
 // job projects a create body onto a Job with defaults for absent fields.
+// Only the schedule fields of the requested kind apply; the rest are
+// ignored, matching the update semantics.
 func (in CreateInput) job() Job {
 	job := Job{
 		Name:          strings.TrimSpace(in.Name),
@@ -178,10 +180,15 @@ func (in CreateInput) job() Job {
 		Enabled:       true,
 		OverlapPolicy: PolicyForbid,
 	}
-	setOptional(in.CronExpr, &job.CronExpr)
-	setOptional(in.Timezone, &job.Timezone)
-	setOptional(in.IntervalSeconds, &job.IntervalSeconds)
-	setOptional(in.RunAt, &job.RunAt)
+	switch in.ScheduleKind {
+	case KindCron:
+		setOptional(in.CronExpr, &job.CronExpr)
+		setOptional(in.Timezone, &job.Timezone)
+	case KindInterval:
+		setOptional(in.IntervalSeconds, &job.IntervalSeconds)
+	case KindOnce:
+		setOptional(in.RunAt, &job.RunAt)
+	}
 	if v, ok := valueIfSet(in.OverlapPolicy); ok {
 		job.OverlapPolicy = v
 	}

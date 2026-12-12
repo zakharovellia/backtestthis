@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 )
 
@@ -136,7 +135,8 @@ func decodeParams[T any](raw json.RawMessage) (T, error) {
 }
 
 // validateEmptyParams validates params for the types that take none: the
-// value must be a JSON object, so every field in it is unknown.
+// value must be a JSON object, and the typed struct behind decodeParams
+// rejects every field it does not declare.
 func validateEmptyParams(raw json.RawMessage) error {
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errors.New("params должен быть JSON-объектом")
@@ -146,7 +146,7 @@ func validateEmptyParams(raw json.RawMessage) error {
 		return errors.New("params должен быть JSON-объектом")
 	}
 	if _, err := decodeParams[struct{}](raw); err != nil {
-		return fmt.Errorf("недопустимое поле в params: %v", err)
+		return errors.New("тип задания не принимает параметров")
 	}
 	return nil
 }

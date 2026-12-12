@@ -74,7 +74,7 @@ func newUnconfiguredOAuth() *auth.OAuth {
 }
 
 func newTestServer(store *fakeStore, state *fakeState, oauth *auth.OAuth) http.Handler {
-	return server.New(auth.NewService(store, state, oauth, testConfig()))
+	return server.New(server.Deps{Auth: auth.NewService(store, state, oauth, testConfig())})
 }
 
 func doRequest(t *testing.T, handler http.Handler, method, target string, opts ...func(*http.Request)) *httptest.ResponseRecorder {
@@ -321,7 +321,7 @@ func TestLoginDerivesCallbackFromHeaders(t *testing.T) {
 	state := newFakeState()
 	oauth := newTestOAuth(t, http.StatusOK)
 	svc := auth.NewService(store, state, oauth, auth.ServiceConfig{StateTTL: time.Minute, SessionDays: 30})
-	handler := server.New(svc)
+	handler := server.New(server.Deps{Auth: svc})
 	rec := doRequest(t, handler, http.MethodGet, "http://dashboard.example/api/AuthLogin?provider=github",
 		func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https, http") })
 	assertStatus(t, rec, http.StatusFound)

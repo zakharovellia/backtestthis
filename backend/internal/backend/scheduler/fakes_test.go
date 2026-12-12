@@ -25,10 +25,10 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{now: func() time.Time { return time.Now().UTC().Truncate(time.Second) }}
 }
 
-// setNow installs a clock that advances by one second per call, so runs
-// get distinct created_at values.
+// setClock installs a second-precision clock that advances by one second
+// per call, so successive writes get distinct timestamps.
 func (f *fakeStore) setClock(start time.Time) {
-	current := start
+	current := start.Truncate(time.Second)
 	f.now = func() time.Time {
 		current = current.Add(time.Second)
 		return current

@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
 	"github.com/zakharovellia/backtestthis/backend/internal/config"
 	"github.com/zakharovellia/backtestthis/backend/internal/httpsrv"
@@ -75,7 +77,12 @@ func run() error {
 			CallbackURL:  cfg.AuthCallbackURL,
 		},
 	)
-	srv := httpsrv.New(cfg.HTTPAddr, server.New(svc))
+	schedulerSvc := scheduler.NewService(scheduler.NewPgStore(pool))
+	if err := schedulerSvc.SeedSystemJobs(ctx); err != nil {
+		return fmt.Errorf("seed system jobs: %w", err)
+	}
+
+	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{Auth: svc, Scheduler: schedulerSvc}))
 
 	serveErr := make(chan error, 1)
 	go func() {
