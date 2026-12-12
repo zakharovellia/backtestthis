@@ -30,8 +30,9 @@ func newTestStore(t *testing.T) *PgStore {
 		t.Skipf("cannot connect to TEST_DATABASE_URL: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	// CASCADE reaches the workspace tables that reference users.
 	if _, err := pool.Exec(ctx,
-		`TRUNCATE sessions, users, service_tokens`); err != nil {
+		`TRUNCATE sessions, users, service_tokens CASCADE`); err != nil {
 		t.Skipf("schema backtestthis is missing (apply 001_auth.sql): %v", err)
 	}
 	return NewPgStore(pool)
