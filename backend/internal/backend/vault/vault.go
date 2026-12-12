@@ -48,12 +48,9 @@ func NewFromBase64(raw string) (*Vault, error) {
 // separately from the ciphertext; the GCM tag travels inside the
 // ciphertext, exactly as the streamer expects.
 func (v *Vault) Seal(connectionID uuid.UUID, fieldKey, plaintext string) (nonce, ciphertext []byte, keyVersion int16) {
+	// crypto/rand.Read never returns an error and always fills the slice.
 	nonce = make([]byte, v.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		// crypto/rand never fails on the platforms backend runs on; a
-		// failure here must not produce a reusable nonce.
-		panic("vault: " + err.Error())
-	}
+	_, _ = rand.Read(nonce)
 	ciphertext = v.aead.Seal(nil, nonce, []byte(plaintext), aad(connectionID, fieldKey))
 	return nonce, ciphertext, v.keyVersion
 }

@@ -704,15 +704,9 @@ func deactivateMissing(ctx context.Context, tx pgx.Tx, providerCode string, fetc
 	return deactivated, nil
 }
 
-// mustJSON marshals the settings map; the map always round-trips.
+// mustJSON marshals the settings map, which always round-trips.
 func mustJSON(settings map[string]string) []byte {
-	if len(settings) == 0 {
-		return []byte("{}")
-	}
-	raw, err := json.Marshal(settings)
-	if err != nil {
-		panic("providers: settings marshal: " + err.Error())
-	}
+	raw, _ := json.Marshal(settings)
 	return raw
 }
 
