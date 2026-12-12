@@ -1,0 +1,425 @@
+// Экран результатов батча: сводка по всем инструментам, средняя кривая капитала
+// и объединённая таблица сделок. Данные — существующие эндпоинты бэктеста:
+// /api/FetchBacktestRuns для списка прогонов батча и /api/FetchBacktestResult
+// по каждому завершённому прогону (с ограничением параллелизма на клиенте).
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { fetchBacktestResult, type BacktestResult, type BacktestRunSummary } from '@/api/backtest'
+import { apiErrorMessage } from '@/api/client'
+import { useI18n } from '@/i18n/I18nContext'
+import type { TranslationKey } from '@/i18n/translations'
+import { EquityChart } from './BacktestCharts'
+import {
+  formatBars,
+  formatNumber,
+  formatPercent,
+  formatPrice,
+  formatRatio,
+  formatSignedNumber,
+  formatUtcTime,
+} from './backtestFormat'
+import {
+  EMPTY_BATCH_FILTER,
+  aggregateEquity,
+  batchSummary,
+  batchSymbols,
+  batchTrades,
+  filterBatchTrades,
+  mapLimit,
+  sortBatchTrades,
+  type BatchRunEntry,
+  type BatchSortKey,
+  type BatchTrade,
+  type BatchTradeFilter,
+} from './batchResult'
+import { BatchTradeDrill } from './BatchTradeDrill'
+
+/** Сколько результатов инструментов тянем одновременно. */
+const LOAD_CONCURRENCY = 6
+/** Пока батч не досчитан, обновляем список прогонов с этим интервалом. */
+const REFRESH_MS = 4000
+/** Сколько строк таблицы рисуем: на батче из 40 инструментов сделок тысячи. */
+const RENDER_LIMIT = 500
+
+const SORT_LABELS: Record<BatchSortKey, TranslationKey> = {
+  entryTime: 'bt.table.entry',
+  exitTime: 'bt.table.exit',
+  symbol: 'bt.table.symbol',
+  pnlPct: 'bt.table.pnl',
+  pnlAbs: 'bt.table.pnlAbs',
+  bars: 'bt.table.bars',
+}
+
+const SIDE_FILTERS: Array<{ id: BatchTradeFilter['side']; labelKey: TranslationKey }> = [
+  { id: 'all', labelKey: 'bt.filter.all' },
+  { id: 'long', labelKey: 'bt.filter.long' },
+  { id: 'short', labelKey: 'bt.filter.short' },
+]
+
+const RESULT_FILTERS: Array<{ id: BatchTradeFilter['result']; labelKey: TranslationKey }> = [
+  { id: 'all', labelKey: 'bt.filter.all' },
+  { id: 'win', labelKey: 'bt.filter.win' },
+  { id: 'loss', labelKey: 'bt.filter.loss' },
+]
+
+interface LoadedResult {
+  result: BacktestResult | null
+  error: string | null
+}
+
+interface BatchResultsDashboardProps {
+  runs: BacktestRunSummary[]
+  /** Результат открытого прогона, если уже загружен: повторно не запрашиваем. */
+  seed: BacktestResult | null
+  refreshRuns: () => Promise<void>
+}
+
+/** Прогоны батча в порядке запуска (batch_ordinal), затем по инструменту. */
+function orderedRuns(runs: BacktestRunSummary[]): BacktestRunSummary[] {
+  return runs.slice().sort((a, b) => {
+    const left = a.batchOrdinal ?? Number.MAX_SAFE_INTEGER
+    const right = b.batchOrdinal ?? Number.MAX_SAFE_INTEGER
+    if (left !== right) return left - right
+    return a.symbol.localeCompare(b.symbol)
+  })
+}
+
+export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsDashboardProps) {
+  const { t, locale } = useI18n()
+  const [loaded, setLoaded] = useState<Record<string, LoadedResult>>(() =>
+    seed ? { [seed.run.runId]: { result: seed, error: null } } : {},
+  )
+  const [filter, setFilter] = useState<BatchTradeFilter>(EMPTY_BATCH_FILTER)
+  const [sortKey, setSortKey] = useState<BatchSortKey>('entryTime')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  const [drill, setDrill] = useState<BatchTrade | null>(null)
+  const inFlight = useRef(new Set<string>())
+  // Флаг жизни компонента, а не текущего эффекта: результаты, полученные
+  // во время смены seed/doneRuns, нельзя выбрасывать — иначе прогоны навсегда
+  // остаются в inFlight и экран висит со спиннером.
+  const mountedRef = useRef(true)
+
+  const batchRuns = useMemo(() => orderedRuns(runs), [runs])
+  const entries = useMemo<BatchRunEntry[]>(
+    () =>
+      batchRuns.map((run) => ({
+        run,
+        result: loaded[run.runId]?.result ?? null,
+        error: loaded[run.runId]?.error ?? null,
+      })),
+    [batchRuns, loaded],
+  )
+  const doneRuns = useMemo(() => batchRuns.filter((run) => run.status === 'done'), [batchRuns])
+  const pendingCount = batchRuns.filter(
+    (run) => run.status === 'pending' || run.status === 'running',
+  ).length
+
+  useEffect(() => {
+    if (!seed) return
+    setLoaded((current) =>
+      current[seed.run.runId]
+        ? current
+        : { ...current, [seed.run.runId]: { result: seed, error: null } },
+    )
+  }, [seed])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const missing = doneRuns.filter((run) => !loaded[run.runId] && !inFlight.current.has(run.runId))
+    if (!missing.length) return
+    for (const run of missing) inFlight.current.add(run.runId)
+    mapLimit(missing, LOAD_CONCURRENCY, async (run) => {
+      try {
+        return { runId: run.runId, result: await fetchBacktestResult(run.runId), error: null }
+      } catch (error) {
+        return { runId: run.runId, result: null, error: apiErrorMessage(error) }
+      }
+    })
+      .then((outcomes) => {
+        if (!mountedRef.current) return
+        setLoaded((current) => {
+          const next = { ...current }
+          for (const outcome of outcomes) {
+            next[outcome.runId] = { result: outcome.result, error: outcome.error }
+          }
+          return next
+        })
+      })
+      .finally(() => {
+        // Снимаем отметки в любом случае: пока запросы летели, эффект мог
+        // перезапуститься, и новые прогоны не должны ждать эти вечно.
+        for (const run of missing) inFlight.current.delete(run.runId)
+      })
+  }, [doneRuns, loaded])
+
+  useEffect(() => {
+    if (!pendingCount) return
+    const timer = window.setInterval(() => {
+      void refreshRuns()
+    }, REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [pendingCount, refreshRuns])
+
+  const equity = useMemo(() => aggregateEquity(entries), [entries])
+  const summary = useMemo(() => batchSummary(entries, equity), [entries, equity])
+  const allTrades = useMemo(() => batchTrades(entries), [entries])
+  const symbols = useMemo(() => batchSymbols(entries), [entries])
+  const visibleTrades = useMemo(
+    () => sortBatchTrades(filterBatchTrades(allTrades, filter), sortKey, sortDir),
+    [allTrades, filter, sortKey, sortDir],
+  )
+  const failed = entries.filter((entry) => entry.error)
+  const loadingResults = doneRuns.some((run) => !loaded[run.runId])
+
+  const toggleSort = (key: BatchSortKey) => {
+    if (sortKey === key) {
+      setSortDir((current) => (current === 'asc' ? 'desc' : 'asc'))
+      return
+    }
+    setSortKey(key)
+    setSortDir(key === 'entryTime' || key === 'exitTime' ? 'desc' : 'asc')
+  }
+
+  const sortLabel = (key: BatchSortKey): string => {
+    const label = t(SORT_LABELS[key])
+    if (sortKey !== key) return label
+    return `${label} ${sortDir === 'asc' ? '▲' : '▼'}`
+  }
+
+  const tone = (value: number | null) => (value === null ? 'v' : value >= 0 ? 'v pos' : 'v neg')
+  const kpi = (code: string) => t(`bt.kpi.${code}` as TranslationKey)
+
+  if (drill) return <BatchTradeDrill trade={drill} onBack={() => setDrill(null)} />
+
+  return (
+    <section className="bt-results bt-batch">
+      <header className="bt-results-head glass">
+        <div className="bt-results-title">
+          <b>{t('bt.batch.title')}</b>
+          <small>
+            {batchRuns[0]?.strategyName || batchRuns[0]?.versionHash.slice(0, 12)} ·{' '}
+            {t('bt.batch.status', {
+              done: summary.doneCount,
+              pending: summary.pendingCount,
+              failed: summary.failedCount,
+              total: summary.instrumentCount,
+            })}
+          </small>
+        </div>
+        <div className="bt-results-actions">
+          {loadingResults ? <span className="bt-spinner" aria-hidden="true" /> : null}
+        </div>
+      </header>
+
+      <div className="bt-kpis">
+        <div className="glass bt-kpi">
+          <small>{t('bt.batch.instruments')}</small>
+          <div className="v">{formatNumber(summary.instrumentCount, locale, 0)}</div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{t('bt.batch.totalPnl')}</small>
+          <div className={tone(summary.totalPnl)}>
+            {summary.totalPnl === null ? '—' : formatSignedNumber(summary.totalPnl, locale, 0)}
+          </div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{t('bt.batch.avgReturn')}</small>
+          <div className={tone(summary.avgReturnPct)}>
+            {formatPercent(summary.avgReturnPct, locale, 2)}
+          </div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{kpi('TRADE_COUNT')}</small>
+          <div className="v">
+            {summary.totalTrades === null ? '—' : formatNumber(summary.totalTrades, locale, 0)}
+          </div>
+          <div className="s">
+            {t('bt.kpi.longShort', {
+              longs: formatNumber(summary.longCount, locale, 0),
+              shorts: formatNumber(summary.shortCount, locale, 0),
+            })}
+          </div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{kpi('WIN_RATE')}</small>
+          <div className="v">{formatPercent(summary.winRate, locale, 1, false)}</div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{kpi('PROFIT_FACTOR')}</small>
+          <div className="v">{formatRatio(summary.profitFactor, 2)}</div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{kpi('MAX_DRAWDOWN_PCT')}</small>
+          <div className="v neg">{formatPercent(summary.maxDrawdownPct, locale, 2, false)}</div>
+        </div>
+        <div className="glass bt-kpi">
+          <small>{t('bt.batch.bestWorst')}</small>
+          <div className="v bt-batch-best">
+            {summary.bestSymbol ? (
+              <span className="pos">
+                {summary.bestSymbol} {formatPercent(summary.bestReturnPct, locale, 1)}
+              </span>
+            ) : (
+              '—'
+            )}
+            <span className="bt-faint"> / </span>
+            {summary.worstSymbol ? (
+              <span className="neg">
+                {summary.worstSymbol} {formatPercent(summary.worstReturnPct, locale, 1)}
+              </span>
+            ) : (
+              '—'
+            )}
+          </div>
+        </div>
+      </div>
+
+      {failed.length ? (
+        <div className="bt-batch-error" role="alert">
+          {failed.map((entry) => (
+            <div key={entry.run.runId}>
+              {entry.run.symbol}: {entry.error}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="glass bt-card bt-card-wide">
+        <div className="bt-card-head">
+          <span className="bt-card-title">{t('bt.batch.aggEquity')}</span>
+          <span className="bt-card-sub">{t('bt.batch.aggEquitySub')}</span>
+        </div>
+        <div className="bt-card-body bt-card-body-lg">
+          {equity.length ? (
+            <EquityChart equity={equity} />
+          ) : (
+            <p className="bt-note">{t('bt.batch.loading')}</p>
+          )}
+        </div>
+      </div>
+
+      <div className="glass bt-card">
+        <div className="bt-card-head bt-batch-head">
+          <span className="bt-card-title">{t('bt.batch.trades')}</span>
+          <span className="bt-card-sub">
+            {t('bt.trades.count', { shown: visibleTrades.length, total: allTrades.length })}
+          </span>
+          <div className="grow" />
+          <div className="bt-batch-tools">
+            <div className="segmented" role="group" aria-label={t('bt.batch.side')}>
+              {SIDE_FILTERS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={filter.side === item.id ? 'is-active' : undefined}
+                  aria-pressed={filter.side === item.id}
+                  onClick={() => setFilter((current) => ({ ...current, side: item.id }))}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+            <div className="segmented" role="group" aria-label={t('bt.batch.result')}>
+              {RESULT_FILTERS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={filter.result === item.id ? 'is-active' : undefined}
+                  aria-pressed={filter.result === item.id}
+                  onClick={() => setFilter((current) => ({ ...current, result: item.id }))}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+            <select
+              className="select bt-batch-symbol"
+              aria-label={t('bt.batch.symbol')}
+              value={filter.symbol}
+              onChange={(event) =>
+                setFilter((current) => ({ ...current, symbol: event.target.value }))
+              }
+            >
+              <option value="all">{t('bt.batch.symbolAll')}</option>
+              {symbols.map((symbol) => (
+                <option key={symbol} value={symbol}>
+                  {symbol}
+                </option>
+              ))}
+            </select>
+            <input
+              className="input bt-batch-search"
+              type="search"
+              placeholder={t('bt.batch.search')}
+              aria-label={t('bt.batch.search')}
+              value={filter.query}
+              onChange={(event) =>
+                setFilter((current) => ({ ...current, query: event.target.value }))
+              }
+            />
+          </div>
+        </div>
+        {visibleTrades.length ? (
+          <div className="bt-table-wrap">
+            <table className="bt-table">
+              <thead>
+                <tr>
+                  <th onClick={() => toggleSort('symbol')}>{sortLabel('symbol')}</th>
+                  <th>{t('bt.table.side')}</th>
+                  <th onClick={() => toggleSort('entryTime')}>{sortLabel('entryTime')}</th>
+                  <th>{t('bt.table.entryPrice')}</th>
+                  <th onClick={() => toggleSort('exitTime')}>{sortLabel('exitTime')}</th>
+                  <th>{t('bt.table.exitPrice')}</th>
+                  <th onClick={() => toggleSort('pnlAbs')}>{sortLabel('pnlAbs')}</th>
+                  <th onClick={() => toggleSort('pnlPct')}>{sortLabel('pnlPct')}</th>
+                  <th onClick={() => toggleSort('bars')}>{sortLabel('bars')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleTrades.slice(0, RENDER_LIMIT).map((trade) => (
+                  <tr key={trade.key} onClick={() => setDrill(trade)}>
+                    <td>{trade.symbol}</td>
+                    <td>
+                      <span className={`bt-side ${trade.side}`}>
+                        {trade.side === 'long' ? 'LONG' : 'SHORT'}
+                      </span>
+                    </td>
+                    <td className="tnum">{formatUtcTime(trade.entryTime, locale)}</td>
+                    <td className="tnum">{formatPrice(trade.entryPrice, locale)}</td>
+                    <td className="tnum">{formatUtcTime(trade.exitTime, locale)}</td>
+                    <td className="tnum">{formatPrice(trade.exitPrice, locale)}</td>
+                    <td className={`tnum ${trade.pnlAbs >= 0 ? 'pos' : 'neg'}`}>
+                      {formatSignedNumber(trade.pnlAbs, locale, 2)}
+                    </td>
+                    <td className={`tnum ${trade.pnlPct >= 0 ? 'pos' : 'neg'}`}>
+                      {formatPercent(trade.pnlPct, locale)}
+                    </td>
+                    <td className="tnum">{formatBars(trade.bars)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {visibleTrades.length > RENDER_LIMIT ? (
+              <p className="bt-note bt-batch-truncated">
+                {t('bt.batch.truncated', { shown: RENDER_LIMIT, total: visibleTrades.length })}
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          <p className="bt-note bt-log-empty">
+            {allTrades.length
+              ? t('bt.batch.filterEmpty')
+              : summary.pendingCount || loadingResults
+                ? t('bt.batch.loading')
+                : t('bt.state.noTrades')}
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}

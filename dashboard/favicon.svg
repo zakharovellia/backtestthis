@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" rx="6" fill="#1a1a1a"/>
+  <!-- Candlestick chart: 3 свечи -->
+  <!-- Свеча 1 (зелёная, рост) -->
+  <line x1="8" y1="8" x2="8" y2="24" stroke="#2aa856" stroke-width="1.5"/>
+  <rect x="5.5" y="12" width="5" height="8" fill="#2aa856" rx="0.5"/>
+  <!-- Свеча 2 (красная, падение) -->
+  <line x1="16" y1="6" x2="16" y2="22" stroke="#ef4444" stroke-width="1.5"/>
+  <rect x="13.5" y="10" width="5" height="8" fill="#ef4444" rx="0.5"/>
+  <!-- Свеча 3 (зелёная, рост) -->
+  <line x1="24" y1="10" x2="24" y2="26" stroke="#2aa856" stroke-width="1.5"/>
+  <rect x="21.5" y="14" width="5" height="10" fill="#2aa856" rx="0.5"/>
+</svg>

@@ -1,0 +1,387 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const Module = require('node:module')
+const test = require('node:test')
+const ts = require('typescript')
+
+function loadTs(relativePath) {
+  const filename = path.resolve(__dirname, relativePath)
+  const source = fs.readFileSync(filename, 'utf8')
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  }).outputText
+  const loaded = new Module(filename, module)
+  loaded.filename = filename
+  loaded.paths = Module._nodeModulePaths(path.dirname(filename))
+  loaded._compile(compiled, filename)
+  return loaded.exports
+}
+
+const result = loadTs('../src/modes/backtest/backtestResult.ts')
+const format = loadTs('../src/modes/backtest/backtestFormat.ts')
+
+const payload = {
+  run: {
+    run_id: 'r1',
+    batch_id: 'b1',
+    strategy_name: 'Krechetov Waves',
+    version_hash: 'a'.repeat(64),
+    symbol: 'BTC',
+    exchange: 'HYPERLIQUID',
+    timeframe: 'H1',
+    date_from: '2026-01-01',
+    date_to: '2026-03-01',
+    status: 'done',
+    net_profit_pct: 12.5,
+    trade_count: 3,
+    created_at: '2026-03-01T10:00:00Z',
+    progress_completed: 500,
+    progress_total: 500,
+    stage: 'done',
+  },
+  kpis: {
+    NET_PROFIT: 12500,
+    RETURN_PCT: 12.5,
+    SHARPE: null,
+    BOGUS: 'not-a-number',
+  },
+  equity: [
+    { datetime: '2026-01-01T00:00:00Z', equity: 100000, buy_hold_equity: 100000, drawdown_pct: 0 },
+    { datetime: '2026-03-01T00:00:00Z', equity: 112500, buy_hold_equity: 105000, drawdown_pct: -3.5 },
+  ],
+  trades: [
+    {
+      id: 't1',
+      ordinal: 1,
+      symbol: 'BTC',
+      side: 'long',
+      qty: 1,
+      entry_time: '2026-01-02T00:00:00Z',
+      entry_price: 100,
+      entry_reason: 'entry_break',
+      exit_time: '2026-01-03T00:00:00Z',
+      exit_price: 110,
+      exit_reason: 'exit_tp',
+      pnl_abs: 10,
+      pnl_pct: 10,
+      bars: 24,
+      mae_pct: -1,
+      mfe_pct: 12,
+    },
+  ],
+  wave_segments: [
+    {
+      ordinal: 1,
+      side: 'long',
+      status: 'armed',
+      armed_at: '2026-01-02T00:00:00Z',
+      ended_at: '2026-01-03T00:00:00Z',
+      p1: { time: '2026-01-01T00:00:00Z', price: 1 },
+      n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
+      p2: { time: '2026-01-02T00:00:00Z', price: 1.4 },
+      n2: { time: '2026-01-02T12:00:00Z', price: 0.9 },
+      wave_end_price: 1.6,
+      neck_end_price: 0.95,
+      trigger_price: 1.45,
+    },
+  ],
+  wave_segments_truncated: true,
+  markers: [
+    {
+      ordinal: 1,
+      time: '2026-01-02T00:00:00Z',
+      kind: 'entry_break',
+      side: 'long',
+      trade_ordinal: 1,
+      price: 100,
+      stop_loss: 95,
+      take_profit: 120,
+      qty: 1,
+      message: 'breakout',
+    },
+    {
+      ordinal: 2,
+      time: '2026-01-02T12:00:00Z',
+      kind: 'move_sl_be',
+      side: 'long',
+      trade_ordinal: 1,
+      price: 104,
+      stop_loss: 100,
+      take_profit: 120,
+      qty: 1,
+      message: 'be',
+    },
+  ],
+  markers_truncated: false,
+  events_page: {
+    items: [
+      {
+        ordinal: 1,
+        time: '2026-01-02T00:00:00Z',
+        kind: 'entry_break',
+        is_marker: true,
+        side: 'long',
+        trade_ordinal: 1,
+        message: 'm',
+        price: 100,
+        stop_loss: null,
+        take_profit: null,
+        qty: 1,
+        payload: { wave: 1 },
+      },
+      {
+        ordinal: 2,
+        time: '2026-01-02T12:00:00Z',
+        kind: 'setup_armed',
+        is_marker: false,
+        side: 'short',
+        trade_ordinal: null,
+        message: 'armed',
+        price: 99,
+        stop_loss: null,
+        take_profit: null,
+        qty: null,
+        payload: {},
+      },
+    ],
+    total: 250,
+    limit: 100,
+    next_cursor: 100,
+  },
+  monthly_returns: [{ month: '2026-01', return_pct: 5 }],
+  pnl_histogram: [{ from_pct: -1, to_pct: 0, count: 2 }],
+}
+
+test('parseBacktestResult normalizes the snake_case payload', () => {
+  const parsed = result.parseBacktestResult(payload)
+  assert.equal(parsed.run.runId, 'r1')
+  assert.equal(parsed.run.status, 'done')
+  assert.equal(parsed.run.dateFrom, '2026-01-01')
+  assert.equal(parsed.kpis.NET_PROFIT, 12500)
+  assert.equal(parsed.kpis.SHARPE, null)
+  assert.equal(parsed.kpis.BOGUS, null)
+  assert.equal(parsed.equity.length, 2)
+  assert.equal(parsed.equity[1].buyHoldEquity, 105000)
+  assert.equal(parsed.trades[0].entryReason, 'entry_break')
+  assert.equal(parsed.trades[0].bars, 24)
+  assert.equal(parsed.waveSegments[0].p2.price, 1.4)
+  assert.equal(parsed.waveSegments[0].waveEndPrice, 1.6)
+  assert.equal(parsed.waveSegmentsTruncated, true)
+  assert.equal(parsed.markers[1].kind, 'move_sl_be')
+  assert.equal(parsed.markersTruncated, false)
+  assert.equal(parsed.eventsPage.total, 250)
+  assert.equal(parsed.eventsPage.nextCursor, 100)
+  assert.equal(parsed.eventsPage.items[1].kind, 'setup_armed')
+  assert.equal(parsed.monthlyReturns[0].returnPct, 5)
+  assert.equal(parsed.pnlHistogram[0].count, 2)
+})
+
+test('parseBacktestResult accepts kpi lists and empty payloads honestly', () => {
+  const list = result.parseBacktestResult({ kpis: [{ code: 'SHARPE', value: 1.4 }] })
+  assert.equal(list.kpis.SHARPE, 1.4)
+  const empty = result.parseBacktestResult(null)
+  assert.deepEqual(empty.trades, [])
+  assert.deepEqual(empty.waveSegments, [])
+  assert.deepEqual(empty.markers, [])
+  assert.equal(empty.eventsPage.nextCursor, null)
+  assert.equal(empty.eventsPage.total, 0)
+})
+
+test('parseBacktestStatus maps known states and falls back honestly', () => {
+  assert.equal(result.parseBacktestStatus('running'), 'running')
+  assert.equal(result.parseBacktestStatus('cancelled'), 'cancelled')
+  assert.equal(result.parseBacktestStatus(undefined), 'pending')
+  assert.equal(result.parseBacktestStatus('weird'), 'error')
+})
+
+test('runIsTerminal and progressPercent report status and progress', () => {
+  assert.equal(result.runIsTerminal('done'), true)
+  assert.equal(result.runIsTerminal('running'), false)
+  assert.equal(result.runInProgress('pending'), true)
+  assert.equal(result.progressPercent({ progressCompleted: 25, progressTotal: 100 }), 25)
+  assert.equal(result.progressPercent({ progressCompleted: 1, progressTotal: 0 }), null)
+})
+
+test('waveLines builds the zigzag, wave, neck and trigger lines', () => {
+  const seg = result.parseBacktestResult(payload).waveSegments[0]
+  const lines = result.waveLines(seg)
+  assert.equal(lines.zigzag.length, 4)
+  assert.equal(lines.zigzag[0].price, 1)
+  assert.equal(lines.wave.length, 2)
+  assert.equal(lines.wave[1].price, 1.6)
+  assert.equal(lines.wave[1].time, '2026-01-03T00:00:00Z')
+  assert.equal(lines.neck[1].price, 0.95)
+  assert.equal(lines.trigger.length, 2)
+  assert.equal(lines.trigger[0].price, 1.45)
+})
+
+test('mergeEventsPage dedupes by ordinal and advances the cursor', () => {
+  const first = result.parseEventsPage(payload.events_page)
+  const second = result.parseEventsPage({
+    items: [
+      { ordinal: 2, time: '2026-01-02T12:00:00Z', kind: 'setup_armed', side: 'short', message: 'dup' },
+      { ordinal: 3, time: '2026-01-03T00:00:00Z', kind: 'exit_tp', side: 'long', message: 'tp' },
+    ],
+    total: 250,
+    limit: 100,
+    next_cursor: 200,
+  })
+  const merged = result.mergeEventsPage(first, second)
+  assert.equal(merged.items.length, 3)
+  assert.equal(merged.items[2].ordinal, 3)
+  assert.equal(merged.nextCursor, 200)
+  assert.equal(merged.total, 250)
+})
+
+test('filterEvents keeps every event when filters are empty and narrows by group, side and query', () => {
+  const events = result.parseEventsPage(payload.events_page).items
+  const all = result.filterEvents(events, { groups: [], side: 'all', query: '' })
+  assert.equal(all.length, events.length)
+  const entries = result.filterEvents(events, { groups: ['entry'], side: 'all', query: '' })
+  assert.deepEqual(
+    entries.map((event) => event.kind),
+    ['entry_break'],
+  )
+  const notes = result.filterEvents(events, { groups: ['note'], side: 'all', query: '' })
+  assert.deepEqual(
+    notes.map((event) => event.kind),
+    ['setup_armed'],
+  )
+  const shorts = result.filterEvents(events, { groups: [], side: 'short', query: '' })
+  assert.deepEqual(
+    shorts.map((event) => event.ordinal),
+    [2],
+  )
+  const searched = result.filterEvents(events, { groups: [], side: 'all', query: 'armed' })
+  assert.deepEqual(
+    searched.map((event) => event.ordinal),
+    [2],
+  )
+})
+
+test('eventKindCounts and eventGroup classify every kind', () => {
+  const events = result.parseEventsPage(payload.events_page).items
+  const counts = result.eventKindCounts(events)
+  assert.equal(counts.entry, 1)
+  assert.equal(counts.note, 1)
+  assert.equal(result.eventGroup('move_sl_be'), 'be')
+  assert.equal(result.eventGroup('trail'), 'stop')
+  assert.equal(result.eventGroup('exit_timeout'), 'timeout')
+  assert.equal(result.eventGroup('exit_sl'), 'exit')
+})
+
+test('filterTrades and sortTrades control the trade table', () => {
+  const trades = result.parseTrades([
+    { id: 'a', ordinal: 1, side: 'long', entry_time: '2026-01-02T00:00:00Z', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 5, bars: 10 },
+    { id: 'b', ordinal: 2, side: 'short', entry_time: '2026-01-04T00:00:00Z', exit_time: '2026-01-05T00:00:00Z', pnl_pct: -3, bars: 20 },
+  ])
+  assert.equal(result.filterTrades(trades, { side: 'long', result: 'all' }).length, 1)
+  assert.equal(result.filterTrades(trades, { side: 'all', result: 'loss' }).length, 1)
+  const sorted = result.sortTrades(trades, 'pnlPct', 'desc')
+  assert.equal(sorted[0].id, 'a')
+})
+
+test('tradesToCsv escapes reasons and keeps the header', () => {
+  const trades = result.parseTrades([
+    { id: 'a', ordinal: 1, symbol: 'BTC', side: 'long', qty: 1, entry_time: '2026-01-02T00:00:00Z', entry_price: 1, entry_reason: 'entry, break', exit_time: '2026-01-03T00:00:00Z', exit_price: 2, exit_reason: 'exit_tp', pnl_abs: 1, pnl_pct: 100, bars: 5 },
+  ])
+  const csv = result.tradesToCsv(trades)
+  const lines = csv.split('\n')
+  assert.equal(lines[0].split(',').length, 15)
+  assert.ok(lines[1].includes('"entry, break"'))
+})
+
+test('periodRange supports the rail presets', () => {
+  assert.deepEqual(result.periodRange('1m', '2026-06-15'), { from: '2026-05-15', to: '2026-06-15' })
+  assert.deepEqual(result.periodRange('3m', '2026-06-15'), { from: '2026-03-15', to: '2026-06-15' })
+  assert.deepEqual(result.periodRange('ytd', '2026-06-15'), { from: '2026-01-01', to: '2026-06-15' })
+  assert.deepEqual(result.periodRange('all', '2026-06-15'), { from: '2000-01-01', to: '2026-06-15' })
+})
+
+test('formatPercent and formatUtcTime keep the sign and the UTC suffix', () => {
+  const positive = format.formatPercent(12.5, 'ru', 1)
+  assert.ok(positive.includes('12,5'))
+  assert.ok(positive.startsWith('+'))
+  assert.equal(format.formatPercent(null, 'ru'), '—')
+  const stamp = format.formatUtcTime('2026-01-02T03:04:05Z', 'en')
+  assert.ok(stamp.endsWith('Z'))
+  assert.ok(stamp.includes('2026'))
+  assert.equal(format.formatVersionHash('a'.repeat(64)), 'a'.repeat(12))
+})
+
+test('waveLines deduplicates repeated timestamps into a strictly increasing series', () => {
+  const parsed = result.parseBacktestResult({
+    wave_segments: [
+      {
+        ordinal: 1,
+        side: 'long',
+        status: 'armed',
+        armed_at: '2026-01-02T00:00:00Z',
+        ended_at: '2026-01-02T00:00:00Z',
+        p1: { time: '2026-01-01T00:00:00Z', price: 1 },
+        n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
+        p2: { time: '2026-01-01T00:00:00Z', price: 1.4 },
+        n2: { time: '2026-01-01T06:00:00Z', price: 0.9 },
+        wave_end_price: 1.6,
+        neck_end_price: 0.95,
+        trigger_price: 1.45,
+      },
+    ],
+  })
+  const lines = result.waveLines(parsed.waveSegments[0])
+  const times = lines.zigzag.map((point) => point.time)
+  assert.deepEqual(times, ['2026-01-01T00:00:00Z', '2026-01-01T06:00:00Z'])
+  assert.equal(lines.zigzag[0].price, 1.4)
+  assert.equal(lines.zigzag[1].price, 0.9)
+  assert.equal(lines.wave.length, 2)
+  assert.equal(lines.wave[1].price, 1.6)
+  assert.equal(lines.trigger.length, 1)
+})
+
+test('eventKindFilter maps log groups to the event kinds sent to the server', () => {
+  assert.deepEqual(result.eventKindFilter([]), [])
+  assert.deepEqual(result.eventKindFilter(['stop']), ['trail'])
+  assert.deepEqual(result.eventKindFilter(['be']), ['move_sl_be'])
+  assert.deepEqual(result.eventKindFilter(['timeout']), ['exit_timeout'])
+  assert.deepEqual(result.eventKindFilter(['exit']), ['exit_tp', 'exit_sl'])
+  assert.deepEqual(result.eventKindFilter(['entry']), [
+    'trigger_armed',
+    'entry_skipped',
+    'entry_break',
+    'entry_touch',
+  ])
+})
+
+test('eventRequestQuery carries the kind and side filters and the cursor', () => {
+  const query = result.eventRequestQuery('r1', {
+    kinds: ['trail', 'exit_tp'],
+    side: 'short',
+    cursor: 100,
+    limit: 100,
+  })
+  assert.deepEqual(query[0], ['run_id', 'r1'])
+  assert.deepEqual(
+    query.filter(([key]) => key === 'kind').map(([, value]) => value),
+    ['trail', 'exit_tp'],
+  )
+  assert.ok(query.some(([key, value]) => key === 'side' && value === 'short'))
+  assert.ok(query.some(([key, value]) => key === 'cursor' && value === '100'))
+  assert.ok(query.some(([key, value]) => key === 'limit' && value === '100'))
+
+  const unfiltered = result.eventRequestQuery('r1', { kinds: [], limit: 100 })
+  assert.ok(!unfiltered.some(([key]) => key === 'kind'))
+  assert.ok(!unfiltered.some(([key]) => key === 'side'))
+  assert.ok(!unfiltered.some(([key]) => key === 'cursor'))
+})
+
+test('resultIsCurrent rejects a stale run that resolved after the next one opened', () => {
+  assert.equal(result.resultIsCurrent(2, 2, 'run-b', 'run-b'), true)
+  assert.equal(result.resultIsCurrent(1, 2, 'run-a', 'run-b'), false)
+  assert.equal(result.resultIsCurrent(2, 2, 'run-a', 'run-b'), false)
+  assert.equal(result.resultIsCurrent(2, 2, 'run-b', null), false)
+})

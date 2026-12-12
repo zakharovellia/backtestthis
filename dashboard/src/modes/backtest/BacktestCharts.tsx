@@ -1,0 +1,864 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type RefObject,
+} from "react";
+import {
+  AreaSeries,
+  CandlestickSeries,
+  HistogramSeries,
+  LineSeries,
+  LineStyle,
+  createSeriesMarkers,
+  type IChartApi,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type SeriesMarker,
+  type Time,
+} from "lightweight-charts";
+import type { Quote } from "@/api/quotes";
+import { createThemedChart, toTimestamp } from "@/components/lwcChart";
+import { useI18n } from "@/i18n/I18nContext";
+import type { TranslationKey } from "@/i18n/translations";
+import { useSettings } from "@/settings/SettingsContext";
+import type {
+  BacktestMarker,
+  BacktestMarkerKind,
+  BacktestMonthlyReturn,
+  BacktestPnlBucket,
+  BacktestTrade,
+  EquityPoint,
+  WaveSegment,
+} from "@/api/backtest";
+import {
+  activeSegmentAt,
+  nearestMarker,
+  waveLines,
+  type WavePoint,
+} from "./backtestResult";
+import {
+  oscillatorPaneHeight,
+  paneAssignments,
+  type GraphSeriesRender,
+} from "@/modes/day/graphIndicators";
+
+const MAX_WAVE_OVERLAYS = 120;
+
+function cssVar(name: string, fallback: string): string {
+  if (typeof window === "undefined") return fallback;
+  const value = getComputedStyle(document.documentElement)
+    .getPropertyValue(name)
+    .trim();
+  return value || fallback;
+}
+
+function timeKey(time: Time): number {
+  if (typeof time === "number") return time;
+  if (typeof time === "string") return Date.parse(`${time}T00:00:00Z`);
+  return Date.UTC(time.year, time.month - 1, time.day);
+}
+
+function monotonic<T extends { time: Time }>(points: T[]): T[] {
+  const sorted = points
+    .slice()
+    .sort((a, b) => timeKey(a.time) - timeKey(b.time));
+  const result: T[] = [];
+  for (const point of sorted) {
+    const last = result[result.length - 1];
+    if (last && timeKey(last.time) === timeKey(point.time)) {
+      result[result.length - 1] = point;
+    } else {
+      result.push(point);
+    }
+  }
+  return result;
+}
+
+function useThemedChart(
+  grid: boolean,
+  crosshair: boolean,
+): {
+  containerRef: RefObject<HTMLDivElement | null>;
+  chart: IChartApi | null;
+  chartRef: MutableRefObject<IChartApi | null>;
+} {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const [chart, setChart] = useState<IChartApi | null>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const instance = createThemedChart(container, { grid, crosshair });
+    chartRef.current = instance;
+    setChart(instance);
+    const resize = () => {
+      instance.applyOptions({
+        width: container.clientWidth,
+        height: container.clientHeight,
+      });
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(container);
+    resize();
+    return () => {
+      observer.disconnect();
+      instance.remove();
+      if (chartRef.current === instance) chartRef.current = null;
+      setChart((current) => (current === instance ? null : current));
+    };
+  }, [grid, crosshair]);
+
+  return { containerRef, chart, chartRef };
+}
+
+export function EquityChart({ equity }: { equity: EquityPoint[] }) {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const { containerRef, chart, chartRef } = useThemedChart(
+    settings.grid,
+    settings.crosshair,
+  );
+  const strategyRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const benchRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const drawdownRef = useRef<ISeriesApi<"Area"> | null>(null);
+
+  useEffect(() => {
+    if (!chart) return;
+    strategyRef.current = chart.addSeries(LineSeries, {
+      color: cssVar("--blue", "#0a84ff"),
+      lineWidth: 2,
+      priceLineVisible: false,
+    });
+    benchRef.current = chart.addSeries(LineSeries, {
+      color: cssVar("--gray", "#8e8e93"),
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    drawdownRef.current = chart.addSeries(AreaSeries, {
+      priceScaleId: "dd",
+      lineColor: cssVar("--red", "#ff453a"),
+      topColor: cssVar("--red", "#ff453a"),
+      bottomColor: "transparent",
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+    chart
+      .priceScale("dd")
+      .applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    return () => {
+      strategyRef.current = null;
+      benchRef.current = null;
+      drawdownRef.current = null;
+    };
+  }, [chart]);
+
+  useEffect(() => {
+    if (!chart || !strategyRef.current) return;
+    strategyRef.current.setData(
+      monotonic(
+        equity.map((point) => ({
+          time: toTimestamp(point.datetime),
+          value: point.equity,
+        })),
+      ),
+    );
+    benchRef.current?.setData(
+      monotonic(
+        equity
+          .filter((point) => point.buyHoldEquity !== null)
+          .map((point) => ({
+            time: toTimestamp(point.datetime),
+            value: point.buyHoldEquity as number,
+          })),
+      ),
+    );
+    drawdownRef.current?.setData(
+      monotonic(
+        equity
+          .filter((point) => point.drawdownPct !== null)
+          .map((point) => ({
+            time: toTimestamp(point.datetime),
+            value: point.drawdownPct as number,
+          })),
+      ),
+    );
+    chart.timeScale().fitContent();
+  }, [chart, equity]);
+
+  return (
+    <div className="bt-chart">
+      <div className="bt-legend">
+        <span>
+          <i style={{ background: cssVar("--blue", "#0a84ff") }} />
+          {t("bt.chart.equity")}
+        </span>
+        <span>
+          <i style={{ background: cssVar("--gray", "#8e8e93") }} />
+          Buy &amp; Hold
+        </span>
+        <span>
+          <i style={{ background: cssVar("--red", "#ff453a") }} />
+          {t("bt.chart.drawdown")}
+        </span>
+      </div>
+      <div className="bt-chart-body">
+        <div className="lwc-host" ref={containerRef} />
+      </div>
+    </div>
+  );
+}
+
+interface WaveLayerState {
+  waves: boolean;
+  markers: boolean;
+  trades: boolean;
+  stops: boolean;
+  onlyEntered: boolean;
+}
+
+interface TooltipState {
+  x: number;
+  y: number;
+  marker: BacktestMarker | null;
+  time: string;
+}
+
+const MARKER_GROUPS: Record<BacktestMarkerKind, "entry" | "exit" | "stop"> = {
+  entry_break: "entry",
+  entry_touch: "entry",
+  exit_tp: "exit",
+  exit_sl: "exit",
+  exit_timeout: "exit",
+  move_sl_be: "stop",
+  trail: "stop",
+};
+
+function markerStyle(
+  kind: BacktestMarkerKind,
+  side: "long" | "short",
+): {
+  position: "aboveBar" | "belowBar";
+  shape: "arrowUp" | "arrowDown" | "circle" | "square";
+  color: string;
+  text: string;
+} {
+  const green = cssVar("--green", "#30d158");
+  const red = cssVar("--red", "#ff453a");
+  const orange = cssVar("--orange", "#ff9f0a");
+  const teal = cssVar("--teal", "#64d2ff");
+  const purple = cssVar("--purple", "#bf5af2");
+  switch (kind) {
+    case "entry_break":
+      return side === "long"
+        ? { position: "belowBar", shape: "arrowUp", color: green, text: "L" }
+        : { position: "aboveBar", shape: "arrowDown", color: red, text: "S" };
+    case "entry_touch":
+      return {
+        position: side === "long" ? "belowBar" : "aboveBar",
+        shape: "circle",
+        color: teal,
+        text: "T",
+      };
+    case "exit_tp":
+      return {
+        position: "aboveBar",
+        shape: "circle",
+        color: green,
+        text: "TP",
+      };
+    case "exit_sl":
+      return { position: "aboveBar", shape: "square", color: red, text: "SL" };
+    case "exit_timeout":
+      return {
+        position: "aboveBar",
+        shape: "square",
+        color: orange,
+        text: "TO",
+      };
+    case "move_sl_be":
+      return {
+        position: side === "long" ? "aboveBar" : "belowBar",
+        shape: "square",
+        color: teal,
+        text: "BE",
+      };
+    case "trail":
+      return {
+        position: side === "long" ? "aboveBar" : "belowBar",
+        shape: "square",
+        color: purple,
+        text: "TR",
+      };
+  }
+}
+
+function toSeriesPoints(
+  points: WavePoint[],
+): Array<{ time: Time; value: number }> {
+  return monotonic(
+    points.map((point) => ({
+      time: toTimestamp(point.time),
+      value: point.price,
+    })),
+  );
+}
+
+export function WaveChart({
+  quotes,
+  segments,
+  markers,
+  trades,
+  graphSeries,
+  waveTruncated,
+  markerTruncated,
+  focusTime,
+  selectedTradeOrdinal,
+  onSelectTrade,
+}: {
+  quotes: Quote[];
+  segments: WaveSegment[];
+  markers: BacktestMarker[];
+  trades: BacktestTrade[];
+  graphSeries: GraphSeriesRender[];
+  waveTruncated: boolean;
+  markerTruncated: boolean;
+  focusTime: string | null;
+  selectedTradeOrdinal: number | null;
+  onSelectTrade: (ordinal: number | null) => void;
+}) {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const { containerRef, chart, chartRef } = useThemedChart(
+    settings.grid,
+    settings.crosshair,
+  );
+  const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const graphLineRef = useRef(new Map<string, ISeriesApi<"Line">>());
+  const graphHistRef = useRef(new Map<string, ISeriesApi<"Histogram">>());
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const [layers, setLayers] = useState<WaveLayerState>({
+    waves: true,
+    markers: true,
+    trades: true,
+    stops: true,
+    onlyEntered: false,
+  });
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+  const [legendSegment, setLegendSegment] = useState<WaveSegment | null>(null);
+
+  useEffect(() => {
+    if (!chart) return;
+    candleRef.current = chart.addSeries(CandlestickSeries, {
+      upColor: cssVar("--green", "#30d158"),
+      downColor: cssVar("--red", "#ff453a"),
+      borderUpColor: cssVar("--green", "#30d158"),
+      borderDownColor: cssVar("--red", "#ff453a"),
+      wickUpColor: cssVar("--green", "#30d158"),
+      wickDownColor: cssVar("--red", "#ff453a"),
+      priceLineVisible: false,
+    });
+    candleRef.current
+      .priceScale()
+      .applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
+    graphLineRef.current.clear();
+    graphHistRef.current.clear();
+    markersPluginRef.current = null;
+    return () => {
+      candleRef.current = null;
+    };
+  }, [chart]);
+
+  useEffect(() => {
+    if (!chart || !candleRef.current) return;
+    candleRef.current.setData(
+      monotonic(
+        quotes.map((quote) => ({
+          time: toTimestamp(quote.datetime),
+          open: quote.open,
+          high: quote.high,
+          low: quote.low,
+          close: quote.close,
+        })),
+      ),
+    );
+    chart.timeScale().fitContent();
+  }, [chart, quotes]);
+
+  useEffect(() => {
+    if (!chart) return;
+    const wanted = new Set<string>();
+    const paneByInstance = paneAssignments(graphSeries);
+    const points = (line: { datetime: string; value: number }[]) =>
+      monotonic(
+        line.map((point) => ({
+          time: toTimestamp(point.datetime),
+          value: point.value,
+        })),
+      );
+    for (const render of graphSeries) {
+      const paneIndex = paneByInstance.get(render.instanceId) ?? 0;
+      for (const line of render.lines) {
+        const id = `${render.instanceId}:${line.key}`;
+        wanted.add(id);
+        let target = graphLineRef.current.get(id);
+        if (!target) {
+          target = chart.addSeries(
+            LineSeries,
+            {
+              color: line.color,
+              lineWidth: 1,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              crosshairMarkerVisible: false,
+            },
+            paneIndex,
+          );
+          graphLineRef.current.set(id, target);
+        } else {
+          target.applyOptions({ color: line.color });
+          if (target.getPane().paneIndex() !== paneIndex)
+            target.moveToPane(paneIndex);
+        }
+        target.setData(points(line.points));
+      }
+      if (render.histogram) {
+        const id = `${render.instanceId}:${render.histogram.key}`;
+        wanted.add(id);
+        let target = graphHistRef.current.get(id);
+        if (!target) {
+          target = chart.addSeries(
+            HistogramSeries,
+            {
+              color: render.histogram.color,
+              priceLineVisible: false,
+              lastValueVisible: false,
+            },
+            paneIndex,
+          );
+          graphHistRef.current.set(id, target);
+        } else {
+          target.applyOptions({ color: render.histogram.color });
+          if (target.getPane().paneIndex() !== paneIndex)
+            target.moveToPane(paneIndex);
+        }
+        target.setData(points(render.histogram.points));
+      }
+    }
+    for (const [id, target] of graphLineRef.current) {
+      if (!wanted.has(id)) {
+        chart.removeSeries(target);
+        graphLineRef.current.delete(id);
+      }
+    }
+    for (const [id, target] of graphHistRef.current) {
+      if (!wanted.has(id)) {
+        chart.removeSeries(target);
+        graphHistRef.current.delete(id);
+      }
+    }
+    const paneHeight = oscillatorPaneHeight(
+      containerRef.current?.clientHeight ?? 0,
+      [...paneByInstance.values()].filter((index) => index > 0).length,
+    );
+    const panes = chart.panes();
+    if (paneHeight > 0) {
+      for (let index = 1; index < panes.length; index += 1)
+        panes[index].setHeight(paneHeight);
+    }
+  }, [chart, graphSeries]);
+
+  useEffect(() => {
+    if (!chart) return;
+    const series: Array<ISeriesApi<"Line">> = [];
+    if (layers.waves) {
+      const visible = segments
+        .filter(
+          (segment) =>
+            !layers.onlyEntered ||
+            (!segment.status.includes("invalidated") &&
+              !segment.status.includes("expired")),
+        )
+        .slice(-MAX_WAVE_OVERLAYS);
+      const waveColor = cssVar("--blue", "#0a84ff");
+      const neckColor = cssVar("--teal", "#64d2ff");
+      const triggerColor = cssVar("--orange", "#ff9f0a");
+      const zigColor = cssVar("--label-3", "rgba(235,235,245,0.4)");
+      const addLine = (
+        points: WavePoint[],
+        color: string,
+        lineStyle: LineStyle,
+      ) => {
+        if (points.length < 2) return;
+        const line = chart.addSeries(LineSeries, {
+          color,
+          lineWidth: 1,
+          lineStyle,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        line.setData(toSeriesPoints(points));
+        series.push(line);
+      };
+      for (const segment of visible) {
+        const lines = waveLines(segment);
+        addLine(lines.zigzag, zigColor, LineStyle.Solid);
+        addLine(lines.wave, waveColor, LineStyle.Dashed);
+        addLine(lines.neck, neckColor, LineStyle.Dotted);
+        addLine(lines.trigger, triggerColor, LineStyle.Dotted);
+      }
+    }
+    return () => {
+      if (chartRef.current === chart) {
+        for (const line of series) chart.removeSeries(line);
+      }
+    };
+  }, [chart, chartRef, segments, layers.waves, layers.onlyEntered]);
+
+  useEffect(() => {
+    if (!chart || !candleRef.current) return;
+    const list: SeriesMarker<Time>[] = [];
+    if (layers.markers) {
+      for (const marker of markers) {
+        if (MARKER_GROUPS[marker.kind] === "stop" && !layers.stops) continue;
+        const style = markerStyle(marker.kind, marker.side);
+        list.push({
+          time: toTimestamp(marker.time),
+          position: style.position,
+          shape: style.shape,
+          color: style.color,
+          text: style.text,
+        });
+      }
+    } else if (layers.stops) {
+      for (const marker of markers) {
+        if (MARKER_GROUPS[marker.kind] !== "stop") continue;
+        const style = markerStyle(marker.kind, marker.side);
+        list.push({
+          time: toTimestamp(marker.time),
+          position: style.position,
+          shape: style.shape,
+          color: style.color,
+          text: style.text,
+        });
+      }
+    }
+    if (layers.trades) {
+      for (const trade of trades) {
+        const selected = trade.ordinal === selectedTradeOrdinal;
+        list.push({
+          time: toTimestamp(trade.entryTime),
+          position: trade.side === "long" ? "belowBar" : "aboveBar",
+          shape: trade.side === "long" ? "arrowUp" : "arrowDown",
+          color: selected
+            ? cssVar("--yellow", "#ffd60a")
+            : trade.side === "long"
+              ? cssVar("--green", "#30d158")
+              : cssVar("--red", "#ff453a"),
+          text: selected ? "*" : trade.side === "long" ? "L" : "S",
+        });
+        list.push({
+          time: toTimestamp(trade.exitTime),
+          position: "inBar",
+          shape: "circle",
+          color:
+            trade.pnlPct >= 0
+              ? cssVar("--green", "#30d158")
+              : cssVar("--red", "#ff453a"),
+          text: "",
+        });
+      }
+    }
+    list.sort((a, b) => timeKey(a.time) - timeKey(b.time));
+    if (!markersPluginRef.current) {
+      markersPluginRef.current = createSeriesMarkers(candleRef.current, list);
+    } else {
+      markersPluginRef.current.setMarkers(list);
+    }
+  }, [chart, markers, trades, layers, selectedTradeOrdinal]);
+
+  useEffect(() => {
+    if (!chart) return;
+    const handler = (
+      param: Parameters<Parameters<IChartApi["subscribeCrosshairMove"]>[0]>[0],
+    ) => {
+      const point = param.point;
+      const time = param.time;
+      if (!point || time === undefined) {
+        setTooltip(null);
+        setLegendSegment(null);
+        return;
+      }
+      const iso = new Date(timeKey(time) * 1000).toISOString();
+      const marker = nearestMarker(markers, iso);
+      setLegendSegment(activeSegmentAt(segments, iso));
+      setTooltip(marker ? { x: point.x, y: point.y, marker, time: iso } : null);
+    };
+    chart.subscribeCrosshairMove(handler);
+    return () => chart.unsubscribeCrosshairMove(handler);
+  }, [chart, markers, segments]);
+
+  useEffect(() => {
+    if (!chart) return;
+    const handler = (
+      param: Parameters<Parameters<IChartApi["subscribeClick"]>[0]>[0],
+    ) => {
+      if (param.time === undefined) return;
+      const iso = new Date(timeKey(param.time) * 1000).toISOString();
+      const marker = nearestMarker(markers, iso);
+      if (marker && marker.tradeOrdinal !== null)
+        onSelectTrade(marker.tradeOrdinal);
+    };
+    chart.subscribeClick(handler);
+    return () => chart.unsubscribeClick(handler);
+  }, [chart, markers, onSelectTrade]);
+
+  useEffect(() => {
+    if (!chart || !focusTime || !quotes.length) return;
+    const target = toTimestamp(focusTime);
+    let index = 0;
+    let distance = Infinity;
+    quotes.forEach((quote, position) => {
+      const stamp = toTimestamp(quote.datetime);
+      const current = Math.abs(Number(stamp) - Number(target));
+      if (current < distance) {
+        distance = current;
+        index = position;
+      }
+    });
+    const from = quotes[Math.max(0, index - 20)].datetime;
+    const to = quotes[Math.min(quotes.length - 1, index + 20)].datetime;
+    chart
+      .timeScale()
+      .setVisibleRange({ from: toTimestamp(from), to: toTimestamp(to) });
+  }, [chart, focusTime, quotes]);
+
+  const toggle = (key: keyof WaveLayerState) => {
+    setLayers((current) => ({ ...current, [key]: !current[key] }));
+  };
+
+  const truncated =
+    waveTruncated || markerTruncated || segments.length > MAX_WAVE_OVERLAYS;
+
+  return (
+    <div className="bt-chart">
+      <div className="bt-layers">
+        <label>
+          <input
+            type="checkbox"
+            checked={layers.waves}
+            onChange={() => toggle("waves")}
+          />
+          {t("bt.wave.waves")}
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={layers.markers}
+            onChange={() => toggle("markers")}
+          />
+          {t("bt.wave.markers")}
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={layers.trades}
+            onChange={() => toggle("trades")}
+          />
+          {t("bt.wave.trades")}
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={layers.stops}
+            onChange={() => toggle("stops")}
+          />
+          {t("bt.wave.stops")}
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={layers.onlyEntered}
+            onChange={() => toggle("onlyEntered")}
+          />
+          {t("bt.wave.onlyEntered")}
+        </label>
+        {truncated ? (
+          <span className="bt-note">{t("bt.wave.truncated")}</span>
+        ) : null}
+      </div>
+      <div className="bt-chart-body bt-chart-body-tall">
+        <div className="lwc-host" ref={containerRef} />
+        {tooltip ? (
+          <div
+            className="bt-chart-tip glass"
+            style={{ left: `${tooltip.x + 12}px`, top: `${tooltip.y + 12}px` }}
+          >
+            <b>
+              {t(
+                `bt.event.${tooltip.marker?.kind ?? "entry_break"}` as TranslationKey,
+              )}
+            </b>
+            <span>{tooltip.time}</span>
+            <span>{tooltip.marker?.price}</span>
+            {tooltip.marker?.message ? (
+              <small>{tooltip.marker.message}</small>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      <div className="bt-legend">
+        <span>
+          <i style={{ background: cssVar("--blue", "#0a84ff") }} />
+          {t("bt.wave.line")}
+        </span>
+        <span>
+          <i style={{ background: cssVar("--teal", "#64d2ff") }} />
+          {t("bt.wave.neck")}
+        </span>
+        <span>
+          <i style={{ background: cssVar("--orange", "#ff9f0a") }} />
+          {t("bt.wave.trigger")}
+        </span>
+        {legendSegment ? (
+          <span className="bt-legend-active">
+            {t("bt.wave.active")} #{legendSegment.ordinal} ·{" "}
+            {legendSegment.side} · {legendSegment.status}
+            {legendSegment.triggerPrice !== null
+              ? ` · ${legendSegment.triggerPrice}`
+              : ""}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function MonthlyHeatmap({
+  months,
+}: {
+  months: BacktestMonthlyReturn[];
+}) {
+  const { locale, t } = useI18n();
+  const monthly = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of months) map.set(item.month, item.returnPct);
+    return map;
+  }, [months]);
+  const years = Array.from(
+    new Set([...monthly.keys()].map((key) => key.slice(0, 4))),
+  ).sort();
+  const monthLabels = Array.from({ length: 12 }, (_, index) =>
+    new Intl.DateTimeFormat(locale, { month: "short" }).format(
+      new Date(Date.UTC(2026, index, 1)),
+    ),
+  );
+  const max = Math.max(
+    0.5,
+    ...[...monthly.values()].map((value) => Math.abs(value)),
+  );
+
+  if (!years.length) return <div className="bt-empty">—</div>;
+
+  return (
+    <table className="bt-heatmap">
+      <thead>
+        <tr>
+          <th />
+          {monthLabels.map((label) => (
+            <th key={label}>{label}</th>
+          ))}
+          <th className="total">{t("bt.chart.total")}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {years.map((year) => {
+          let total = 1;
+          const cells = Array.from({ length: 12 }, (_, index) => {
+            const key = `${year}-${String(index + 1).padStart(2, "0")}`;
+            const value = monthly.get(key);
+            if (value === undefined)
+              return (
+                <td key={key} className="na">
+                  ·
+                </td>
+              );
+            total *= 1 + value / 100;
+            const alpha = 0.14 + (Math.abs(value) / max) * 0.5;
+            const background =
+              value >= 0
+                ? `color-mix(in srgb, var(--green) ${alpha * 100}%, transparent)`
+                : `color-mix(in srgb, var(--red) ${alpha * 100}%, transparent)`;
+            return (
+              <td
+                key={key}
+                style={{ background }}
+                title={`${value.toFixed(2)}%`}
+              >
+                {value.toFixed(1)}
+              </td>
+            );
+          });
+          const totalPct = (total - 1) * 100;
+          return (
+            <tr key={year}>
+              <td className="year">{year}</td>
+              {cells}
+              <td className={totalPct >= 0 ? "pos total" : "neg total"}>
+                {totalPct.toFixed(1)}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+export function PnlHistogram({
+  buckets,
+  average,
+}: {
+  buckets: BacktestPnlBucket[];
+  average: number;
+}) {
+  if (!buckets.length) return <div className="bt-empty">—</div>;
+  const max = Math.max(...buckets.map((bucket) => bucket.count), 1);
+  return (
+    <div className="bt-hist-wrap">
+      <div className="bt-hist">
+        {buckets.map((bucket) => (
+          <div
+            key={`${bucket.fromPct}`}
+            className="bt-hist-bar"
+            title={`${bucket.fromPct.toFixed(1)}…${bucket.toPct.toFixed(1)}%: ${bucket.count}`}
+          >
+            <span>{bucket.count || ""}</span>
+            <i
+              className={bucket.toPct <= 0 ? "is-loss" : "is-profit"}
+              style={{ height: `${(bucket.count / max) * 100}%` }}
+            />
+          </div>
+        ))}
+      </div>
+      <div className="bt-hist-axis">
+        {buckets.map((bucket, index) => (
+          <span key={`${bucket.fromPct}-label`}>
+            {index % 2 === 0 ? bucket.fromPct.toFixed(1).replace(".0", "") : ""}
+          </span>
+        ))}
+      </div>
+      <div className="bt-hist-stats">
+        <span>{`${average >= 0 ? "+" : ""}${average.toFixed(2)}%`}</span>
+      </div>
+    </div>
+  );
+}
