@@ -11,3 +11,6 @@ dist/
 /streamer/cmd/streamer/streamer
 /backend/backend
 /backend/bin/
+
+# Agent worktrees
+/.claude/worktrees/
