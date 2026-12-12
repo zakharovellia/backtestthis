@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
@@ -13,12 +14,14 @@ import (
 type Deps struct {
 	Auth      *auth.Service
 	Scheduler *scheduler.Service
+	Market    *market.Service
 }
 
 // New builds the backend HTTP handler from the module services.
 func New(deps Deps) http.Handler {
 	h := &auth.Handlers{Svc: deps.Auth}
 	s := &scheduler.Handlers{Svc: deps.Scheduler}
+	m := &market.Handlers{Svc: deps.Market}
 	return web.NewRouter(
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
@@ -34,5 +37,10 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteJob", Handler: auth.RequireActor(deps.Auth, scheduler.RequireAccess(s.DeleteJob))},
 		web.Route{Method: http.MethodPost, Pattern: "/api/RunJobNow", Handler: auth.RequireActor(deps.Auth, scheduler.RequireAccess(s.RunJobNow))},
 		web.Route{Method: http.MethodGet, Pattern: "/api/FetchJobRuns", Handler: auth.RequireActor(deps.Auth, scheduler.RequireAccess(s.FetchJobRuns))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/GetSymbols", Handler: auth.RequireActor(deps.Auth, m.Symbols)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/GetTradingHours", Handler: auth.RequireActor(deps.Auth, m.TradingHours)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/GetTradingHoursBatch", Handler: auth.RequireActor(deps.Auth, m.TradingHoursBatch)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchQuotes", Handler: auth.RequireActor(deps.Auth, m.Quotes)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/GetLastQuote", Handler: auth.RequireActor(deps.Auth, m.LastQuote)},
 	)
 }

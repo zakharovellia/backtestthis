@@ -50,8 +50,7 @@ func Aggregate(bars []Bar, step time.Duration) []Bar {
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Datetime.Before(ordered[j].Datetime) })
 
 	type fold struct {
-		bar    Bar
-		closed time.Time
+		bar Bar
 	}
 	buckets := map[time.Time]*fold{}
 	for _, bar := range ordered {
@@ -60,7 +59,7 @@ func Aggregate(bars []Bar, step time.Duration) []Bar {
 		if !ok {
 			copied := bar
 			copied.Datetime = bucket
-			buckets[bucket] = &fold{bar: copied, closed: bar.Datetime}
+			buckets[bucket] = &fold{bar: copied}
 			continue
 		}
 		if bar.High > f.bar.High {
@@ -71,7 +70,6 @@ func Aggregate(bars []Bar, step time.Duration) []Bar {
 		}
 		f.bar.Close = bar.Close
 		f.bar.Volume += bar.Volume
-		f.closed = bar.Datetime
 	}
 	out := make([]Bar, 0, len(buckets))
 	for _, f := range buckets {

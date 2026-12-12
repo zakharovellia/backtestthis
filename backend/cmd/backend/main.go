@@ -12,7 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	_ "time/tzdata" // the alpine runtime image ships no tz database
+
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
 	"github.com/zakharovellia/backtestthis/backend/internal/config"
@@ -81,8 +84,9 @@ func run() error {
 	if err := schedulerSvc.SeedSystemJobs(ctx); err != nil {
 		return fmt.Errorf("seed system jobs: %w", err)
 	}
+	marketSvc := market.NewService(market.NewPgStore(pool), market.NewHot(rdb))
 
-	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{Auth: svc, Scheduler: schedulerSvc}))
+	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{Auth: svc, Scheduler: schedulerSvc, Market: marketSvc}))
 
 	serveErr := make(chan error, 1)
 	go func() {
