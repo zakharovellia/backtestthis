@@ -288,8 +288,11 @@ func (s *PgStore) connectionSecrets(ctx context.Context, id uuid.UUID) ([]Sealed
 }
 
 // InsertConnection writes a connection and its sealed secrets in one
-// transaction.
+// transaction, generating the id when the caller left it empty.
 func (s *PgStore) InsertConnection(ctx context.Context, c Connection, secrets []SealedSecret) (Connection, error) {
+	if c.ID == uuid.Nil {
+		c.ID = uuid.New()
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Connection{}, err
