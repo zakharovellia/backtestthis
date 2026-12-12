@@ -76,11 +76,11 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, wrongCT int) bo
 		return false
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			Error(w, http.StatusUnprocessableEntity, "Failed to deserialize body: "+err.Error())
-		} else {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) || errors.Is(err, io.ErrUnexpectedEOF) {
 			Error(w, http.StatusBadRequest, "Не удалось разобрать тело запроса")
+		} else {
+			Error(w, http.StatusUnprocessableEntity, "Failed to deserialize body: "+err.Error())
 		}
 		return false
 	}

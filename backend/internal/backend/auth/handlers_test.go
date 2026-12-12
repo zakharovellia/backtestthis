@@ -750,6 +750,7 @@ func TestUpdateUserRoleBodyValidation(t *testing.T) {
 		{"missing user_id", `{"role":"admin"}`, http.StatusUnprocessableEntity, `Failed to deserialize body: field "user_id" is required`},
 		{"null user_id", `{"user_id":null,"role":"admin"}`, http.StatusUnprocessableEntity, `Failed to deserialize body: field "user_id" must not be null`},
 		{"wrong type", `{"user_id":42,"role":"admin"}`, http.StatusUnprocessableEntity, ""},
+		{"malformed uuid", `{"user_id":"not-a-uuid","role":"admin"}`, http.StatusUnprocessableEntity, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
