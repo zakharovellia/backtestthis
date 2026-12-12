@@ -47,33 +47,62 @@ func NewPgStore(pool *pgxpool.Pool) *PgStore {
 // ListJobs reads every non-deleted job with its last run, system first,
 // then by lower(name).
 func (s *PgStore) ListJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+jobColumns+`,
-			r.id IS NOT NULL,
-			r.id, r.job_id, r.status, r."trigger", r.attempt, r.scheduled_for, r.started_at, r.finished_at, r.error, r.created_at
-		FROM scheduled_jobs j
-		LEFT JOIN LATERAL (
-			SELECT `+runColumns+`
-			FROM job_runs
-			WHERE job_id = j.id
-			ORDER BY created_at DESC, id DESC
-			LIMIT 1
-		) r ON true
-		WHERE j.deleted_at IS NULL
-		ORDER BY j.is_system DESC, lower(j.name)`)
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+jobColumns+` FROM scheduled_jobs
+		WHERE deleted_at IS NULL
+		ORDER BY is_system DESC, lower(name)`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	jobs := []Job{}
+	ids := []uuid.UUID{}
+	var scanErr error
 	for rows.Next() {
-		job, err := scanJobWithRun(rows)
+		job, err := scanJob(rows)
+		if err != nil {
+			scanErr = err
+			break
+		}
+		jobs = append(jobs, job)
+		ids = append(ids, job.ID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if len(jobs) == 0 {
+		return jobs, nil
+	}
+	runRows, err := s.pool.Query(ctx,
+		`SELECT `+runColumns+` FROM job_runs
+		WHERE job_id = ANY($1)
+		ORDER BY created_at DESC, id DESC`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer runRows.Close()
+	seen := map[uuid.UUID]bool{}
+	for runRows.Next() {
+		run, err := scanRun(runRows)
 		if err != nil {
 			return nil, err
 		}
-		jobs = append(jobs, job)
+		if !seen[run.JobID] {
+			seen[run.JobID] = true
+			for i := range jobs {
+				if jobs[i].ID == run.JobID {
+					last := run
+					jobs[i].LastRun = &last
+					break
+				}
+			}
+		}
 	}
-	return jobs, rows.Err()
+	return jobs, runRows.Err()
 }
 
 // GetJob reads one non-deleted job by id.
@@ -254,27 +283,6 @@ func scanJob(row pgx.Row) (Job, error) {
 		&j.CreatedAt, &j.UpdatedAt)
 	if err != nil {
 		return Job{}, err
-	}
-	return j, nil
-}
-
-// scanJobWithRun scans a job row joined with its optional last run.
-func scanJobWithRun(row pgx.Row) (Job, error) {
-	var j Job
-	var hasRun bool
-	var run Run
-	err := row.Scan(&j.ID, &j.Name, &j.JobType, &j.Enabled, &j.IsSystem, &j.ScheduleKind,
-		&j.CronExpr, &j.Timezone, &j.IntervalSeconds, &j.RunAt, &j.OverlapPolicy, &j.MisfirePolicy,
-		&j.TimeoutSeconds, &j.MaxAttempts, &j.Params, &j.NextRunAt, &j.LastRunAt, &j.DeletedAt,
-		&j.CreatedAt, &j.UpdatedAt,
-		&hasRun,
-		&run.ID, &run.JobID, &run.Status, &run.Trigger, &run.Attempt, &run.ScheduledFor,
-		&run.StartedAt, &run.FinishedAt, &run.Error, &run.CreatedAt)
-	if err != nil {
-		return Job{}, err
-	}
-	if hasRun {
-		j.LastRun = &run
 	}
 	return j, nil
 }
