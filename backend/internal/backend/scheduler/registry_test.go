@@ -38,9 +38,8 @@ func TestJobTypesCatalog(t *testing.T) {
 	if crypto.Title == "" || crypto.Description == "" {
 		t.Error("crypto title or description empty")
 	}
-	var schema map[string]any
-	if err := json.Unmarshal([]byte(crypto.ParamsSchema), &schema); err != nil {
-		t.Errorf("params_schema is not JSON: %v", err)
+	if len(crypto.ParamsSchema) != 0 {
+		t.Errorf("crypto params fields %v, want none", crypto.ParamsSchema)
 	}
 	if string(crypto.DefaultParams) != "{}" {
 		t.Errorf("default_params %s, want {}", crypto.DefaultParams)

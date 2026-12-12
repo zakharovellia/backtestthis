@@ -20,16 +20,23 @@ type Handlers struct {
 	Svc *Service
 }
 
+// paramsSchemaView renders a type's parameter declarations as the object
+// the dashboard parses: {"fields":[{"key","type","required"}]}. The
+// fields array stays an array even when a type declares none.
+type paramsSchemaView struct {
+	Fields []ParamField `json:"fields"`
+}
+
 // TypeView is the JSON shape of a registered job type.
 type TypeView struct {
-	Code               string          `json:"code"`
-	Title              string          `json:"title"`
-	Description        string          `json:"description"`
-	ParamsSchema       string          `json:"params_schema"`
-	DefaultParams      json.RawMessage `json:"default_params"`
-	MinIntervalSeconds int             `json:"min_interval_seconds"`
-	TimeoutSeconds     int             `json:"timeout_seconds"`
-	MaxAttempts        int             `json:"max_attempts"`
+	Type               string           `json:"type"`
+	Title              string           `json:"title"`
+	Description        string           `json:"description"`
+	ParamsSchema       paramsSchemaView `json:"params_schema"`
+	DefaultParams      json.RawMessage  `json:"default_params"`
+	MinIntervalSeconds int              `json:"min_interval_seconds"`
+	TimeoutSeconds     int              `json:"timeout_seconds"`
+	MaxAttempts        int              `json:"max_attempts"`
 }
 
 // RunView is the JSON shape of a job run.
@@ -133,10 +140,10 @@ func (h *Handlers) FetchJobTypes(w http.ResponseWriter, r *http.Request) {
 	views := make([]TypeView, 0, len(h.Svc.JobTypes()))
 	for _, t := range h.Svc.JobTypes() {
 		views = append(views, TypeView{
-			Code:               t.Code,
+			Type:               t.Code,
 			Title:              t.Title,
 			Description:        t.Description,
-			ParamsSchema:       t.ParamsSchema,
+			ParamsSchema:       paramsSchemaView{Fields: append([]ParamField{}, t.ParamsSchema...)},
 			DefaultParams:      t.DefaultParams,
 			MinIntervalSeconds: t.MinIntervalSeconds,
 			TimeoutSeconds:     t.TimeoutSeconds,

@@ -58,8 +58,9 @@ pass "1 startup seeds five system jobs"
 # 2. job type catalog
 req GET "$BASE/api/FetchJobTypes" "${ADMIN[@]}"
 expect_status "2 fetch job types status" 200
-TYPES_COUNT=$(grep -o '"code":"quotes\.' "$BODY" | wc -l)
+TYPES_COUNT=$(grep -o '"type":"quotes\.' "$BODY" | wc -l)
 [ "$TYPES_COUNT" = "5" ] || fail "2 expected 5 job types, got $TYPES_COUNT"
+expect_body "2 params schema object" '"params_schema":{"fields":[]}'
 expect_body "2 crypto min interval" '"min_interval_seconds":60'
 expect_body "2 backfill timeout" '"timeout_seconds":3600'
 pass "2 GET /api/FetchJobTypes lists five types"

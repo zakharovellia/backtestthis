@@ -237,17 +237,29 @@ func TestSchedulerRoutesNeedJSONContentType(t *testing.T) {
 	assertStatus(t, rec, http.StatusUnsupportedMediaType)
 }
 
-// typeView mirrors the API's job type shape with its own JSON tags, so a
-// wrong field name or type cannot pass by matching the production struct.
+// typeFieldView mirrors one dashboard param field: the parser reads the
+// keys key, type, and required.
+type typeFieldView struct {
+	Key      string `json:"key"`
+	Kind     string `json:"type"`
+	Required bool   `json:"required"`
+}
+
+// typeView mirrors the dashboard's FetchJobTypes parser with its own JSON
+// tags, so a renamed key decodes empty and fails the test.
 type typeView struct {
-	Code               string          `json:"code"`
+	Type               string          `json:"type"`
 	Title              string          `json:"title"`
 	Description        string          `json:"description"`
-	ParamsSchema       string          `json:"params_schema"`
+	ParamsSchema       typeSchemaView  `json:"params_schema"`
 	DefaultParams      json.RawMessage `json:"default_params"`
 	MinIntervalSeconds int             `json:"min_interval_seconds"`
 	TimeoutSeconds     int             `json:"timeout_seconds"`
 	MaxAttempts        int             `json:"max_attempts"`
+}
+
+type typeSchemaView struct {
+	Fields []typeFieldView `json:"fields"`
 }
 
 func TestFetchJobTypes(t *testing.T) {
@@ -262,18 +274,27 @@ func TestFetchJobTypes(t *testing.T) {
 	if len(body.Types) != 5 {
 		t.Fatalf("types %d, want 5", len(body.Types))
 	}
-	byCode := map[string]typeView{}
+	byType := map[string]typeView{}
 	for _, typ := range body.Types {
-		byCode[typ.Code] = typ
+		byType[typ.Type] = typ
+		if typ.Type == "" {
+			t.Errorf("type %q decodes without a type key", typ.Title)
+		}
+		if typ.ParamsSchema.Fields == nil {
+			t.Errorf("type %s renders no fields array", typ.Type)
+		}
+		if len(typ.ParamsSchema.Fields) != 0 {
+			t.Errorf("type %s declares fields %v, want none", typ.Type, typ.ParamsSchema.Fields)
+		}
 	}
-	crypto := byCode["quotes.freshness.crypto"]
+	crypto := byType["quotes.freshness.crypto"]
 	if crypto.MinIntervalSeconds != 60 || crypto.TimeoutSeconds != 300 || crypto.MaxAttempts != 3 {
 		t.Errorf("crypto %+v", crypto)
 	}
-	if crypto.ParamsSchema == "" || string(crypto.DefaultParams) != "{}" {
-		t.Errorf("crypto schema %q params %s", crypto.ParamsSchema, crypto.DefaultParams)
+	if string(crypto.DefaultParams) != "{}" {
+		t.Errorf("crypto params %s, want {}", crypto.DefaultParams)
 	}
-	if _, ok := byCode["quotes.backfill"]; !ok {
+	if _, ok := byType["quotes.backfill"]; !ok {
 		t.Error("quotes.backfill missing")
 	}
 }

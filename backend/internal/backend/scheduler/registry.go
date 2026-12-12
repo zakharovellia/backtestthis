@@ -7,13 +7,21 @@ import (
 	"sort"
 )
 
+// ParamField declares one job parameter. Kind is one of int, string,
+// bool, or string_array.
+type ParamField struct {
+	Key      string `json:"key"`
+	Kind     string `json:"type"`
+	Required bool   `json:"required"`
+}
+
 // JobType describes one registered job type: what it does, which parameters
 // it accepts, and the limits every job of the type runs under.
 type JobType struct {
 	Code                 string
 	Title                string
 	Description          string
-	ParamsSchema         string
+	ParamsSchema         []ParamField
 	DefaultParams        json.RawMessage
 	MinIntervalSeconds   int
 	TimeoutSeconds       int
@@ -38,7 +46,6 @@ var jobTypes = []JobType{
 		Code:                 "quotes.freshness.crypto",
 		Title:                "Свежесть котировок: крипто",
 		Description:          "Проверяет свежесть минутных котировок криптобирж и планирует догрузку отставших символов.",
-		ParamsSchema:         `{"type":"object","properties":{},"additionalProperties":false}`,
 		DefaultParams:        json.RawMessage(`{}`),
 		MinIntervalSeconds:   60,
 		TimeoutSeconds:       300,
@@ -51,7 +58,6 @@ var jobTypes = []JobType{
 		Code:                 "quotes.freshness.moex",
 		Title:                "Свежесть котировок: MOEX",
 		Description:          "Проверяет свежесть минутных котировок MOEX и планирует догрузку отставших символов.",
-		ParamsSchema:         `{"type":"object","properties":{},"additionalProperties":false}`,
 		DefaultParams:        json.RawMessage(`{}`),
 		MinIntervalSeconds:   60,
 		TimeoutSeconds:       300,
@@ -64,7 +70,6 @@ var jobTypes = []JobType{
 		Code:                 "quotes.freshness.moex-night",
 		Title:                "Свежесть котировок: MOEX (вечерняя сессия)",
 		Description:          "Проверяет свежесть котировок вечерней сессии MOEX и планирует догрузку отставших символов.",
-		ParamsSchema:         `{"type":"object","properties":{},"additionalProperties":false}`,
 		DefaultParams:        json.RawMessage(`{}`),
 		MinIntervalSeconds:   60,
 		TimeoutSeconds:       300,
@@ -77,7 +82,6 @@ var jobTypes = []JobType{
 		Code:                 "quotes.backfill",
 		Title:                "Догрузка истории котировок",
 		Description:          "Догружает недостающую историю минутных котировок по расписанию.",
-		ParamsSchema:         `{"type":"object","properties":{},"additionalProperties":false}`,
 		DefaultParams:        json.RawMessage(`{}`),
 		MinIntervalSeconds:   60,
 		TimeoutSeconds:       3600,
@@ -90,7 +94,6 @@ var jobTypes = []JobType{
 		Code:                 "quotes.reconcile",
 		Title:                "Сверка котировок",
 		Description:          "Сверяет загруженные котировки с источниками и исправляет расхождения.",
-		ParamsSchema:         `{"type":"object","properties":{},"additionalProperties":false}`,
 		DefaultParams:        json.RawMessage(`{}`),
 		MinIntervalSeconds:   60,
 		TimeoutSeconds:       1800,
