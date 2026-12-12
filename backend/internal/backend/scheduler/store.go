@@ -78,31 +78,30 @@ func (s *PgStore) ListJobs(ctx context.Context) ([]Job, error) {
 		return jobs, nil
 	}
 	runRows, err := s.pool.Query(ctx,
-		`SELECT `+runColumns+` FROM job_runs
+		`SELECT DISTINCT ON (job_id) `+runColumns+` FROM job_runs
 		WHERE job_id = ANY($1)
-		ORDER BY created_at DESC, id DESC`, ids)
+		ORDER BY job_id, created_at DESC, id DESC`, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer runRows.Close()
-	seen := map[uuid.UUID]bool{}
+	lastByJob := map[uuid.UUID]Run{}
 	for runRows.Next() {
 		run, err := scanRun(runRows)
 		if err != nil {
 			return nil, err
 		}
-		if !seen[run.JobID] {
-			seen[run.JobID] = true
-			for i := range jobs {
-				if jobs[i].ID == run.JobID {
-					last := run
-					jobs[i].LastRun = &last
-					break
-				}
-			}
+		lastByJob[run.JobID] = run
+	}
+	if err := runRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range jobs {
+		if run, ok := lastByJob[jobs[i].ID]; ok {
+			jobs[i].LastRun = &run
 		}
 	}
-	return jobs, runRows.Err()
+	return jobs, nil
 }
 
 // GetJob reads one non-deleted job by id.
@@ -269,9 +268,13 @@ func (s *PgStore) ListRuns(ctx context.Context, filter RunsFilter) ([]Run, int, 
 		args = append(args, *filter.Status)
 		where += fmt.Sprintf(" AND status = $%d", len(args))
 	}
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM job_runs`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	args = append(args, filter.Limit, filter.Offset)
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+runColumns+`, count(*) OVER () AS total
+		SELECT `+runColumns+`
 		FROM job_runs`+where+`
 		ORDER BY created_at DESC, id DESC
 		LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
@@ -280,16 +283,12 @@ func (s *PgStore) ListRuns(ctx context.Context, filter RunsFilter) ([]Run, int, 
 	}
 	defer rows.Close()
 	runs := []Run{}
-	total := 0
 	for rows.Next() {
-		var run Run
-		var count int64
-		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.Trigger, &run.Attempt,
-			&run.ScheduledFor, &run.StartedAt, &run.FinishedAt, &run.Error, &run.CreatedAt, &count); err != nil {
+		run, err := scanRun(rows)
+		if err != nil {
 			return nil, 0, err
 		}
 		runs = append(runs, run)
-		total = int(count)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err

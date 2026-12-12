@@ -334,6 +334,13 @@ func TestPgListRunsFilterPaginationTotal(t *testing.T) {
 	if total != 0 || len(runs) != 0 {
 		t.Errorf("cancelled filter total %d len %d, want 0/0", total, len(runs))
 	}
+	runs, total, err = store.ListRuns(ctx, scheduler.RunsFilter{JobID: &jobID, Limit: 50, Offset: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 3 || len(runs) != 0 {
+		t.Errorf("offset past the end total %d len %d, want 3/0", total, len(runs))
+	}
 }
 
 func TestPgSeedSystemJobsIdempotent(t *testing.T) {
