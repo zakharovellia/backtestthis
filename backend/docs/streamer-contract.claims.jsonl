@@ -1,0 +1,63 @@
+{"id":"db_schema_default","citation":"streamer/internal/config/config.go:66","contains":"schemaIdent(\"DB_SCHEMA\", \"backtestthis\")"}
+{"id":"secrets_env_required","citation":"streamer/internal/config/config.go:81-84","contains":"PROVIDER_SECRETS_KEY"}
+{"id":"poll_default","citation":"streamer/internal/config/config.go:89","contains":"STREAMER_POLL_SECONDS\", 2"}
+{"id":"watch_ttl_default","citation":"streamer/internal/config/config.go:93","contains":"STREAMER_WATCH_TTL_SECONDS\", 90"}
+{"id":"gap_lookback_default","citation":"streamer/internal/config/config.go:97","contains":"STREAMER_GAP_LOOKBACK_SECONDS\", 24*60*60"}
+{"id":"listen_default","citation":"streamer/internal/config/config.go:85","contains":"0.0.0.0:8090"}
+{"id":"search_path_wiring","citation":"streamer/cmd/streamer/main.go:50","contains":"RuntimeParams[\"search_path\"] = cfg.DB.Schema"}
+{"id":"exchanges_query","citation":"streamer/internal/calendar/calendar.go:139","contains":"SELECT code, timezone, is_24_7 FROM exchanges"}
+{"id":"sessions_query","citation":"streamer/internal/calendar/calendar.go:166","contains":"FROM trading_sessions"}
+{"id":"special_query","citation":"streamer/internal/calendar/calendar.go:188","contains":"FROM special_sessions"}
+{"id":"holidays_query","citation":"streamer/internal/calendar/calendar.go:217","contains":"FROM market_holidays"}
+{"id":"route_distinct_priority","citation":"streamer/internal/providers/routes.go:126-144","contains":"ORDER BY pe.exchange_code, pe.priority"}
+{"id":"route_history_join","citation":"streamer/internal/providers/routes.go:140","contains":"h.channel = 'history' AND h.is_active"}
+{"id":"route_service_connection","citation":"streamer/internal/providers/routes.go:142","contains":"pc.user_id IS NULL AND pc.is_active"}
+{"id":"secrets_left_join","citation":"streamer/internal/providers/routes.go:150","contains":"LEFT JOIN provider_connection_secrets s"}
+{"id":"resolve_select","citation":"streamer/internal/providers/resolve.go:68","contains":"SELECT s.symbol, s.exchange_code, m.provider_code"}
+{"id":"resolve_validity","citation":"streamer/internal/providers/resolve.go:73","contains":"m.valid_to IS NULL"}
+{"id":"resolve_exact_symbol","citation":"streamer/internal/providers/resolve.go:76","contains":"s.symbol = ANY($1)"}
+{"id":"quotes_1min_only","citation":"streamer/internal/providers/last_quote.go:28","contains":"q.\"interval\" = '1min'"}
+{"id":"watch_key","citation":"streamer/internal/watch/watch.go:17","contains":"const Key = \"streamer:watch\""}
+{"id":"watch_strict_ttl","citation":"streamer/internal/watch/watch.go:34","contains":"now.Before(time.Unix(seconds, 0).Add(ttl))"}
+{"id":"open_key_format","citation":"streamer/internal/model/model.go:67","contains":"\"live:open:\""}
+{"id":"bars_key_format","citation":"streamer/internal/model/model.go:72","contains":"\"live:bars:\""}
+{"id":"stamp_format","citation":"streamer/internal/model/model.go:24","contains":"Format(\"2006-01-02T15:04:05Z\")"}
+{"id":"snapshot_json_fields","citation":"streamer/internal/model/model.go:60-62","contains":"json:\"updated_at\""}
+{"id":"open_set_no_ttl","citation":"streamer/internal/pipeline/pipeline.go:43","contains":"p.redis.Set(ctx, model.OpenKey(symbol), raw, 0)"}
+{"id":"open_before_bars","citation":"streamer/internal/pipeline/pipeline.go:46-49","contains":"return p.Append(ctx, symbol, tick.Bar)"}
+{"id":"bars_score","citation":"streamer/internal/pipeline/pipeline.go:60","contains":"score := float64(bar.Datetime.Time().Unix())"}
+{"id":"bars_zadd","citation":"streamer/internal/pipeline/pipeline.go:61","contains":"ZAdd"}
+{"id":"retention_24h","citation":"streamer/internal/pipeline/pipeline.go:18","contains":"const Retention = 24 * time.Hour"}
+{"id":"trim_cutoff","citation":"streamer/internal/pipeline/pipeline.go:64-65","contains":"ZRemRangeByScore"}
+{"id":"last_bar_read","citation":"streamer/internal/pipeline/pipeline.go:73","contains":"ZRevRangeWithScores"}
+{"id":"vault_key_32","citation":"streamer/internal/vault/vault.go:27","contains":"len(decoded) != 32"}
+{"id":"vault_gcm","citation":"streamer/internal/vault/vault.go:34","contains":"cipher.NewGCM(block)"}
+{"id":"vault_key_version","citation":"streamer/internal/vault/vault.go:16","contains":"currentKeyVersion int16 = 1"}
+{"id":"vault_version_check","citation":"streamer/internal/vault/vault.go:43","contains":"keyVersion != v.keyVersion"}
+{"id":"vault_aad_uuid","citation":"streamer/internal/vault/vault.go:56","contains":"append(result, connectionID[:]...)"}
+{"id":"vault_aad_field","citation":"streamer/internal/vault/vault.go:57","contains":"append(result, fieldKey...)"}
+{"id":"vault_open_call","citation":"streamer/internal/providers/routes.go:112","contains":"secrets.Open"}
+{"id":"finam_token_secret","citation":"streamer/internal/provider/finam.go:52","contains":"connection.Secrets[\"token\"]"}
+{"id":"finam_session_path","citation":"streamer/internal/provider/finam.go:64","contains":"base+\"/v1/sessions\""}
+{"id":"finam_bearer","citation":"streamer/internal/provider/finam.go:158","contains":"\"Authorization\": \"Bearer \" + jwt"}
+{"id":"hyperliquid_coin","citation":"streamer/internal/provider/hyperliquid.go:43","contains":"sub.ExternalSymbol"}
+{"id":"hyperliquid_closed","citation":"streamer/internal/provider/hyperliquid.go:89","contains":"parsed.Data.End <= time.Now().UnixMilli()"}
+{"id":"bybit_subscribe","citation":"streamer/internal/provider/bybit.go:44","contains":"\"kline.1.\" + sub.ExternalSymbol"}
+{"id":"bybit_closed","citation":"streamer/internal/provider/bybit.go:86","contains":"Closed: kline.Confirm"}
+{"id":"finam_market_suffix","citation":"streamer/internal/provider/finam.go:93","contains":"sub.ExternalSymbol + \"@\" + sub.ExternalMarket"}
+{"id":"adapter_switch","citation":"streamer/internal/app/app.go:248","contains":"case \"hyperliquid\":"}
+{"id":"backfill_once","citation":"streamer/internal/app/app.go:136","contains":"current.backfilled = true"}
+{"id":"gap_no_data_lookback","citation":"streamer/internal/app/app.go:241","contains":"time.Now().Add(-a.options.GapLookback)"}
+{"id":"handler_timeout","citation":"streamer/internal/app/app.go:178","contains":"5*time.Second"}
+{"id":"health_200","citation":"streamer/internal/health/health.go:25","contains":"w.WriteHeader(http.StatusOK)"}
+{"id":"watch_backend_comment","citation":"streamer/internal/watch/watch.go:1-2","contains":"backend продлевает метку"}
+{"id":"snapshot_backend_comment","citation":"streamer/internal/model/model.go:57","contains":"формат market.OpenSnapshot"}
+{"id":"vault_backend_comment","citation":"streamer/internal/vault/vault.go:15","contains":"как в backend"}
+{"id":"test_snapshot_wire","citation":"streamer/internal/model/model_test.go:74","contains":"\"bar\":{\"datetime\":\"2026-12-03T10:17:00Z\""}
+{"id":"test_watch_boundary","citation":"streamer/internal/watch/watch_test.go:35","contains":"mark(now.Add(-ttl))"}
+{"id":"test_bars_idempotent","citation":"streamer/internal/pipeline/pipeline_test.go:67","contains":"len(members) != 1"}
+{"id":"test_vault_foreign_scope","citation":"streamer/internal/vault/vault_test.go:67","contains":"uuid.New(), \"token\""}
+{"id":"test_fixture_url","citation":"streamer/internal/providers/helpers_test.go:89","contains":"wss://api.finam.ru/ws"}
+{"id":"testFixtureNonceBackendFormat","citation":"streamer/internal/providers/helpers_test.go:221-223","contains":"append(aad, fieldKey...)"}
+{"id":"from_env_call","citation":"streamer/cmd/streamer/main.go:34","contains":"config.FromEnv()"}
+{"id":"redis_ping","citation":"streamer/cmd/streamer/main.go:66","contains":"redisClient.Ping(ctx).Err()"}
