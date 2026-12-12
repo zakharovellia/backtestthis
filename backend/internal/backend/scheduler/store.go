@@ -24,7 +24,7 @@ type Store interface {
 	SeedSystemJobs(ctx context.Context, jobs []Job) error
 }
 
-const jobColumns = `id, name, job_type, enabled, is_system, schedule_kind, cron_expr, timezone,
+const jobColumns = `id, name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone,
 	interval_seconds, run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params,
 	next_run_at, last_run_at, deleted_at, created_at, updated_at`
 
@@ -122,11 +122,11 @@ func (s *PgStore) GetJob(ctx context.Context, id uuid.UUID) (Job, error) {
 func (s *PgStore) InsertJob(ctx context.Context, job Job) (Job, error) {
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO scheduled_jobs
-			(name, job_type, enabled, is_system, schedule_kind, cron_expr, timezone, interval_seconds,
+			(name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone, interval_seconds,
 			run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params, next_run_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING `+jobColumns,
-		job.Name, job.JobType, job.Enabled, job.IsSystem, job.ScheduleKind, job.CronExpr, job.Timezone,
+		job.Name, job.Description, job.JobType, job.Enabled, job.IsSystem, job.ScheduleKind, job.CronExpr, job.Timezone,
 		job.IntervalSeconds, job.RunAt, job.OverlapPolicy, job.MisfirePolicy, job.TimeoutSeconds,
 		job.MaxAttempts, job.Params, job.NextRunAt)
 	created, err := scanJob(row)
@@ -143,12 +143,12 @@ func (s *PgStore) InsertJob(ctx context.Context, job Job) (Job, error) {
 func (s *PgStore) UpdateJob(ctx context.Context, job Job, expectedUpdatedAt time.Time) (Job, error) {
 	row := s.pool.QueryRow(ctx, `
 		UPDATE scheduled_jobs SET
-			name = $2, enabled = $3, schedule_kind = $4, cron_expr = $5, timezone = $6,
-			interval_seconds = $7, run_at = $8, overlap_policy = $9, misfire_policy = $10,
-			params = $11, next_run_at = $12, updated_at = now()
-		WHERE id = $1 AND deleted_at IS NULL AND date_trunc('second', updated_at) = $13
+			name = $2, description = $3, enabled = $4, schedule_kind = $5, cron_expr = $6, timezone = $7,
+			interval_seconds = $8, run_at = $9, overlap_policy = $10, misfire_policy = $11,
+			params = $12, next_run_at = $13, updated_at = now()
+		WHERE id = $1 AND deleted_at IS NULL AND date_trunc('second', updated_at) = $14
 		RETURNING `+jobColumns,
-		job.ID, job.Name, job.Enabled, job.ScheduleKind, job.CronExpr, job.Timezone,
+		job.ID, job.Name, job.Description, job.Enabled, job.ScheduleKind, job.CronExpr, job.Timezone,
 		job.IntervalSeconds, job.RunAt, job.OverlapPolicy, job.MisfirePolicy, job.Params,
 		job.NextRunAt, expectedUpdatedAt)
 	updated, err := scanJob(row)
@@ -302,11 +302,11 @@ func (s *PgStore) SeedSystemJobs(ctx context.Context, jobs []Job) error {
 	for _, job := range jobs {
 		if _, err := s.pool.Exec(ctx, `
 			INSERT INTO scheduled_jobs
-				(name, job_type, enabled, is_system, schedule_kind, cron_expr, timezone, interval_seconds,
+				(name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone, interval_seconds,
 				run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params, next_run_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			ON CONFLICT DO NOTHING`,
-			job.Name, job.JobType, job.Enabled, job.IsSystem, job.ScheduleKind, job.CronExpr,
+			job.Name, job.Description, job.JobType, job.Enabled, job.IsSystem, job.ScheduleKind, job.CronExpr,
 			job.Timezone, job.IntervalSeconds, job.RunAt, job.OverlapPolicy, job.MisfirePolicy,
 			job.TimeoutSeconds, job.MaxAttempts, job.Params, job.NextRunAt); err != nil {
 			return err
@@ -317,7 +317,7 @@ func (s *PgStore) SeedSystemJobs(ctx context.Context, jobs []Job) error {
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.Name, &j.JobType, &j.Enabled, &j.IsSystem, &j.ScheduleKind,
+	err := row.Scan(&j.ID, &j.Name, &j.Description, &j.JobType, &j.Enabled, &j.IsSystem, &j.ScheduleKind,
 		&j.CronExpr, &j.Timezone, &j.IntervalSeconds, &j.RunAt, &j.OverlapPolicy, &j.MisfirePolicy,
 		&j.TimeoutSeconds, &j.MaxAttempts, &j.Params, &j.NextRunAt, &j.LastRunAt, &j.DeletedAt,
 		&j.CreatedAt, &j.UpdatedAt)

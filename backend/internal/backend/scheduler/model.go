@@ -44,6 +44,7 @@ const (
 type Job struct {
 	ID              uuid.UUID
 	Name            string
+	Description     string
 	JobType         string
 	Enabled         bool
 	IsSystem        bool
@@ -142,6 +143,7 @@ func valueIfSet[T any](o Optional[T]) (T, bool) {
 // max_attempts are not fields: the registry pins them per job type.
 type CreateInput struct {
 	Name            string                    `json:"name"`
+	Description     Optional[string]          `json:"description" presence:"optional"`
 	JobType         string                    `json:"job_type"`
 	ScheduleKind    string                    `json:"schedule_kind"`
 	CronExpr        Optional[string]          `json:"cron_expr" presence:"optional"`
@@ -157,6 +159,7 @@ type CreateInput struct {
 // UpdateInput carries the partial-update fields of PUT /api/UpdateJob.
 type UpdateInput struct {
 	Name            Optional[string]          `json:"name" presence:"optional"`
+	Description     Optional[string]          `json:"description" presence:"optional"`
 	JobType         Optional[string]          `json:"job_type" presence:"optional"`
 	ScheduleKind    Optional[string]          `json:"schedule_kind" presence:"optional"`
 	CronExpr        Optional[string]          `json:"cron_expr" presence:"optional"`
@@ -179,6 +182,9 @@ func (in CreateInput) job() Job {
 		ScheduleKind:  in.ScheduleKind,
 		Enabled:       true,
 		OverlapPolicy: PolicyForbid,
+	}
+	if v, ok := valueIfSet(in.Description); ok {
+		job.Description = strings.TrimSpace(v)
 	}
 	switch in.ScheduleKind {
 	case KindCron:

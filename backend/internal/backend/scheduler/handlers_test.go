@@ -40,6 +40,7 @@ type runView struct {
 type jobView struct {
 	ID              uuid.UUID       `json:"id"`
 	Name            string          `json:"name"`
+	Description     string          `json:"description"`
 	JobType         string          `json:"job_type"`
 	Enabled         bool            `json:"enabled"`
 	IsSystem        bool            `json:"is_system"`
@@ -541,6 +542,72 @@ func TestCreateJobIgnoresTimeoutAndAttempts(t *testing.T) {
 	decodeBody(t, rec, &job)
 	if job.TimeoutSeconds != 300 || job.MaxAttempts != 3 {
 		t.Errorf("limits %d/%d, want registry 300/3", job.TimeoutSeconds, job.MaxAttempts)
+	}
+}
+
+func TestCreateJobDescription(t *testing.T) {
+	store := newFakeStore()
+	handler := newSchedulerServer(store)
+	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
+		`{"name":"described","description":"  Проверка свежести  ","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	var job jobView
+	decodeBody(t, rec, &job)
+	if job.Description != "Проверка свежести" {
+		t.Errorf("description %q, want trimmed", job.Description)
+	}
+
+	// Empty stays empty: the field is optional and may be blank.
+	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
+		`{"name":"blank","description":"","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	decodeBody(t, rec, &job)
+	if job.Description != "" {
+		t.Errorf("description %q, want empty", job.Description)
+	}
+
+	// More than 200 runes after trimming is a 422.
+	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
+		`{"name":"long","description":"`+strings.Repeat("ж", 201)+`","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusUnprocessableEntity)
+	assertDetail(t, rec, "Описание задания не может превышать 200 символов")
+}
+
+func TestUpdateJobDescriptionPartial(t *testing.T) {
+	store := newFakeStore()
+	store.setClock(time.Now().UTC())
+	handler := newSchedulerServer(store)
+	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
+		`{"name":"desc-partial","description":"before","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	var job jobView
+	decodeBody(t, rec, &job)
+	if job.Description != "before" {
+		t.Fatalf("description %q, want before", job.Description)
+	}
+
+	// Absence leaves the stored description; null counts as absence.
+	rec = doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"description":null}`, job.ID, job.UpdatedAt),
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	var updated jobView
+	decodeBody(t, rec, &updated)
+	if updated.Description != "before" {
+		t.Errorf("description after null %q, want unchanged", updated.Description)
+	}
+
+	rec = doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"description":"after "}`, updated.ID, updated.UpdatedAt),
+		withCookie(adminCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	decodeBody(t, rec, &updated)
+	if updated.Description != "after" {
+		t.Errorf("description %q, want after", updated.Description)
 	}
 }
 

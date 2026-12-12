@@ -79,6 +79,9 @@ func (s *Service) UpdateJob(ctx context.Context, id uuid.UUID, expectedUpdatedAt
 	if v, ok := valueIfSet(in.Name); ok {
 		job.Name = strings.TrimSpace(v)
 	}
+	if v, ok := valueIfSet(in.Description); ok {
+		job.Description = strings.TrimSpace(v)
+	}
 	switch job.ScheduleKind {
 	case KindCron:
 		setOptional(in.CronExpr, &job.CronExpr)
@@ -175,6 +178,9 @@ func (s *Service) SeedSystemJobs(ctx context.Context) error {
 func (j *Job) validateAndCompute(now time.Time, setRunAt bool) error {
 	if n := utf8.RuneCountInString(j.Name); n < 1 || n > 120 {
 		return &ValidationError{"Имя задания должно быть от 1 до 120 символов после обрезки пробелов"}
+	}
+	if n := utf8.RuneCountInString(j.Description); n > 200 {
+		return &ValidationError{"Описание задания не может превышать 200 символов"}
 	}
 	t, ok := JobTypeByCode(j.JobType)
 	if !ok {

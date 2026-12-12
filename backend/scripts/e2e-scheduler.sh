@@ -74,13 +74,19 @@ pass "3 CreateJob interval below minimum -> 422"
 
 # 4. valid interval job with computed next_run_at
 req POST "$BASE/api/CreateJob" "${ADMIN[@]}" -H "Content-Type: application/json" \
-  --data-raw '{"name":"e2e-interval","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":120}'
+  --data-raw '{"name":"e2e-interval","description":"Ленивая проверка свежести","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":120}'
 expect_status "4 create interval job" 200
+expect_body "4 description echoed" '"description":"Ленивая проверка свежести"'
 expect_body "4 next_run_at present" '"next_run_at":"2'
 JOB_ID=$(grep -o '"id":"[0-9a-f-]*"' "$BODY" | head -1 | cut -d'"' -f4)
 UPDATED_AT=$(grep -o '"updated_at":"[^"]*"' "$BODY" | cut -d'"' -f4)
 [ -n "$JOB_ID" ] || fail "4 create response carries no id"
 pass "4 CreateJob interval -> 200 with next_run_at"
+
+req POST "$BASE/api/CreateJob" "${ADMIN[@]}" -H "Content-Type: application/json" \
+  --data-raw '{"name":"e2e-long-desc","description":"'"$(printf 'ж%.0s' $(seq 201))"'","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}'
+expect_status "4b description over 200" 422
+expect_body "4b description text" "Описание задания не может превышать 200 символов"
 
 # 5. jobs sorted by lower(name)
 req POST "$BASE/api/CreateJob" "${ADMIN[@]}" -H "Content-Type: application/json" \

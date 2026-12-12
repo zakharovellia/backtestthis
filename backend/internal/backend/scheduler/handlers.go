@@ -57,6 +57,7 @@ type RunView struct {
 type JobView struct {
 	ID              uuid.UUID       `json:"id"`
 	Name            string          `json:"name"`
+	Description     string          `json:"description"`
 	JobType         string          `json:"job_type"`
 	Enabled         bool            `json:"enabled"`
 	IsSystem        bool            `json:"is_system"`
@@ -304,6 +305,7 @@ func jobViewFrom(job Job) JobView {
 	view := JobView{
 		ID:              job.ID,
 		Name:            job.Name,
+		Description:     job.Description,
 		JobType:         job.JobType,
 		Enabled:         job.Enabled,
 		IsSystem:        job.IsSystem,

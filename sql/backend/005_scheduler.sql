@@ -3,6 +3,7 @@ BEGIN;
 CREATE TABLE IF NOT EXISTS backtestthis.scheduled_jobs (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     name text NOT NULL,
+    description text NOT NULL DEFAULT '',
     job_type text NOT NULL,
     enabled boolean NOT NULL DEFAULT true,
     is_system boolean NOT NULL DEFAULT false,
