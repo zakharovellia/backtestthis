@@ -268,6 +268,19 @@ func RequireActor(svc *Service, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// RequireSession passes only session actors: creation endpoints that
+// attribute their object to a user's login answer 403 to service tokens.
+func RequireSession(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := ActorFromContext(r.Context())
+		if !ok || actor.Kind != KindSession {
+			forbidden(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // RequireAdmin passes only session actors with the admin role.
 func RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

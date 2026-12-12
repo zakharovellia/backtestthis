@@ -6,7 +6,9 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
@@ -15,6 +17,8 @@ type Deps struct {
 	Auth      *auth.Service
 	Scheduler *scheduler.Service
 	Market    *market.Service
+	Templates *templates.Service
+	Notes     *notes.Service
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -22,6 +26,8 @@ func New(deps Deps) http.Handler {
 	h := &auth.Handlers{Svc: deps.Auth}
 	s := &scheduler.Handlers{Svc: deps.Scheduler}
 	m := &market.Handlers{Svc: deps.Market}
+	t := &templates.Handlers{Svc: deps.Templates}
+	n := &notes.Handlers{Svc: deps.Notes}
 	return web.NewRouter(
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
@@ -42,5 +48,13 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodGet, Pattern: "/api/GetTradingHoursBatch", Handler: auth.RequireActor(deps.Auth, m.TradingHoursBatch)},
 		web.Route{Method: http.MethodGet, Pattern: "/api/FetchQuotes", Handler: auth.RequireActor(deps.Auth, m.Quotes)},
 		web.Route{Method: http.MethodGet, Pattern: "/api/GetLastQuote", Handler: auth.RequireActor(deps.Auth, m.LastQuote)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchInstrumentTemplates", Handler: auth.RequireActor(deps.Auth, t.FetchTemplates)},
+		web.Route{Method: http.MethodPost, Pattern: "/api/CreateInstrumentTemplate", Handler: auth.RequireActor(deps.Auth, auth.RequireSession(t.CreateTemplate))},
+		web.Route{Method: http.MethodPut, Pattern: "/api/UpdateInstrumentTemplate", Handler: auth.RequireActor(deps.Auth, t.UpdateTemplate)},
+		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteInstrumentTemplate", Handler: auth.RequireActor(deps.Auth, t.DeleteTemplate)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchSessionNotes", Handler: auth.RequireActor(deps.Auth, n.FetchNotes)},
+		web.Route{Method: http.MethodPost, Pattern: "/api/CreateSessionNote", Handler: auth.RequireActor(deps.Auth, auth.RequireSession(n.CreateNote))},
+		web.Route{Method: http.MethodPut, Pattern: "/api/UpdateSessionNote", Handler: auth.RequireActor(deps.Auth, n.UpdateNote)},
+		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteSessionNote", Handler: auth.RequireActor(deps.Auth, n.DeleteNote)},
 	)
 }

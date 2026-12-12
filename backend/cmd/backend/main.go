@@ -16,8 +16,10 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/config"
 	"github.com/zakharovellia/backtestthis/backend/internal/httpsrv"
 	"github.com/zakharovellia/backtestthis/backend/internal/logging"
@@ -84,9 +86,15 @@ func run() error {
 	if err := schedulerSvc.SeedSystemJobs(ctx); err != nil {
 		return fmt.Errorf("seed system jobs: %w", err)
 	}
-	marketSvc := market.NewService(market.NewPgStore(pool), market.NewHot(rdb))
+	marketStore := market.NewPgStore(pool)
+	marketSvc := market.NewService(marketStore, market.NewHot(rdb))
+	templatesSvc := templates.NewService(templates.NewPgStore(pool), marketStore)
+	notesSvc := notes.NewService(notes.NewPgStore(pool), marketStore)
 
-	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{Auth: svc, Scheduler: schedulerSvc, Market: marketSvc}))
+	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{
+		Auth: svc, Scheduler: schedulerSvc, Market: marketSvc,
+		Templates: templatesSvc, Notes: notesSvc,
+	}))
 
 	serveErr := make(chan error, 1)
 	go func() {
