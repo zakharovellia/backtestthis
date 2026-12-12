@@ -134,10 +134,10 @@ req POST "$BASE/api/RunJobNow" "${ADMIN[@]}" -H "Content-Type: application/json"
   --data-raw "{\"id\":\"$JOB_ID\"}"
 expect_status "8 run now" 200
 expect_body "8 run pending" '"status":"pending"'
-expect_body "8 run manual" '"trigger":"manual"'
-RUN_ID=$(grep -o '"id":"[0-9a-f-]*"' "$BODY" | head -1 | cut -d'"' -f4)
-[ -n "$RUN_ID" ] || fail "8 run response carries no id"
-pass "8 RunJobNow -> 200 pending manual run"
+expect_body "8 run job id" "\"id\":\"$JOB_ID\""
+RUN_ID=$(grep -o '"run_id":"[0-9a-f-]*"' "$BODY" | cut -d'"' -f4)
+[ -n "$RUN_ID" ] || fail "8 run response carries no run_id"
+pass "8 RunJobNow -> 200 with top-level id, run_id, status"
 
 req POST "$BASE/api/RunJobNow" "${ADMIN[@]}" -H "Content-Type: application/json" \
   --data-raw "{\"id\":\"$JOB_ID\"}"

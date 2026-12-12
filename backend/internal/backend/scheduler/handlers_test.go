@@ -934,14 +934,13 @@ func TestRunJobNow(t *testing.T) {
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/RunJobNow", fmt.Sprintf(`{"id":%q}`, forbid.ID), withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var body struct {
-		Run *runView `json:"run"`
+		ID     uuid.UUID `json:"id"`
+		RunID  uuid.UUID `json:"run_id"`
+		Status string    `json:"status"`
 	}
 	decodeBody(t, rec, &body)
-	if body.Run == nil || body.Run.Status != scheduler.RunPending || body.Run.Trigger != scheduler.TriggerManual {
-		t.Errorf("run %+v, want pending manual", body.Run)
-	}
-	if body.Run.Attempt != 1 {
-		t.Errorf("attempt %d, want 1", body.Run.Attempt)
+	if body.ID != forbid.ID || body.RunID == uuid.Nil || body.Status != scheduler.RunPending {
+		t.Errorf("run now {id %s run_id %s status %q}", body.ID, body.RunID, body.Status)
 	}
 
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/RunJobNow", fmt.Sprintf(`{"id":%q}`, forbid.ID), withCookie(adminCookieToken))

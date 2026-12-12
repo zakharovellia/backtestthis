@@ -93,8 +93,12 @@ type runsView struct {
 	Total int       `json:"total"`
 }
 
-type runWrapper struct {
-	Run *RunView `json:"run"`
+// runNowView is the JSON shape of POST /api/RunJobNow: the job, the run
+// it started, and the run's pending status.
+type runNowView struct {
+	ID     uuid.UUID `json:"id"`
+	RunID  uuid.UUID `json:"run_id"`
+	Status string    `json:"status"`
 }
 
 type idRequest struct {
@@ -226,8 +230,7 @@ func (h *Handlers) RunJobNow(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, err)
 		return
 	}
-	view := runViewFrom(run)
-	web.WriteJSON(w, http.StatusOK, runWrapper{Run: &view})
+	web.WriteJSON(w, http.StatusOK, runNowView{ID: req.ID, RunID: run.ID, Status: run.Status})
 }
 
 // FetchJobRuns lists run history with a total count.
