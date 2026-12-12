@@ -40,7 +40,7 @@ func TestUpsertUserConflictRefreshes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.IsAllowed || first.Role != "trader" {
+	if first.IsAllowed || first.Role != "trader" {
 		t.Errorf("new user %+v, want disallowed trader", first)
 	}
 	if first.LastLoginAt == nil {

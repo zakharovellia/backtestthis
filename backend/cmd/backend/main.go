@@ -1,0 +1,97 @@
+// Command backend serves the backtestthis HTTP API.
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
+	"github.com/zakharovellia/backtestthis/backend/internal/config"
+	"github.com/zakharovellia/backtestthis/backend/internal/httpsrv"
+	"github.com/zakharovellia/backtestthis/backend/internal/logging"
+	"github.com/zakharovellia/backtestthis/backend/internal/pg"
+	"github.com/zakharovellia/backtestthis/backend/internal/redisx"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("backend stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return err
+	}
+	logger, err := logging.New(cfg.LogLevel)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pg.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	rdb, err := redisx.New(cfg.RedisURL)
+	if err != nil {
+		return err
+	}
+	defer rdb.Close()
+	pingCtx, cancelPing := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelPing()
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		return err
+	}
+
+	svc := auth.NewService(
+		auth.NewPgStore(pool),
+		auth.NewRedisStateStore(rdb),
+		auth.NewOAuth(auth.OAuthConfig{
+			ClientID:     cfg.GitHubClientID,
+			Secret:       cfg.GitHubClientSecret,
+			AuthorizeURL: cfg.GitHubAuthorizeURL,
+			TokenURL:     cfg.GitHubTokenURL,
+			APIURL:       cfg.GitHubAPIURL,
+		}),
+		auth.ServiceConfig{
+			StateTTL:     cfg.StateTTL,
+			SessionDays:  cfg.SessionDays,
+			CookieSecure: cfg.CookieSecure,
+			CallbackURL:  cfg.AuthCallbackURL,
+		},
+	)
+	srv := httpsrv.New(cfg.HTTPAddr, server.New(svc))
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.ListenAndServe()
+	}()
+	slog.Info("backend listening", "addr", cfg.HTTPAddr)
+
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+	return srv.Shutdown(shutdownCtx)
+}
