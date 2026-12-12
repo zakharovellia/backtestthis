@@ -501,6 +501,19 @@ func TestMeRequiresCookie(t *testing.T) {
 	assertClearCookie(t, rec)
 }
 
+func TestMeRejectsBearer(t *testing.T) {
+	store := newFakeStore()
+	store.tokens[auth.HashToken("svc-token-0123456789abcdef")] = auth.ServiceToken{
+		Label:  "svc",
+		Scopes: []string{"users:read"},
+	}
+	handler := newTestServer(store, newFakeState(), newTestOAuth(t, http.StatusOK))
+	rec := doRequest(t, handler, http.MethodGet, "/api/AuthMe", withBearer("svc-token-0123456789abcdef"))
+	assertStatus(t, rec, http.StatusUnauthorized)
+	assertDetail(t, rec, "Требуется авторизация")
+	assertClearCookie(t, rec)
+}
+
 func TestMeReturnsUser(t *testing.T) {
 	store := newFakeStore()
 	admin, token := seedAdmin(store)

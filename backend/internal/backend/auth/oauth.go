@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // OAuthConfig points the client at one provider's OAuth endpoints.
@@ -26,11 +27,12 @@ type OAuth struct {
 	client *http.Client
 }
 
-// NewOAuth prepares the client; a nil HTTP client means http.DefaultClient.
+// NewOAuth prepares the client; a nil HTTP client means one with a 15s
+// timeout so a hanging provider endpoint cannot pin callback goroutines.
 func NewOAuth(cfg OAuthConfig) *OAuth {
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &OAuth{cfg: cfg, client: client}
 }

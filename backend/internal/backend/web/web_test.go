@@ -124,6 +124,14 @@ func TestApiJSONOptionalPointerFields(t *testing.T) {
 	}
 }
 
+func TestApiJSONNullBody(t *testing.T) {
+	rec := doApiJSON(t, `null`, apiJSONHeaders("application/json"))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("status %d, want 422", rec.Code)
+	}
+	assertDetail(t, rec, `Failed to deserialize body: field "user_id" is required`)
+}
+
 func TestApiJSONSyntaxError(t *testing.T) {
 	rec := doApiJSON(t, `{"user_id":`, apiJSONHeaders("application/json"))
 	if rec.Code != http.StatusBadRequest {
