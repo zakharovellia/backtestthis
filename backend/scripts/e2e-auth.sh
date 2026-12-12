@@ -2,108 +2,37 @@
 # End-to-end proof of the auth slice against real PostgreSQL and Redis.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PG_CONTAINER="bt-e2e-pg"
-REDIS_CONTAINER="bt-e2e-redis"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e.sh"
+
 STUB_CONTAINER="bt-e2e-stub"
-BACKEND_CONTAINER="bt-e2e-backend"
-PG_PORT=55432
-REDIS_PORT=56379
-BACKEND_PORT=18080
 STUB_PORT=8081
-BIN_DIR="$ROOT/backend/bin"
-E2E_TMP="$(mktemp -d)"
 
-cleanup() {
-  docker rm -f "$BACKEND_CONTAINER" "$STUB_CONTAINER" "$PG_CONTAINER" "$REDIS_CONTAINER" >/dev/null 2>&1 || true
-  rm -rf "$E2E_TMP"
-}
-trap cleanup EXIT
+trap 'e2e_cleanup "$STUB_CONTAINER"' EXIT
 
-docker rm -f "$BACKEND_CONTAINER" "$STUB_CONTAINER" "$PG_CONTAINER" "$REDIS_CONTAINER" >/dev/null 2>&1 || true
-docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=pass -p "$PG_PORT:5432" postgres:16-alpine >/dev/null
-docker run -d --name "$REDIS_CONTAINER" -p "$REDIS_PORT:6379" redis:7-alpine >/dev/null
+e2e_start_db
+e2e_apply_migrations
+e2e_build
 
-pg_ready() { docker exec "$PG_CONTAINER" pg_isready -U postgres -q 2>/dev/null; }
-redis_ready() { [ "$(docker exec "$REDIS_CONTAINER" redis-cli ping 2>/dev/null)" = "PONG" ]; }
+docker rm -f "$STUB_CONTAINER" >/dev/null 2>&1 || true
+docker run -d --name "$STUB_CONTAINER" --network host -v "$E2E_BIN_DIR":/app:ro alpine:3.20 /app/githubstub >/dev/null
 
-for _ in $(seq 1 60); do pg_ready && break; sleep 1; done
-pg_ready || { echo "FAIL postgres did not become ready"; exit 1; }
-for _ in $(seq 1 60); do redis_ready && break; sleep 1; done
-redis_ready || { echo "FAIL redis did not become ready"; exit 1; }
-
-docker exec -i "$PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q < "$ROOT/sql/backend/001_auth.sql"
-
-mkdir -p "$BIN_DIR"
-docker run --rm -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build -w /w/backend \
-  golang:1.27-alpine sh -c "CGO_ENABLED=0 go build -o bin/backend ./cmd/backend && CGO_ENABLED=0 go build -o bin/githubstub ./scripts/githubstub"
-
-if command -v curl >/dev/null 2>&1; then
-  http() { curl -sS "$@"; }
-else
-  http() {
-    local args=()
-    local arg
-    for arg in "$@"; do
-      args+=("${arg/#$E2E_TMP//e2e}")
-    done
-    docker run --rm --network host --user "$(id -u):$(id -g)" -v "$E2E_TMP":/e2e curlimages/curl "${args[@]}"
-  }
-fi
-
-docker run -d --name "$STUB_CONTAINER" --network host -v "$BIN_DIR":/app:ro alpine:3.20 /app/githubstub >/dev/null
-docker run -d --name "$BACKEND_CONTAINER" --network host -v "$BIN_DIR":/app:ro \
-  -e HTTP_ADDR=":$BACKEND_PORT" \
-  -e DATABASE_URL="postgres://postgres:pass@localhost:$PG_PORT/postgres" \
-  -e REDIS_URL="redis://localhost:$REDIS_PORT/0" \
+e2e_run_backend \
+  -e HTTP_ADDR=":$E2E_BACKEND_PORT" \
+  -e DATABASE_URL="postgres://postgres:pass@localhost:$E2E_PG_PORT/postgres" \
+  -e REDIS_URL="redis://localhost:$E2E_REDIS_PORT/0" \
   -e GITHUB_CLIENT_ID=test-id \
   -e GITHUB_CLIENT_SECRET=test-secret \
   -e GITHUB_AUTHORIZE_URL="http://localhost:$STUB_PORT/login/oauth/authorize" \
   -e GITHUB_TOKEN_URL="http://localhost:$STUB_PORT/login/oauth/access_token" \
   -e GITHUB_API_URL="http://localhost:$STUB_PORT" \
-  -e AUTH_CALLBACK_URL="http://localhost:$BACKEND_PORT/api/AuthCallback" \
-  -e AUTH_COOKIE_SECURE=false \
-  alpine:3.20 /app/backend >/dev/null
+  -e AUTH_CALLBACK_URL="http://localhost:$E2E_BACKEND_PORT/api/AuthCallback" \
+  -e AUTH_COOKIE_SECURE=false
 
-backend_ready() {
-  [ "$(http -o /dev/null -w '%{http_code}' "http://localhost:$BACKEND_PORT/health" 2>/dev/null)" = "200" ]
-}
-for _ in $(seq 1 30); do backend_ready && break; sleep 1; done
-backend_ready || { echo "FAIL backend did not become ready"; docker logs "$BACKEND_CONTAINER"; exit 1; }
-
-HEADERS="$E2E_TMP/headers"
-BODY="$E2E_TMP/body"
-STATUS=""
-
-req() {
-  local method=$1
-  local url=$2
-  shift 2
-  STATUS=$(http -o "$BODY" -D "$HEADERS" -w '%{http_code}' -X "$method" "$@" "$url")
-}
-
-fail() {
-  echo "FAIL $1"
-  echo "status: $STATUS"
-  echo "--- headers ---"
-  cat "$HEADERS"
-  echo "--- body ---"
-  cat "$BODY"
-  exit 1
-}
-
-expect_status() { [ "$STATUS" = "$2" ] || fail "$1 (expected status $2, got $STATUS)"; }
-expect_body() { grep -qF -- "$2" "$BODY" || fail "$1 (body missing: $2)"; }
-expect_header() { grep -qiF -- "$2" "$HEADERS" || fail "$1 (headers missing: $2)"; }
-expect_no_header() { if grep -qiF -- "$2" "$HEADERS"; then fail "$1 (headers unexpectedly contain: $2)"; fi; }
-pass() { echo "PASS $1"; }
-
-location() { grep -i '^location:' "$HEADERS" | head -1 | sed 's/^[Ll]ocation: *//' | tr -d '\r'; }
 state_of() { sed -n 's/.*[?&]state=\([0-9a-f]*\).*/\1/p'; }
-sql() { docker exec -i "$PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -qtA -c "$1"; }
-redis_cli() { docker exec "$REDIS_CONTAINER" redis-cli "$@"; }
+sql() { docker exec -i "$E2E_PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -qtA -c "$1"; }
+redis_cli() { docker exec "$E2E_REDIS_CONTAINER" redis-cli "$@"; }
 
-BASE="http://localhost:$BACKEND_PORT"
+BASE="http://localhost:$E2E_BACKEND_PORT"
 
 # 1. health
 req GET "$BASE/health"
