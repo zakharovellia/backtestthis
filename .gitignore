@@ -9,3 +9,5 @@ dist/
 
 # Go build output
 /streamer/cmd/streamer/streamer
+/backend/backend
+/backend/bin/
