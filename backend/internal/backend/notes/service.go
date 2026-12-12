@@ -127,8 +127,11 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, in UpdateInput) 
 		}
 		n.Tags = tags
 	}
-	if v, ok := valueIfSet(in.Rating); ok {
-		rating, err := validRating(v)
+	switch {
+	case in.Rating.Provided() && in.Rating.IsNull():
+		n.Rating = nil
+	case in.Rating.Provided():
+		rating, err := validRating(in.Rating.Value())
 		if err != nil {
 			return Note{}, err
 		}
