@@ -107,6 +107,11 @@ func TestOpenRejectsForeignScope(t *testing.T) {
 	nonce, ciphertext, _ := v.Seal(connectionID, "token", "secret-value")
 
 	// One flipped AAD byte: a foreign connection id.
+	flipped := connectionID
+	flipped[15] ^= 0x01
+	if _, err := v.Open(flipped, "token", 1, nonce, ciphertext); err == nil {
+		t.Fatal("one flipped AAD byte accepted")
+	}
 	foreignID := uuid.New()
 	if bytes.Equal(foreignID[:], connectionID[:]) {
 		t.Fatal("uuid collision")
