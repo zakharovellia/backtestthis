@@ -131,7 +131,7 @@ type updateRoleRequest struct {
 // UpdateUserRole changes one user's role.
 func (h *Handlers) UpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	var req updateRoleRequest
-	if !web.ApiJSON(w, r, &req) {
+	if !web.ReadJSON(w, r, &req) {
 		return
 	}
 	actor, ok := ActorFromContext(r.Context())

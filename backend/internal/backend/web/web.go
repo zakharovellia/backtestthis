@@ -25,7 +25,7 @@ func (t Timestamp) MarshalJSON() ([]byte, error) {
 	return json.Marshal(time.Time(t).UTC().Format(time.RFC3339))
 }
 
-// MaxBodyBytes is the request body limit for JSON endpoints.
+// MaxBodyBytes is the default request body limit for JSON endpoints.
 const MaxBodyBytes = 2 << 20
 
 type errorBody struct {
@@ -44,32 +44,29 @@ func Error(w http.ResponseWriter, status int, detail string) {
 	WriteJSON(w, status, errorBody{Detail: detail})
 }
 
-// ApiJSON decodes a JSON request body into dst. It answers the request
-// itself and reports false when the body breaks the contract: a missing or
-// non-JSON Content-Type (400), a body over 2 MiB (413), broken syntax (400),
-// a payload that does not deserialize (422), or a missing or null required
-// field (422). True means dst is filled and required fields are present.
-func ApiJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	return decodeJSON(w, r, dst, http.StatusBadRequest)
-}
-
-// ReadJSON is ApiJSON for modules that report a missing or wrong
-// Content-Type as 415.
+// ReadJSON decodes a JSON request body into dst with the default 2 MiB
+// limit. It answers the request itself and reports false when the body
+// breaks the contract: a missing or non-JSON Content-Type (415), a body
+// over the limit (413), broken syntax (400), a payload that does not
+// deserialize (422), or a missing or null required field (422). True means
+// dst is filled and required fields are present.
 func ReadJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	return decodeJSON(w, r, dst, http.StatusUnsupportedMediaType)
+	return ReadJSONLimit(w, r, dst, MaxBodyBytes)
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, wrongCT int) bool {
+// ReadJSONLimit is ReadJSON with a per-route body limit. The 413 detail
+// names the route's limit in MiB.
+func ReadJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limitBytes int64) bool {
 	if mediaType(r.Header.Get("Content-Type")) != "application/json" {
-		Error(w, wrongCT, "Ожидается Content-Type: application/json")
+		Error(w, http.StatusUnsupportedMediaType, "Ожидается Content-Type: application/json")
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limitBytes)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			Error(w, http.StatusRequestEntityTooLarge, "Тело запроса больше 1 МиБ")
+			Error(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Тело запроса больше %d МиБ", limitBytes>>20))
 		} else {
 			Error(w, http.StatusBadRequest, "Не удалось прочитать тело запроса")
 		}

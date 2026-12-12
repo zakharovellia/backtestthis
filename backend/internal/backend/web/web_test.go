@@ -22,7 +22,7 @@ type sampleBody struct {
 	Nested nestedBody `json:"nested"`
 }
 
-func doApiJSON(t *testing.T, body string, headers map[string]string) *httptest.ResponseRecorder {
+func doReadJSON(t *testing.T, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/UpdateUserRole", strings.NewReader(body))
 	for k, v := range headers {
@@ -30,7 +30,7 @@ func doApiJSON(t *testing.T, body string, headers map[string]string) *httptest.R
 	}
 	rec := httptest.NewRecorder()
 	called := false
-	ok := ApiJSON(rec, req, &sampleBody{})
+	ok := ReadJSON(rec, req, &sampleBody{})
 	if ok {
 		called = true
 		rec.WriteHeader(http.StatusOK)
@@ -41,18 +41,18 @@ func doApiJSON(t *testing.T, body string, headers map[string]string) *httptest.R
 	return rec
 }
 
-func apiJSONHeaders(contentType string) map[string]string {
+func readJSONHeaders(contentType string) map[string]string {
 	if contentType == "" {
 		return nil
 	}
 	return map[string]string{"Content-Type": contentType}
 }
 
-func TestApiJSONRequiresJSONContentType(t *testing.T) {
+func TestReadJSONRequiresJSONContentType(t *testing.T) {
 	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded"} {
-		rec := doApiJSON(t, `{"user_id":"`+uuid.NewString()+`","role":"admin"}`, apiJSONHeaders(ct))
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("Content-Type %q: status %d, want 400", ct, rec.Code)
+		rec := doReadJSON(t, `{"user_id":"`+uuid.NewString()+`","role":"admin"}`, readJSONHeaders(ct))
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("Content-Type %q: status %d, want 415", ct, rec.Code)
 		}
 		assertDetail(t, rec, "Ожидается Content-Type: application/json")
 	}
@@ -70,13 +70,40 @@ func TestReadJSONRejectsWrongContentType(t *testing.T) {
 	}
 }
 
-func TestApiJSONBodyLimit(t *testing.T) {
+func TestReadJSONBodyLimit(t *testing.T) {
 	body := `{"note":"` + strings.Repeat("a", MaxBodyBytes) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	if ApiJSON(rec, req, &sampleBody{}) {
-		t.Fatal("ApiJSON accepted an oversized body")
+	if ReadJSON(rec, req, &sampleBody{}) {
+		t.Fatal("ReadJSON accepted an oversized body")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status %d, want 413", rec.Code)
+	}
+	assertDetail(t, rec, "Тело запроса больше 2 МиБ")
+}
+
+func TestReadJSONLimitRejectsWrongContentType(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rec := httptest.NewRecorder()
+	if ReadJSONLimit(rec, req, &sampleBody{}, 1<<20) {
+		t.Fatal("ReadJSONLimit accepted a text/plain body")
+	}
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("status %d, want 415", rec.Code)
+	}
+	assertDetail(t, rec, "Ожидается Content-Type: application/json")
+}
+
+func TestReadJSONLimitNamesItsOwnLimit(t *testing.T) {
+	body := `{"note":"` + strings.Repeat("a", 1<<20) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	if ReadJSONLimit(rec, req, &sampleBody{}, 1<<20) {
+		t.Fatal("ReadJSONLimit accepted an oversized body")
 	}
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("status %d, want 413", rec.Code)
@@ -84,24 +111,37 @@ func TestApiJSONBodyLimit(t *testing.T) {
 	assertDetail(t, rec, "Тело запроса больше 1 МиБ")
 }
 
-func TestApiJSONMissingRequiredField(t *testing.T) {
-	rec := doApiJSON(t, `{"role":"admin"}`, apiJSONHeaders("application/json"))
+func TestReadJSONLimitAcceptsBodyUnderLimit(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/x",
+		strings.NewReader(`{"user_id":"`+uuid.NewString()+`","role":"admin","nested":{"mode":"m"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	if !ReadJSONLimit(rec, req, &sampleBody{}, 1<<20) {
+		t.Fatalf("ReadJSONLimit rejected a body under the limit: status %d", rec.Code)
+	}
+	if rec.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", rec.Code)
+	}
+}
+
+func TestReadJSONMissingRequiredField(t *testing.T) {
+	rec := doReadJSON(t, `{"role":"admin"}`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status %d, want 422", rec.Code)
 	}
 	assertDetail(t, rec, `Failed to deserialize body: field "user_id" is required`)
 }
 
-func TestApiJSONNullRequiredField(t *testing.T) {
-	rec := doApiJSON(t, `{"user_id":null,"role":"admin"}`, apiJSONHeaders("application/json"))
+func TestReadJSONNullRequiredField(t *testing.T) {
+	rec := doReadJSON(t, `{"user_id":null,"role":"admin"}`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status %d, want 422", rec.Code)
 	}
 	assertDetail(t, rec, `Failed to deserialize body: field "user_id" must not be null`)
 }
 
-func TestApiJSONWrongFieldType(t *testing.T) {
-	rec := doApiJSON(t, `{"user_id":"`+uuid.NewString()+`","role":42}`, apiJSONHeaders("application/json"))
+func TestReadJSONWrongFieldType(t *testing.T) {
+	rec := doReadJSON(t, `{"user_id":"`+uuid.NewString()+`","role":42}`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status %d, want 422", rec.Code)
 	}
@@ -110,37 +150,37 @@ func TestApiJSONWrongFieldType(t *testing.T) {
 	}
 }
 
-func TestApiJSONOptionalPointerFields(t *testing.T) {
+func TestReadJSONOptionalPointerFields(t *testing.T) {
 	id := uuid.NewString()
 	for _, body := range []string{
 		`{"user_id":"` + id + `","role":"admin","nested":{"mode":"m"}}`,
 		`{"user_id":"` + id + `","role":"admin","note":null,"nested":{"mode":"m"}}`,
 		`{"user_id":"` + id + `","role":"admin","note":"hi","extra":"ignored","nested":{"mode":"m"}}`,
 	} {
-		rec := doApiJSON(t, body, apiJSONHeaders("application/json"))
+		rec := doReadJSON(t, body, readJSONHeaders("application/json"))
 		if rec.Code != http.StatusOK {
 			t.Errorf("body %s: status %d, want 200", body, rec.Code)
 		}
 	}
 }
 
-func TestApiJSONNullBody(t *testing.T) {
-	rec := doApiJSON(t, `null`, apiJSONHeaders("application/json"))
+func TestReadJSONNullBody(t *testing.T) {
+	rec := doReadJSON(t, `null`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status %d, want 422", rec.Code)
 	}
 	assertDetail(t, rec, `Failed to deserialize body: field "user_id" is required`)
 }
 
-func TestApiJSONSyntaxError(t *testing.T) {
-	rec := doApiJSON(t, `{"user_id":`, apiJSONHeaders("application/json"))
+func TestReadJSONSyntaxError(t *testing.T) {
+	rec := doReadJSON(t, `{"user_id":`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status %d, want 400", rec.Code)
 	}
 }
 
-func TestApiJSONNestedRequiredField(t *testing.T) {
-	rec := doApiJSON(t, `{"user_id":"`+uuid.NewString()+`","role":"admin","nested":{}}`, apiJSONHeaders("application/json"))
+func TestReadJSONNestedRequiredField(t *testing.T) {
+	rec := doReadJSON(t, `{"user_id":"`+uuid.NewString()+`","role":"admin","nested":{}}`, readJSONHeaders("application/json"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status %d, want 422", rec.Code)
 	}
