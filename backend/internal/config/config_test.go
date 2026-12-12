@@ -41,6 +41,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.LogLevel != "info" {
 		t.Errorf("LogLevel %q", cfg.LogLevel)
 	}
+	if cfg.DBSchema != "backtestthis" {
+		t.Errorf("DBSchema %q", cfg.DBSchema)
+	}
 }
 
 func TestLoadRequiredValues(t *testing.T) {
@@ -66,6 +69,30 @@ func TestLoadSessionDaysFloorsToOne(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidDBSchema(t *testing.T) {
+	for _, schema := range []string{"TradingHelper", "1abc", "bt schema", "bt-schema"} {
+		_, err := Load(getenvFrom(map[string]string{
+			"DATABASE_URL": "p",
+			"REDIS_URL":    "r",
+			"DB_SCHEMA":    schema,
+		}))
+		if err == nil {
+			t.Errorf("DB_SCHEMA %q should fail", schema)
+		}
+	}
+	cfg, err := Load(getenvFrom(map[string]string{
+		"DATABASE_URL": "p",
+		"REDIS_URL":    "r",
+		"DB_SCHEMA":    "my_schema2",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DBSchema != "my_schema2" {
+		t.Errorf("DBSchema %q, want my_schema2", cfg.DBSchema)
+	}
+}
+
 func TestLoadCookieSecure(t *testing.T) {
 	cfg, err := Load(getenvFrom(map[string]string{
 		"DATABASE_URL":       "p",
@@ -86,6 +113,7 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		"AUTH_STATE_TTL_SECONDS": "0",
 		"AUTH_SESSION_TTL_DAYS":  "banana",
 		"AUTH_COOKIE_SECURE":     "sometimes",
+		"DB_SCHEMA":              "TradingHelper",
 	} {
 		values := map[string]string{}
 		for k, v := range base {

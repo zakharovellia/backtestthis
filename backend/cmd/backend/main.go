@@ -41,7 +41,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := pg.New(ctx, cfg.DatabaseURL)
+	pool, err := pg.New(ctx, cfg.DatabaseURL, cfg.DBSchema)
 	if err != nil {
 		return err
 	}

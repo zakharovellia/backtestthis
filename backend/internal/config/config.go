@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -13,6 +14,7 @@ import (
 type Config struct {
 	HTTPAddr           string
 	DatabaseURL        string
+	DBSchema           string
 	RedisURL           string
 	GitHubClientID     string
 	GitHubClientSecret string
@@ -26,11 +28,15 @@ type Config struct {
 	LogLevel           string
 }
 
+// dbSchemaRE matches a PostgreSQL identifier that needs no quoting.
+var dbSchemaRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
 // Load reads the environment through getenv and validates the result.
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		HTTPAddr:           value(getenv, "HTTP_ADDR", ":8080"),
 		DatabaseURL:        getenv("DATABASE_URL"),
+		DBSchema:           value(getenv, "DB_SCHEMA", "backtestthis"),
 		RedisURL:           getenv("REDIS_URL"),
 		GitHubClientID:     getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret: getenv("GITHUB_CLIENT_SECRET"),
@@ -72,6 +78,9 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.RedisURL == "" {
 		return Config{}, errors.New("REDIS_URL is required")
+	}
+	if !dbSchemaRE.MatchString(cfg.DBSchema) {
+		return Config{}, fmt.Errorf("DB_SCHEMA: invalid PostgreSQL identifier %q", cfg.DBSchema)
 	}
 	return cfg, nil
 }
