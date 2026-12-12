@@ -323,22 +323,6 @@ func (s *Service) sealValues(connectionID uuid.UUID, values map[string]string) [
 	return set
 }
 
-// mergedSecretKeys lists the secret field keys after the merge as a
-// set: the stored keys minus the cleared ones plus the set ones.
-func mergedSecretKeys(sealed []SealedSecret, set []SealedSecret, clear []string) map[string]bool {
-	keys := map[string]bool{}
-	for _, secret := range sealed {
-		keys[secret.FieldKey] = true
-	}
-	for _, key := range clear {
-		delete(keys, key)
-	}
-	for _, secret := range set {
-		keys[secret.FieldKey] = true
-	}
-	return keys
-}
-
 // validateDictionaries checks the incoming settings and secrets against
 // the declared fields: unknown keys are rejected, values must match the
 // field kind, and select values must be one of the options.

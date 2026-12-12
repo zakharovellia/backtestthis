@@ -299,12 +299,16 @@ func (s *PgStore) InsertConnection(ctx context.Context, c Connection, secrets []
 	}
 	defer tx.Rollback(ctx)
 
+	settings, err := marshalSettings(c.Settings)
+	if err != nil {
+		return Connection{}, err
+	}
 	err = tx.QueryRow(ctx,
 		`INSERT INTO backtestthis.provider_connections
 			(id, provider_code, user_id, label, settings, is_active)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING created_at, updated_at`,
-		c.ID, c.ProviderCode, c.UserID, c.Label, mustJSON(c.Settings), c.IsActive).
+		c.ID, c.ProviderCode, c.UserID, c.Label, settings, c.IsActive).
 		Scan(&c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return Connection{}, conflictOr(err)
@@ -324,12 +328,16 @@ func (s *PgStore) UpdateConnection(ctx context.Context, c Connection, setSecrets
 	}
 	defer tx.Rollback(ctx)
 
+	settings, err := marshalSettings(c.Settings)
+	if err != nil {
+		return Connection{}, err
+	}
 	err = tx.QueryRow(ctx,
 		`UPDATE backtestthis.provider_connections
 		SET label = $2, settings = $3, updated_at = now()
 		WHERE id = $1
 		RETURNING created_at, updated_at`,
-		c.ID, c.Label, mustJSON(c.Settings)).
+		c.ID, c.Label, settings).
 		Scan(&c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return Connection{}, conflictOr(err)
@@ -704,10 +712,9 @@ func deactivateMissing(ctx context.Context, tx pgx.Tx, providerCode string, fetc
 	return deactivated, nil
 }
 
-// mustJSON marshals the settings map, which always round-trips.
-func mustJSON(settings map[string]string) []byte {
-	raw, _ := json.Marshal(settings)
-	return raw
+// marshalSettings serializes the settings map for the jsonb column.
+func marshalSettings(settings map[string]string) ([]byte, error) {
+	return json.Marshal(settings)
 }
 
 // conflictOr maps a unique violation to ErrConflict.

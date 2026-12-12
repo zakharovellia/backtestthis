@@ -23,7 +23,6 @@ func newTestProber(endpoints fakeEndpoints) *Prober {
 	return &Prober{Endpoints: endpoints, HTTP: &http.Client{Timeout: probeTimeout}}
 }
 
-// TestFinamProbeAgainstStub drives the finam probe over an httptest stub
 // serving the session and accounts calls.
 func TestFinamProbeAgainstStub(t *testing.T) {
 	var gotAuth string
@@ -68,7 +67,6 @@ func TestFinamProbeAgainstStub(t *testing.T) {
 	}
 }
 
-// TestHyperliquidProbeAgainstStub checks the clearinghouseState call and
 // the discovered account shape.
 func TestHyperliquidProbeAgainstStub(t *testing.T) {
 	var gotBody string
@@ -94,7 +92,6 @@ func TestHyperliquidProbeAgainstStub(t *testing.T) {
 	}
 }
 
-// TestTInvestProbeAgainstStub pins the bearer call shape of the t-invest
 // probe and the default currency fill.
 func TestTInvestProbeAgainstStub(t *testing.T) {
 	var gotAuth string
@@ -119,7 +116,6 @@ func TestTInvestProbeAgainstStub(t *testing.T) {
 	}
 }
 
-// TestTradingProbeRefusal maps a provider rejection to ErrRefused and
 // keeps the secret out of the error text.
 func TestTradingProbeRefusal(t *testing.T) {
 	mux := http.NewServeMux()
@@ -142,7 +138,6 @@ func TestTradingProbeRefusal(t *testing.T) {
 	}
 }
 
-// TestTradingProbeUnreachable maps a dead endpoint to ErrUnreachable.
 func TestTradingProbeUnreachable(t *testing.T) {
 	server := httptest.NewServer(http.NewServeMux())
 	url := server.URL
@@ -155,7 +150,6 @@ func TestTradingProbeUnreachable(t *testing.T) {
 	}
 }
 
-// TestTradingProbeWithoutEndpoint answers ErrNotConfigured when no
 // active trading endpoint row exists.
 func TestTradingProbeWithoutEndpoint(t *testing.T) {
 	prober := newTestProber(fakeEndpoints{})
@@ -165,7 +159,6 @@ func TestTradingProbeWithoutEndpoint(t *testing.T) {
 	}
 }
 
-// TestTradingUnsupportedProvider answers ErrRefused for providers the
 // registry marks without trading auth.
 func TestTradingUnsupportedProvider(t *testing.T) {
 	prober := newTestProber(fakeEndpoints{})
@@ -176,7 +169,6 @@ func TestTradingUnsupportedProvider(t *testing.T) {
 	}
 }
 
-// TestQuoteSourceHTTP drives the quote-source probe against a plain HTTP
 // endpoint and pins the empty account list.
 func TestQuoteSourceHTTP(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +188,6 @@ func TestQuoteSourceHTTP(t *testing.T) {
 	}
 }
 
-// TestQuoteSourceTCP covers a non-HTTP endpoint and the unreachable and
 // unsupported paths.
 func TestQuoteSourceTCP(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

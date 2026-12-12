@@ -170,7 +170,6 @@ func decodeBody[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 	return view
 }
 
-// TestFetchProviderSettings pins the catalog shape and visibility.
 func TestFetchProviderSettings(t *testing.T) {
 	store := newFakeStore()
 	store.counts["finam"] = 7
@@ -219,7 +218,6 @@ func TestFetchProviderSettings(t *testing.T) {
 	assertStatus(t, rec, http.StatusUnauthorized)
 }
 
-// TestFetchProviderSettingsVisibility pins connection visibility: a
 // trader sees only own connections, an admin also sees platform ones.
 func TestFetchProviderSettingsVisibility(t *testing.T) {
 	store := newFakeStore()
@@ -256,7 +254,6 @@ func TestFetchProviderSettingsVisibility(t *testing.T) {
 	}
 }
 
-// TestSaveProviderConnection covers creation rules and the secret
 // non-leak.
 func TestSaveProviderConnection(t *testing.T) {
 	store := newFakeStore()
@@ -313,7 +310,6 @@ func TestSaveProviderConnection(t *testing.T) {
 	assertStatus(t, rec, http.StatusConflict)
 }
 
-// TestSaveProviderConnectionMerge pins the secret and settings merge
 // semantics through the API.
 func TestSaveProviderConnectionMerge(t *testing.T) {
 	store := newFakeStore()
@@ -381,7 +377,6 @@ func TestSaveProviderConnectionMerge(t *testing.T) {
 	assertStatus(t, rec, http.StatusUnprocessableEntity)
 }
 
-// TestSaveProviderConnectionEditRules pins the immutability and
 // ownership rules of edits.
 func TestSaveProviderConnectionEditRules(t *testing.T) {
 	store := newFakeStore()
@@ -427,7 +422,6 @@ func TestSaveProviderConnectionEditRules(t *testing.T) {
 	assertStatus(t, rec, http.StatusNotFound)
 }
 
-// TestDeleteProviderConnection pins the delete rules.
 func TestDeleteProviderConnection(t *testing.T) {
 	store := newFakeStore()
 	handler := newProvidersServer(store, newFakeLastCheck(), providers.NewProber(store))
@@ -459,7 +453,6 @@ func TestDeleteProviderConnection(t *testing.T) {
 	assertStatus(t, rec, http.StatusNoContent)
 }
 
-// TestProviderBodyLimit pins the 1 MiB module limit.
 func TestProviderBodyLimit(t *testing.T) {
 	store := newFakeStore()
 	handler := newProvidersServer(store, newFakeLastCheck(), providers.NewProber(store))
@@ -468,7 +461,6 @@ func TestProviderBodyLimit(t *testing.T) {
 	assertStatus(t, rec, http.StatusRequestEntityTooLarge)
 }
 
-// TestTestProviderConnection pins the target rules and statuses.
 func TestTestProviderConnection(t *testing.T) {
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/sessions" {
@@ -583,7 +575,6 @@ func TestTestProviderConnection(t *testing.T) {
 	}
 }
 
-// TestProviderAccounts pins the account rules.
 func TestProviderAccounts(t *testing.T) {
 	store := newFakeStore()
 	handler := newProvidersServer(store, newFakeLastCheck(), providers.NewProber(store))
@@ -704,7 +695,6 @@ func readBody(r *http.Request) string {
 	return string(raw)
 }
 
-// parseUUID parses a UUID string, failing the test on a bad value.
 func parseUUID(t *testing.T, id string) uuid.UUID {
 	t.Helper()
 	parsed, err := uuid.Parse(id)

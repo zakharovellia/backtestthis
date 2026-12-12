@@ -35,8 +35,7 @@ type Endpoints interface {
 	ActiveEndpoint(ctx context.Context, providerCode, channel string) (string, bool, error)
 }
 
-// Prober runs the live provider probes. Endpoint URLs come only from
-// provider_endpoints; no provider address is ever hardcoded here.
+// Prober runs the live provider probes.
 type Prober struct {
 	Endpoints Endpoints
 	HTTP      *http.Client

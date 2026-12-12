@@ -67,7 +67,6 @@ func env(key, fallback string) string {
 
 func strPtr(value string) *string { return &value }
 
-// bearer reports whether the request carries the given bearer token.
 func bearer(r *http.Request, want string) bool {
 	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == want
 }

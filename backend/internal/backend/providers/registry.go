@@ -78,8 +78,7 @@ func (s Spec) SecretKeys() []string {
 	return keys
 }
 
-// specs is the registry, one row per provider of the spec 4.3 capability
-// table, listed in display order.
+// specs is the registry, one row per provider of the spec 4.3 capability table.
 var specs = []Spec{
 	{
 		Code:                "finam",
