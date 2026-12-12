@@ -47,6 +47,7 @@ type Service struct {
 func NewService(store Store, catalog market.Store) *Service {
 	return &Service{
 		store:          store,
+		catalog:        catalog,
 		resolver:       market.SymbolResolver{Store: catalog},
 		activeResolver: market.SymbolResolver{Store: activeCatalog{catalog}},
 	}
