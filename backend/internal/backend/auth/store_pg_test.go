@@ -10,8 +10,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// newTestStore connects to TEST_DATABASE_URL and empties the auth tables.
-// Without the variable the tests skip; apply sql/backend/001_auth.sql first.
+// newTestStore connects to TEST_DATABASE_URL with the backend's search_path
+// and empties the auth tables. Without the variable the tests skip; apply
+// sql/backend/001_auth.sql first so the backtestthis schema exists.
 func newTestStore(t *testing.T) *PgStore {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
@@ -19,14 +20,19 @@ func newTestStore(t *testing.T) *PgStore {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
+	poolConfig, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Skipf("cannot parse TEST_DATABASE_URL: %v", err)
+	}
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = "backtestthis"
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		t.Skipf("cannot connect to TEST_DATABASE_URL: %v", err)
 	}
 	t.Cleanup(pool.Close)
 	if _, err := pool.Exec(ctx,
-		`TRUNCATE trading_helper.sessions, trading_helper.users, trading_helper.service_tokens`); err != nil {
-		t.Skipf("schema trading_helper is missing (apply 001_auth.sql): %v", err)
+		`TRUNCATE sessions, users, service_tokens`); err != nil {
+		t.Skipf("schema backtestthis is missing (apply 001_auth.sql): %v", err)
 	}
 	return NewPgStore(pool)
 }
@@ -135,7 +141,7 @@ func TestListUsersSorts(t *testing.T) {
 	}
 	// Same created_at second is not guaranteed; force distinct keys.
 	if _, err := store.pool.Exec(ctx,
-		`UPDATE trading_helper.users SET created_at = $2 WHERE id = $1`, early.ID, later.CreatedAt.Add(-time.Minute)); err != nil {
+		`UPDATE backtestthis.users SET created_at = $2 WHERE id = $1`, early.ID, later.CreatedAt.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 

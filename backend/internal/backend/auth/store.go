@@ -40,7 +40,7 @@ func NewPgStore(pool *pgxpool.Pool) *PgStore {
 // time. New users start as disallowed traders.
 func (s *PgStore) UpsertUser(ctx context.Context, provider string, profile OAuthProfile) (User, error) {
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO trading_helper.users (provider, provider_user_id, login, name, avatar_url, last_login_at)
+		INSERT INTO users (provider, provider_user_id, login, name, avatar_url, last_login_at)
 		VALUES ($1, $2, $3, $4, $5, now())
 		ON CONFLICT (provider, provider_user_id) DO UPDATE
 		SET login = EXCLUDED.login, name = EXCLUDED.name, avatar_url = EXCLUDED.avatar_url,
@@ -52,13 +52,13 @@ func (s *PgStore) UpsertUser(ctx context.Context, provider string, profile OAuth
 
 // GetUser reads one user by id.
 func (s *PgStore) GetUser(ctx context.Context, id uuid.UUID) (User, error) {
-	row := s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM trading_helper.users WHERE id = $1`, id)
+	row := s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id)
 	return scanUser(row)
 }
 
 // ListUsers reads every user ordered by created_at, then login.
 func (s *PgStore) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+userColumns+` FROM trading_helper.users ORDER BY created_at, login`)
+	rows, err := s.pool.Query(ctx, `SELECT `+userColumns+` FROM users ORDER BY created_at, login`)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (s *PgStore) ListUsers(ctx context.Context) ([]User, error) {
 // UpdateUserRole sets a user's role and returns the fresh row.
 func (s *PgStore) UpdateUserRole(ctx context.Context, id uuid.UUID, role string) (User, error) {
 	row := s.pool.QueryRow(ctx,
-		`UPDATE trading_helper.users SET role = $2, updated_at = now() WHERE id = $1 RETURNING `+userColumns,
+		`UPDATE users SET role = $2, updated_at = now() WHERE id = $1 RETURNING `+userColumns,
 		id, role)
 	return scanUser(row)
 }
@@ -85,7 +85,7 @@ func (s *PgStore) UpdateUserRole(ctx context.Context, id uuid.UUID, role string)
 // CreateSession stores one session row.
 func (s *PgStore) CreateSession(ctx context.Context, session Session) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO trading_helper.sessions (id, user_id, token_hash, created_at, expires_at, revoked_at, user_agent, ip)
+		INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, revoked_at, user_agent, ip)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		session.ID, session.UserID, session.TokenHash, session.CreatedAt, session.ExpiresAt,
 		session.RevokedAt, session.UserAgent, session.IP)
@@ -101,8 +101,8 @@ func (s *PgStore) SessionUser(ctx context.Context, tokenHash string) (Session, U
 		SELECT s.id, s.user_id, s.token_hash, s.created_at, s.expires_at, s.revoked_at, s.user_agent, s.ip,
 			u.id, u.provider, u.provider_user_id, u.login, u.name, u.avatar_url, u.role, u.is_allowed,
 			u.created_at, u.last_login_at
-		FROM trading_helper.sessions s
-		JOIN trading_helper.users u ON u.id = s.user_id
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()`, tokenHash)
 	err := row.Scan(&sess.ID, &sess.UserID, &sess.TokenHash, &sess.CreatedAt, &sess.ExpiresAt, &sess.RevokedAt,
 		&sess.UserAgent, &sess.IP,
@@ -121,7 +121,7 @@ func (s *PgStore) SessionUser(ctx context.Context, tokenHash string) (Session, U
 // session is not an error.
 func (s *PgStore) RevokeSession(ctx context.Context, tokenHash string) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE trading_helper.sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL`,
+		`UPDATE sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL`,
 		tokenHash)
 	return err
 }
@@ -131,7 +131,7 @@ func (s *PgStore) ServiceTokenByHash(ctx context.Context, hash string) (ServiceT
 	var t ServiceToken
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, label, token_hash, scopes, created_at, revoked_at
-		FROM trading_helper.service_tokens
+		FROM service_tokens
 		WHERE token_hash = $1 AND revoked_at IS NULL`, hash).
 		Scan(&t.ID, &t.Label, &t.TokenHash, &t.Scopes, &t.CreatedAt, &t.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {

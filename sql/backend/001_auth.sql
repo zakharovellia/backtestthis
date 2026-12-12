@@ -1,13 +1,13 @@
 BEGIN;
 
-CREATE SCHEMA IF NOT EXISTS trading_helper;
+CREATE SCHEMA IF NOT EXISTS backtestthis;
 
-CREATE TABLE IF NOT EXISTS trading_helper.schema_migrations (
+CREATE TABLE IF NOT EXISTS backtestthis.schema_migrations (
     version text PRIMARY KEY,
     applied_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS trading_helper.users (
+CREATE TABLE IF NOT EXISTS backtestthis.users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     provider text NOT NULL,
     provider_user_id text NOT NULL,
@@ -22,9 +22,9 @@ CREATE TABLE IF NOT EXISTS trading_helper.users (
     UNIQUE (provider, provider_user_id)
 );
 
-CREATE TABLE IF NOT EXISTS trading_helper.sessions (
+CREATE TABLE IF NOT EXISTS backtestthis.sessions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id uuid NOT NULL REFERENCES trading_helper.users (id) ON DELETE CASCADE,
+    user_id uuid NOT NULL REFERENCES backtestthis.users (id) ON DELETE CASCADE,
     token_hash text NOT NULL UNIQUE,
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS trading_helper.sessions (
     ip text
 );
 
-CREATE TABLE IF NOT EXISTS trading_helper.service_tokens (
+CREATE TABLE IF NOT EXISTS backtestthis.service_tokens (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     label text NOT NULL,
     token_hash text NOT NULL UNIQUE,
@@ -42,8 +42,8 @@ CREATE TABLE IF NOT EXISTS trading_helper.service_tokens (
     revoked_at timestamptz
 );
 
-CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON trading_helper.sessions (user_id);
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON backtestthis.sessions (user_id);
 
-INSERT INTO trading_helper.schema_migrations (version) VALUES ('001_auth');
+INSERT INTO backtestthis.schema_migrations (version) VALUES ('001_auth');
 
 COMMIT;

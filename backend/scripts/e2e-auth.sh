@@ -149,12 +149,12 @@ req GET "$BASE/api/AuthCallback?code=good&state=$STATE"
 expect_status "4 denied callback" 302
 [ "$(location)" = "/?auth=denied" ] || fail "4 denied redirect $(location), want /?auth=denied"
 expect_no_header "4 denied response carries no cookie" "set-cookie"
-[ "$(sql "SELECT count(*) FROM trading_helper.users WHERE login='octocat'")" = "1" ] \
+[ "$(sql "SELECT count(*) FROM backtestthis.users WHERE login='octocat'")" = "1" ] \
   || fail "4 user row for octocat missing"
 pass "4 denied user -> 302 /?auth=denied, no Set-Cookie, user row created"
 
 # 5. allowed admin login
-sql "UPDATE trading_helper.users SET is_allowed=true, role='admin' WHERE login='octocat'" >/dev/null
+sql "UPDATE backtestthis.users SET is_allowed=true, role='admin' WHERE login='octocat'" >/dev/null
 req GET "$BASE/api/AuthLogin?provider=github"
 expect_status "5 login for allowed user" 302
 STATE=$(location | state_of)
@@ -209,9 +209,9 @@ pass "8b AuthMe after logout -> 401 with WWW-Authenticate and clearing cookie"
 
 # 9. service tokens
 TOKEN_HASH=$(printf '%s' 'svc-token-0123456789abcdef' | sha256sum | cut -d' ' -f1)
-sql "INSERT INTO trading_helper.service_tokens (label, token_hash, scopes) VALUES ('e2e-read', '$TOKEN_HASH', '{users:read}')" >/dev/null
+sql "INSERT INTO backtestthis.service_tokens (label, token_hash, scopes) VALUES ('e2e-read', '$TOKEN_HASH', '{users:read}')" >/dev/null
 NOSCOPE_HASH=$(printf '%s' 'svc-no-scopes-0123456789' | sha256sum | cut -d' ' -f1)
-sql "INSERT INTO trading_helper.service_tokens (label, token_hash) VALUES ('e2e-noscope', '$NOSCOPE_HASH')" >/dev/null
+sql "INSERT INTO backtestthis.service_tokens (label, token_hash) VALUES ('e2e-noscope', '$NOSCOPE_HASH')" >/dev/null
 
 req GET "$BASE/api/FetchUsers" -H "Authorization: Bearer svc-token-0123456789abcdef"
 expect_status "9 scoped bearer" 403

@@ -9,7 +9,7 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
-// User is a row of trading_helper.users.
+// User is a row of backtestthis.users.
 type User struct {
 	ID             uuid.UUID
 	Provider       string
@@ -50,7 +50,7 @@ type usersView struct {
 	Users []UserView `json:"users"`
 }
 
-// Session is a row of trading_helper.sessions.
+// Session is a row of backtestthis.sessions.
 type Session struct {
 	ID        uuid.UUID
 	UserID    uuid.UUID
@@ -62,7 +62,7 @@ type Session struct {
 	IP        *string
 }
 
-// ServiceToken is a row of trading_helper.service_tokens.
+// ServiceToken is a row of backtestthis.service_tokens.
 type ServiceToken struct {
 	ID        uuid.UUID
 	Label     string
