@@ -41,16 +41,17 @@ type TypeView struct {
 
 // RunView is the JSON shape of a job run.
 type RunView struct {
-	ID           uuid.UUID      `json:"id"`
-	JobID        uuid.UUID      `json:"job_id"`
-	Status       string         `json:"status"`
-	Trigger      string         `json:"trigger"`
-	Attempt      int            `json:"attempt"`
-	ScheduledFor *web.Timestamp `json:"scheduled_for"`
-	StartedAt    *web.Timestamp `json:"started_at"`
-	FinishedAt   *web.Timestamp `json:"finished_at"`
-	Error        *string        `json:"error"`
-	CreatedAt    web.Timestamp  `json:"created_at"`
+	ID           uuid.UUID       `json:"id"`
+	JobID        uuid.UUID       `json:"job_id"`
+	Status       string          `json:"status"`
+	Trigger      string          `json:"trigger"`
+	Attempt      int             `json:"attempt"`
+	ScheduledFor *web.Timestamp  `json:"scheduled_for"`
+	StartedAt    *web.Timestamp  `json:"started_at"`
+	FinishedAt   *web.Timestamp  `json:"finished_at"`
+	Error        *string         `json:"error"`
+	Result       json.RawMessage `json:"result"`
+	CreatedAt    web.Timestamp   `json:"created_at"`
 }
 
 // JobView is the JSON shape of a scheduled job.
@@ -332,6 +333,10 @@ func jobViewFrom(job Job) JobView {
 }
 
 func runViewFrom(run Run) RunView {
+	result := run.Result
+	if result == nil {
+		result = json.RawMessage("{}")
+	}
 	return RunView{
 		ID:           run.ID,
 		JobID:        run.JobID,
@@ -342,6 +347,7 @@ func runViewFrom(run Run) RunView {
 		StartedAt:    timestampPtr(run.StartedAt),
 		FinishedAt:   timestampPtr(run.FinishedAt),
 		Error:        run.Error,
+		Result:       result,
 		CreatedAt:    web.Timestamp(run.CreatedAt),
 	}
 }

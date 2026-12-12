@@ -25,16 +25,17 @@ const (
 )
 
 type runView struct {
-	ID           uuid.UUID `json:"id"`
-	JobID        uuid.UUID `json:"job_id"`
-	Status       string    `json:"status"`
-	Trigger      string    `json:"trigger"`
-	Attempt      int       `json:"attempt"`
-	ScheduledFor *string   `json:"scheduled_for"`
-	StartedAt    *string   `json:"started_at"`
-	FinishedAt   *string   `json:"finished_at"`
-	Error        *string   `json:"error"`
-	CreatedAt    string    `json:"created_at"`
+	ID           uuid.UUID       `json:"id"`
+	JobID        uuid.UUID       `json:"job_id"`
+	Status       string          `json:"status"`
+	Trigger      string          `json:"trigger"`
+	Attempt      int             `json:"attempt"`
+	ScheduledFor *string         `json:"scheduled_for"`
+	StartedAt    *string         `json:"started_at"`
+	FinishedAt   *string         `json:"finished_at"`
+	Error        *string         `json:"error"`
+	Result       json.RawMessage `json:"result"`
+	CreatedAt    string          `json:"created_at"`
 }
 
 type jobView struct {
@@ -898,6 +899,9 @@ func TestDeleteJobCancelsRunsAndStaysIdempotent(t *testing.T) {
 	}
 	if runs.Runs[0].FinishedAt == nil {
 		t.Error("cancelled run has no finished_at")
+	}
+	if string(runs.Runs[0].Result) != "{}" {
+		t.Errorf("run result %s, want empty object", runs.Runs[0].Result)
 	}
 
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/DeleteJob", fmt.Sprintf(`{"id":%q}`, job.ID), withCookie(adminCookieToken))

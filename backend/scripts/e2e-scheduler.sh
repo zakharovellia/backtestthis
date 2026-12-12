@@ -160,6 +160,7 @@ pass "9 RunJobNow on overlap allow runs twice"
 req GET "$BASE/api/FetchJobRuns?job_id=$ALLOW_ID" "${JOBS[@]}"
 expect_status "10 runs by job" 200
 expect_body "10 total" '"total":2'
+expect_body "10 result empty object" '"result":{}'
 req GET "$BASE/api/FetchJobRuns?job_id=$ALLOW_ID&limit=1" "${JOBS[@]}"
 expect_status "10 first page" 200
 PAGE1=$(grep -o '"id":"[0-9a-f-]*"' "$BODY" | cut -d'"' -f4)

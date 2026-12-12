@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS backtestthis.job_runs (
     started_at timestamptz,
     finished_at timestamptz,
     error text,
+    result jsonb NOT NULL DEFAULT '{}',
     created_at timestamptz NOT NULL DEFAULT now()
 );
 

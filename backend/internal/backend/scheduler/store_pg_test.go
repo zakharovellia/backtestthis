@@ -174,6 +174,9 @@ func TestPgInsertRunOverlap(t *testing.T) {
 	if run.CreatedAt.IsZero() || run.Attempt != 1 || run.ScheduledFor == nil {
 		t.Errorf("inserted run %+v", run)
 	}
+	if string(run.Result) != "{}" {
+		t.Errorf("run result %s, want the {} column default", run.Result)
+	}
 	if _, err := store.InsertRun(ctx, scheduler.Run{JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual}, true); err != scheduler.ErrActiveRun {
 		t.Errorf("overlap err %v, want ErrActiveRun", err)
 	}

@@ -77,6 +77,7 @@ type Run struct {
 	StartedAt    *time.Time
 	FinishedAt   *time.Time
 	Error        *string
+	Result       json.RawMessage
 	CreatedAt    time.Time
 }
 

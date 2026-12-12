@@ -28,7 +28,7 @@ const jobColumns = `id, name, description, job_type, enabled, is_system, schedul
 	interval_seconds, run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params,
 	next_run_at, last_run_at, deleted_at, created_at, updated_at`
 
-const runColumns = `id, job_id, status, "trigger", attempt, scheduled_for, started_at, finished_at, error, created_at`
+const runColumns = `id, job_id, status, "trigger", attempt, scheduled_for, started_at, finished_at, error, result, created_at`
 
 // uniqueViolation is the PostgreSQL error code for unique constraint
 // violations, here the case-insensitive job name index.
@@ -330,7 +330,7 @@ func scanJob(row pgx.Row) (Job, error) {
 func scanRun(row pgx.Row) (Run, error) {
 	var r Run
 	err := row.Scan(&r.ID, &r.JobID, &r.Status, &r.Trigger, &r.Attempt, &r.ScheduledFor,
-		&r.StartedAt, &r.FinishedAt, &r.Error, &r.CreatedAt)
+		&r.StartedAt, &r.FinishedAt, &r.Error, &r.Result, &r.CreatedAt)
 	if err != nil {
 		return Run{}, err
 	}
