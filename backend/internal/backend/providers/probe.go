@@ -100,7 +100,6 @@ func (p *Prober) QuoteSource(ctx context.Context, providerCode string) (ProbeRes
 		return ProbeResult{}, ErrNotConfigured
 	}
 
-	start := time.Now()
 	parsed, err := url.Parse(base)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("%w: %v", ErrUnreachable, err)
@@ -117,7 +116,6 @@ func (p *Prober) QuoteSource(ctx context.Context, providerCode string) (ProbeRes
 	}
 	return ProbeResult{
 		OK:      true,
-		Latency: time.Since(start),
 		Summary: "Источник котировок доступен",
 	}, nil
 }

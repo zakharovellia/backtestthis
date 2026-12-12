@@ -58,7 +58,10 @@ type LimitsUpdate struct {
 type Store interface {
 	InstrumentCounts(ctx context.Context) (map[string]int, error)
 	ListConnections(ctx context.Context, viewer Viewer) ([]Connection, error)
+	HasActiveServiceConnection(ctx context.Context, providerCode string) (bool, error)
+	ServiceConnection(ctx context.Context, providerCode string) (Connection, []SealedSecret, error)
 	GetConnection(ctx context.Context, id uuid.UUID) (Connection, []SealedSecret, error)
+	SecretStatesFor(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]SealedSecret, error)
 	InsertConnection(ctx context.Context, c Connection, secrets []SealedSecret) (Connection, error)
 	UpdateConnection(ctx context.Context, c Connection, setSecrets []SealedSecret, clearKeys []string) (Connection, error)
 	DeleteConnection(ctx context.Context, id uuid.UUID) error
@@ -188,6 +191,63 @@ func (s *PgStore) ListConnections(ctx context.Context, viewer Viewer) ([]Connect
 	return collectConnections(rows)
 }
 
+// HasActiveServiceConnection reports whether an active platform
+// connection already exists for the provider.
+func (s *PgStore) HasActiveServiceConnection(ctx context.Context, providerCode string) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM backtestthis.provider_connections
+		WHERE provider_code = $1 AND user_id IS NULL AND is_active)`, providerCode).Scan(&exists)
+	return exists, err
+}
+
+// ServiceConnection reads the one active platform connection of a
+// provider, oldest first.
+func (s *PgStore) ServiceConnection(ctx context.Context, providerCode string) (Connection, []SealedSecret, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT `+connectionColumns+` `+connectionFrom+`
+		WHERE c.provider_code = $1 AND c.user_id IS NULL AND c.is_active
+		ORDER BY c.created_at, c.id LIMIT 1`, providerCode)
+	c, err := scanConnection(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Connection{}, nil, ErrNotFound
+	}
+	if err != nil {
+		return Connection{}, nil, err
+	}
+	secrets, err := s.connectionSecrets(ctx, c.ID)
+	if err != nil {
+		return Connection{}, nil, err
+	}
+	return c, secrets, nil
+}
+
+// SecretStatesFor reads the sealed secret rows of many connections in
+// one query, grouped by connection.
+func (s *PgStore) SecretStatesFor(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]SealedSecret, error) {
+	if len(ids) == 0 {
+		return map[uuid.UUID][]SealedSecret{}, nil
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT connection_id, field_key, key_version, nonce, ciphertext, updated_at
+		FROM backtestthis.provider_connection_secrets
+		WHERE connection_id = ANY($1) ORDER BY connection_id, field_key`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[uuid.UUID][]SealedSecret{}
+	for rows.Next() {
+		var id uuid.UUID
+		var secret SealedSecret
+		if err := rows.Scan(&id, &secret.FieldKey, &secret.KeyVersion, &secret.Nonce, &secret.Ciphertext, &secret.UpdatedAt); err != nil {
+			return nil, err
+		}
+		result[id] = append(result[id], secret)
+	}
+	return result, rows.Err()
+}
+
 // GetConnection reads one connection with its secret rows.
 func (s *PgStore) GetConnection(ctx context.Context, id uuid.UUID) (Connection, []SealedSecret, error) {
 	row := s.pool.QueryRow(ctx,
@@ -238,11 +298,11 @@ func (s *PgStore) InsertConnection(ctx context.Context, c Connection, secrets []
 
 	err = tx.QueryRow(ctx,
 		`INSERT INTO backtestthis.provider_connections
-			(provider_code, user_id, label, settings, is_active)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, created_at, updated_at`,
-		c.ProviderCode, c.UserID, c.Label, mustJSON(c.Settings), c.IsActive).
-		Scan(&c.ID, &c.CreatedAt, &c.UpdatedAt)
+			(id, provider_code, user_id, label, settings, is_active)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING created_at, updated_at`,
+		c.ID, c.ProviderCode, c.UserID, c.Label, mustJSON(c.Settings), c.IsActive).
+		Scan(&c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return Connection{}, conflictOr(err)
 	}

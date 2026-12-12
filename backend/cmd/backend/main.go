@@ -17,9 +17,11 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
 	"github.com/zakharovellia/backtestthis/backend/internal/config"
 	"github.com/zakharovellia/backtestthis/backend/internal/httpsrv"
 	"github.com/zakharovellia/backtestthis/backend/internal/logging"
@@ -91,9 +93,21 @@ func run() error {
 	templatesSvc := templates.NewService(templates.NewPgStore(pool), marketStore)
 	notesSvc := notes.NewService(notes.NewPgStore(pool), marketStore)
 
+	secretsVault, err := vault.NewFromBase64(cfg.SecretsKey)
+	if err != nil {
+		return err
+	}
+	providerStore := providers.NewPgStore(pool)
+	providerSvc := providers.NewService(
+		providerStore,
+		secretsVault,
+		providers.NewProber(providerStore),
+		providers.NewLastCheck(rdb),
+	)
+
 	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{
 		Auth: svc, Scheduler: schedulerSvc, Market: marketSvc,
-		Templates: templatesSvc, Notes: notesSvc,
+		Templates: templatesSvc, Notes: notesSvc, Providers: providerSvc,
 	}))
 
 	serveErr := make(chan error, 1)

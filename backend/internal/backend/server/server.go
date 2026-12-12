@@ -7,6 +7,7 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
@@ -19,6 +20,7 @@ type Deps struct {
 	Market    *market.Service
 	Templates *templates.Service
 	Notes     *notes.Service
+	Providers *providers.Service
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -28,6 +30,7 @@ func New(deps Deps) http.Handler {
 	m := &market.Handlers{Svc: deps.Market}
 	t := &templates.Handlers{Svc: deps.Templates}
 	n := &notes.Handlers{Svc: deps.Notes}
+	p := &providers.Handlers{Svc: deps.Providers}
 	return web.NewRouter(
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
@@ -56,5 +59,14 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodPost, Pattern: "/api/CreateSessionNote", Handler: auth.RequireActor(deps.Auth, auth.RequireSession(n.CreateNote))},
 		web.Route{Method: http.MethodPut, Pattern: "/api/UpdateSessionNote", Handler: auth.RequireActor(deps.Auth, n.UpdateNote)},
 		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteSessionNote", Handler: auth.RequireActor(deps.Auth, n.DeleteNote)},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchProviderSettings", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.FetchSettings))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/SaveProviderConnection", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.SaveConnection))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteProviderConnection", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.DeleteConnection))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/TestProviderConnection", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.TestConnection))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchProviderAccounts", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.FetchAccounts))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/CreateProviderAccount", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.CreateAccount))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/UpdateProviderAccount", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.UpdateAccount))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteProviderAccount", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.DeleteAccount))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/SyncProviderInstruments", Handler: auth.RequireActor(deps.Auth, auth.RequireAdmin(p.SyncInstruments))},
 	)
 }

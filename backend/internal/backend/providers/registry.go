@@ -175,6 +175,13 @@ func SpecByCode(code string) (Spec, bool) {
 	return spec, ok
 }
 
+// SpecByCodeOrEmpty returns the spec of a code, or the zero spec when
+// the code is unknown.
+func SpecByCodeOrEmpty(code string) Spec {
+	spec, _ := SpecByCode(code)
+	return spec
+}
+
 // Specs returns every registered provider spec sorted by code.
 func Specs() []Spec {
 	result := append([]Spec(nil), specs...)

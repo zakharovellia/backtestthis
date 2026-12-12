@@ -57,9 +57,18 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 // ReadJSONLimit is ReadJSON with a per-route body limit. The 413 detail
 // names the route's limit in MiB.
 func ReadJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limitBytes int64) bool {
+	_, ok := ReadJSONFields(w, r, dst, limitBytes)
+	return ok
+}
+
+// ReadJSONFields is ReadJSONLimit that also returns the raw top-level
+// fields of the body, for tri-state inputs that distinguish an absent
+// key from an explicit null. False means the request was answered with
+// an error itself.
+func ReadJSONFields(w http.ResponseWriter, r *http.Request, dst any, limitBytes int64) (map[string]json.RawMessage, bool) {
 	if mediaType(r.Header.Get("Content-Type")) != "application/json" {
 		Error(w, http.StatusUnsupportedMediaType, "Ожидается Content-Type: application/json")
-		return false
+		return nil, false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limitBytes)
 	data, err := io.ReadAll(r.Body)
@@ -70,7 +79,7 @@ func ReadJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limitBytes i
 		} else {
 			Error(w, http.StatusBadRequest, "Не удалось прочитать тело запроса")
 		}
-		return false
+		return nil, false
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
 		var syntaxErr *json.SyntaxError
@@ -79,18 +88,18 @@ func ReadJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limitBytes i
 		} else {
 			Error(w, http.StatusUnprocessableEntity, "Failed to deserialize body: "+err.Error())
 		}
-		return false
+		return nil, false
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		Error(w, http.StatusBadRequest, "Не удалось разобрать тело запроса")
-		return false
+		return nil, false
 	}
 	if err := checkPresence(reflect.ValueOf(dst).Elem(), raw, ""); err != nil {
 		Error(w, http.StatusUnprocessableEntity, "Failed to deserialize body: "+err.Error())
-		return false
+		return nil, false
 	}
-	return true
+	return raw, true
 }
 
 // mediaType strips parameters and case from a Content-Type header value.

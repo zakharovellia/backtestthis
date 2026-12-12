@@ -19,6 +19,7 @@ type Config struct {
 	GitHubClientID     string
 	GitHubClientSecret string
 	AuthCallbackURL    string
+	SecretsKey         string
 	StateTTL           time.Duration
 	SessionDays        int
 	CookieSecure       bool
@@ -41,6 +42,7 @@ func Load(getenv func(string) string) (Config, error) {
 		GitHubClientID:     getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret: getenv("GITHUB_CLIENT_SECRET"),
 		AuthCallbackURL:    getenv("AUTH_CALLBACK_URL"),
+		SecretsKey:         getenv("PROVIDER_SECRETS_KEY"),
 		GitHubAuthorizeURL: value(getenv, "GITHUB_AUTHORIZE_URL", "https://github.com/login/oauth/authorize"),
 		GitHubTokenURL:     value(getenv, "GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
 		GitHubAPIURL:       value(getenv, "GITHUB_API_URL", "https://api.github.com"),
@@ -78,6 +80,9 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.RedisURL == "" {
 		return Config{}, errors.New("REDIS_URL is required")
+	}
+	if cfg.SecretsKey == "" {
+		return Config{}, errors.New("PROVIDER_SECRETS_KEY is required")
 	}
 	if !dbSchemaRE.MatchString(cfg.DBSchema) {
 		return Config{}, fmt.Errorf("DB_SCHEMA: invalid PostgreSQL identifier %q", cfg.DBSchema)

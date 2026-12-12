@@ -9,10 +9,14 @@ func getenvFrom(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
 
+// testSecretsKey is a valid 32-byte base64 master key for the fixtures.
+const testSecretsKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+
 func TestLoadDefaults(t *testing.T) {
 	cfg, err := Load(getenvFrom(map[string]string{
-		"DATABASE_URL": "postgres://x",
-		"REDIS_URL":    "redis://y",
+		"DATABASE_URL":         "postgres://x",
+		"REDIS_URL":            "redis://y",
+		"PROVIDER_SECRETS_KEY": testSecretsKey,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -53,12 +57,16 @@ func TestLoadRequiredValues(t *testing.T) {
 	if _, err := Load(getenvFrom(map[string]string{"DATABASE_URL": "p"})); err == nil {
 		t.Error("expected REDIS_URL error")
 	}
+	if _, err := Load(getenvFrom(map[string]string{"DATABASE_URL": "p", "REDIS_URL": "r"})); err == nil {
+		t.Error("expected PROVIDER_SECRETS_KEY error")
+	}
 }
 
 func TestLoadSessionDaysFloorsToOne(t *testing.T) {
 	cfg, err := Load(getenvFrom(map[string]string{
 		"DATABASE_URL":          "p",
 		"REDIS_URL":             "r",
+		"PROVIDER_SECRETS_KEY":  testSecretsKey,
 		"AUTH_SESSION_TTL_DAYS": "0",
 	}))
 	if err != nil {
@@ -72,18 +80,20 @@ func TestLoadSessionDaysFloorsToOne(t *testing.T) {
 func TestLoadRejectsInvalidDBSchema(t *testing.T) {
 	for _, schema := range []string{"TradingHelper", "1abc", "bt schema", "bt-schema"} {
 		_, err := Load(getenvFrom(map[string]string{
-			"DATABASE_URL": "p",
-			"REDIS_URL":    "r",
-			"DB_SCHEMA":    schema,
+			"DATABASE_URL":         "p",
+			"REDIS_URL":            "r",
+			"PROVIDER_SECRETS_KEY": testSecretsKey,
+			"DB_SCHEMA":            schema,
 		}))
 		if err == nil {
 			t.Errorf("DB_SCHEMA %q should fail", schema)
 		}
 	}
 	cfg, err := Load(getenvFrom(map[string]string{
-		"DATABASE_URL": "p",
-		"REDIS_URL":    "r",
-		"DB_SCHEMA":    "my_schema2",
+		"DATABASE_URL":         "p",
+		"REDIS_URL":            "r",
+		"PROVIDER_SECRETS_KEY": testSecretsKey,
+		"DB_SCHEMA":            "my_schema2",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -95,9 +105,10 @@ func TestLoadRejectsInvalidDBSchema(t *testing.T) {
 
 func TestLoadCookieSecure(t *testing.T) {
 	cfg, err := Load(getenvFrom(map[string]string{
-		"DATABASE_URL":       "p",
-		"REDIS_URL":          "r",
-		"AUTH_COOKIE_SECURE": "true",
+		"DATABASE_URL":         "p",
+		"REDIS_URL":            "r",
+		"PROVIDER_SECRETS_KEY": testSecretsKey,
+		"AUTH_COOKIE_SECURE":   "true",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +119,7 @@ func TestLoadCookieSecure(t *testing.T) {
 }
 
 func TestLoadRejectsBadValues(t *testing.T) {
-	base := map[string]string{"DATABASE_URL": "p", "REDIS_URL": "r"}
+	base := map[string]string{"DATABASE_URL": "p", "REDIS_URL": "r", "PROVIDER_SECRETS_KEY": testSecretsKey}
 	for key, value := range map[string]string{
 		"AUTH_STATE_TTL_SECONDS": "0",
 		"AUTH_SESSION_TTL_DAYS":  "banana",
