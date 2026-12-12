@@ -194,18 +194,59 @@ func (s *PgStore) DeleteJob(ctx context.Context, id uuid.UUID) error {
 	return tx.Commit(ctx)
 }
 
-// InsertRun inserts a run row. With forbidOverlap set, the insert happens
-// only when the job has no pending or running run; otherwise it reports
-// ErrActiveRun atomically.
+// querier is the QueryRow surface shared by the pool and a transaction.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// InsertRun inserts a run row. With forbidOverlap set, the active-run check
+// and the insert run in one transaction that locks the job row first, so
+// concurrent manual runs of a forbid job serialize instead of racing past
+// the check. Without it, inserts are unconditional.
 func (s *PgStore) InsertRun(ctx context.Context, run Run, forbidOverlap bool) (Run, error) {
-	row := s.pool.QueryRow(ctx, `
+	if !forbidOverlap {
+		return insertRunRow(ctx, s.pool, run, false)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Run{}, err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	err = tx.QueryRow(ctx,
+		`SELECT true FROM scheduled_jobs WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+		run.JobID).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Run{}, ErrNotFound
+	}
+	if err != nil {
+		return Run{}, err
+	}
+	inserted, err := insertRunRow(ctx, tx, run, true)
+	if err != nil {
+		return Run{}, err
+	}
+	return inserted, tx.Commit(ctx)
+}
+
+// insertRunRow inserts the run; with checkActive set, no row returns when
+// the job already has a pending or running run.
+func insertRunRow(ctx context.Context, db querier, run Run, checkActive bool) (Run, error) {
+	query := `
+		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING ` + runColumns
+	args := []any{run.JobID, run.Status, run.Trigger, run.Attempt, run.ScheduledFor}
+	if checkActive {
+		query = `
 		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for)
 		SELECT $1, $2, $3, $4, $5
-		WHERE NOT $6::bool OR NOT EXISTS (
+		WHERE NOT EXISTS (
 			SELECT 1 FROM job_runs WHERE job_id = $1 AND status IN ('pending', 'running')
 		)
-		RETURNING `+runColumns,
-		run.JobID, run.Status, run.Trigger, run.Attempt, run.ScheduledFor, forbidOverlap)
+		RETURNING ` + runColumns
+	}
+	row := db.QueryRow(ctx, query, args...)
 	inserted, err := scanRun(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrActiveRun

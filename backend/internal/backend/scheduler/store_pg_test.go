@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -181,6 +182,48 @@ func TestPgInsertRunOverlap(t *testing.T) {
 	}
 	if _, err := store.InsertRun(ctx, scheduler.Run{JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual}, true); err != scheduler.ErrActiveRun {
 		t.Errorf("second active run still blocks err %v", err)
+	}
+}
+
+func TestPgInsertRunOverlapConcurrent(t *testing.T) {
+	store, pool := newPgStore(t)
+	ctx := context.Background()
+	job, err := store.InsertJob(ctx, intervalJob("racy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	results := make(chan error, workers)
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			_, err := store.InsertRun(ctx, scheduler.Run{JobID: job.ID, Status: scheduler.RunPending,
+				Trigger: scheduler.TriggerManual, Attempt: 1}, true)
+			results <- err
+		}()
+	}
+	close(start)
+	successes, conflicts := 0, 0
+	for i := 0; i < workers; i++ {
+		switch err := <-results; {
+		case err == nil:
+			successes++
+		case errors.Is(err, scheduler.ErrActiveRun):
+			conflicts++
+		default:
+			t.Fatalf("unexpected insert error %v", err)
+		}
+	}
+	if successes != 1 || conflicts != workers-1 {
+		t.Errorf("concurrent forbid runs: %d succeeded, %d conflicted, want 1/%d", successes, conflicts, workers-1)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE job_id = $1`, job.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Errorf("job_runs rows %d, want 1", count)
 	}
 }
 
