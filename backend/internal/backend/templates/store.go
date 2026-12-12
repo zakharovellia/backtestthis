@@ -86,10 +86,10 @@ func (s *PgStore) InsertTemplate(ctx context.Context, t Template) (Template, err
 		return Template{}, err
 	}
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO instrument_templates (user_id, name, instruments)
-		VALUES ($1, $2, $3)
+		INSERT INTO instrument_templates (user_id, name, instruments, is_system)
+		VALUES ($1, $2, $3, $4)
 		RETURNING `+templateColumns,
-		t.UserID, t.Name, instruments)
+		t.UserID, t.Name, instruments, t.IsSystem)
 	created, err := scanTemplate(row)
 	if err != nil {
 		return Template{}, mapInsertError(err)
