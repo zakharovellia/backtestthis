@@ -87,6 +87,7 @@ req POST "$BASE/api/CreateJob" "${ADMIN[@]}" -H "Content-Type: application/json"
   --data-raw '{"name":"e2e-long-desc","description":"'"$(printf 'ж%.0s' $(seq 201))"'","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}'
 expect_status "4b description over 200" 422
 expect_body "4b description text" "Описание задания не может превышать 200 символов"
+pass "4b CreateJob description over 200 -> 422"
 
 # 5. jobs sorted by lower(name)
 req POST "$BASE/api/CreateJob" "${ADMIN[@]}" -H "Content-Type: application/json" \
