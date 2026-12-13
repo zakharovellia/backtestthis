@@ -12,10 +12,6 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 )
 
-// newPgStore connects to TEST_DATABASE_URL with the backend's
-// search_path and empties the provider tables. Without the variable the
-// tests skip; apply sql/backend/*.sql first so the backtestthis schema
-// has the provider tables.
 func newPgStore(t *testing.T) (*account.PgStore, *pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
@@ -41,8 +37,6 @@ func newPgStore(t *testing.T) (*account.PgStore, *pgxpool.Pool) {
 	return account.NewPgStore(pool), pool
 }
 
-// pgAccount inserts one user, a personal finam connection, and an
-// account, returning the account id.
 func pgAccount(ctx context.Context, t *testing.T, pool *pgxpool.Pool, login string) uuid.UUID {
 	t.Helper()
 	var userID uuid.UUID

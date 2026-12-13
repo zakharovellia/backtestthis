@@ -17,7 +17,6 @@ type Handlers struct {
 	Svc *Service
 }
 
-// accountsView wraps the list answer.
 type accountsView struct {
 	Accounts []Summary `json:"accounts"`
 }
@@ -62,9 +61,8 @@ func (h *Handlers) Summary(w http.ResponseWriter, r *http.Request) {
 	web.WriteJSON(w, http.StatusOK, summary)
 }
 
-// fail maps one service error onto the API status table. The provider
-// texts arriving here are already sanitized and cut to the detail
-// limit by the providers layer.
+// fail maps one service error onto the API status table. Provider
+// error texts arriving here are sanitized and cut at the source.
 func (h *Handlers) fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, providers.ErrNotFound):

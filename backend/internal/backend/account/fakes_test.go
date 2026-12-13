@@ -14,8 +14,6 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
 )
 
-// fakeAuthStore implements just enough of auth.Store for the account
-// contract tests to authenticate cookies and tokens.
 type fakeAuthStore struct {
 	users    []auth.User
 	sessions map[string]auth.Session
@@ -76,7 +74,6 @@ func (f *fakeAuthStore) ServiceTokenByHash(_ context.Context, tokenHash string) 
 	return token, nil
 }
 
-// seedAuthUser stores an allowed user and a live session cookie for it.
 func seedAuthUser(store *fakeAuthStore, login, role, token string) auth.User {
 	user := auth.User{ID: uuid.New(), Provider: "github", Login: login, Role: role, IsAllowed: true}
 	store.users = append(store.users, user)
@@ -90,9 +87,6 @@ func seedAuthUser(store *fakeAuthStore, login, role, token string) auth.User {
 	return user
 }
 
-// fakeProviderStore implements the providers.Store read paths the
-// account summaries exercise; every write method is a programming
-// error in these tests.
 type fakeProviderStore struct {
 	mu          sync.Mutex
 	connections map[uuid.UUID]providers.Connection
@@ -116,7 +110,6 @@ func (f *fakeProviderStore) panicUnused(method string) {
 	panic("fakeProviderStore: " + method + " is not part of the account tests")
 }
 
-// insertConnection stores one connection with an optional sealed token.
 func (f *fakeProviderStore) insertConnection(code string, userID *uuid.UUID, token string) providers.Connection {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -134,7 +127,6 @@ func (f *fakeProviderStore) insertConnection(code string, userID *uuid.UUID, tok
 	return connection
 }
 
-// insertAccount stores one account bound to the connection.
 func (f *fakeProviderStore) insertAccount(connectionID uuid.UUID, code, externalAccountID, label, currency string) providers.Account {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -263,8 +255,6 @@ func (f *fakeProviderStore) SyncInstruments(context.Context, string, []providers
 	return providers.SyncCounters{}, nil
 }
 
-// fakeSnapshotStore implements account.Store in memory and records
-// every History call.
 type fakeSnapshotStore struct {
 	mu         sync.Mutex
 	snapshots  map[uuid.UUID][]account.Snapshot
@@ -287,7 +277,6 @@ func newFakeSnapshotStore() *fakeSnapshotStore {
 	}
 }
 
-// seedSnapshot stores one snapshot row with an explicit created_at.
 func (f *fakeSnapshotStore) seedSnapshot(accountID uuid.UUID, equity float64, createdAt time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -356,8 +345,6 @@ func (f *fakeSnapshotStore) snapshotCount(accountID uuid.UUID) int {
 	return len(f.snapshots[accountID])
 }
 
-// fakeCache implements account.Cache with a wall-clock TTL and a
-// failure mode.
 type fakeCache struct {
 	mu      sync.Mutex
 	ttl     time.Duration
@@ -404,7 +391,6 @@ func (f *fakeCache) Set(_ context.Context, accountID uuid.UUID, m account.Metric
 	return nil
 }
 
-// testVault builds the contract-test vault from a fixed key.
 func testVault() *vault.Vault {
 	key := make([]byte, 32)
 	for i := range key {

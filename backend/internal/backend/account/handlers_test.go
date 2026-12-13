@@ -30,7 +30,6 @@ var (
 	errStoreDown = errors.New("store down")
 )
 
-// summaryJSON mirrors the wire shape of one account summary.
 type summaryJSON struct {
 	AccountID         string    `json:"account_id"`
 	Provider          string    `json:"provider"`
@@ -53,8 +52,6 @@ type summariesJSON struct {
 	Accounts []summaryJSON `json:"accounts"`
 }
 
-// fixture wires the account handlers over the real providers service
-// and the fakes, and returns the pieces the tests adjust per case.
 type fixture struct {
 	handler    http.Handler
 	provStore  *fakeProviderStore
@@ -70,10 +67,7 @@ type fixture struct {
 }
 
 // newFixture builds the full route table over fakes with the real
-// providers.Service deciding visibility. The trader owns a finam and a
-// bybit account, the admin sees the platform hyperliquid account, and
-// trader2 owns the t-invest account. The provider endpoints point at
-// fresh per-test stubs the caller registers.
+// providers.Service deciding visibility.
 func newFixture(t *testing.T, cacheTTL, snapshotInterval time.Duration) *fixture {
 	t.Helper()
 	v := testVault()
@@ -252,7 +246,6 @@ func TestAccountSummariesMetrics(t *testing.T) {
 	if *f.finamHits != 1 {
 		t.Fatalf("finam stub hits = %d, want 1", *f.finamHits)
 	}
-	// The bybit account degrades to zero metrics in the list.
 	for _, a := range list.Accounts {
 		if a.AccountID == f.bybit.ID.String() && (a.Equity != nil || a.DayPnl != nil || a.OpenPnl != nil || a.MarginPct != nil) {
 			t.Fatalf("bybit metrics must be null: %+v", a)
@@ -365,14 +358,12 @@ func TestAccountCacheFailureFallsThrough(t *testing.T) {
 func TestAccountSnapshots(t *testing.T) {
 	f := newFixture(t, time.Minute, time.Hour)
 
-	// First read: no snapshot exists, the fresh metrics are stored.
 	rec := doRequest(t, f.handler, http.MethodGet, "/api/FetchAccountSummaries", withCookie(traderToken))
 	assertStatus(t, rec, http.StatusOK)
 	if f.snapStore.snapshotCount(f.finam.ID) != 1 {
 		t.Fatalf("snapshots = %d, want 1", f.snapStore.snapshotCount(f.finam.ID))
 	}
 
-	// A stale snapshot inside the interval is not replaced.
 	stale := time.Now().UTC().Add(-10 * time.Minute)
 	f.snapStore.lastAt[f.finam.ID] = stale
 	f.snapStore.lastExists[f.finam.ID] = true
@@ -382,7 +373,6 @@ func TestAccountSnapshots(t *testing.T) {
 		t.Fatalf("fresh read inside the interval stored a snapshot")
 	}
 
-	// A snapshot older than the interval is replaced with the fresh metrics.
 	f.snapStore.lastAt[f.finam.ID] = time.Now().UTC().Add(-2 * time.Hour)
 	f.cache.entries = map[uuid.UUID]cacheEntry{}
 	rec = doRequest(t, f.handler, http.MethodGet, "/api/FetchAccountSummary?account_id="+f.finam.ID.String(), withCookie(traderToken))

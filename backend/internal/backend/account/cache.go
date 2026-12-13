@@ -16,7 +16,6 @@ type Cache interface {
 	Set(ctx context.Context, accountID uuid.UUID, m Metrics) error
 }
 
-// cacheKeyPrefix is the Redis key prefix of one account's cached metrics.
 const cacheKeyPrefix = "account:summary:"
 
 // RedisCache is the Cache over the shared Redis.
