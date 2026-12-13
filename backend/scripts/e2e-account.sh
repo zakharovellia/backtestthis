@@ -74,17 +74,6 @@ RESEARCHER=(-H "Cookie: bt_session=$RESEARCHER_TOKEN")
 BEARER=(-H "Authorization: Bearer $BEARER_TOKEN")
 CT=(-H 'Content-Type: application/json')
 
-# 1. role matrix on both endpoints
-for ROUTE in /api/FetchAccountSummaries "/api/FetchAccountSummary?account_id=00000000-0000-0000-0000-000000000001"; do
-	req GET "$BASE$ROUTE"
-	expect_status "1 anonymous $ROUTE" 401
-	req GET "$BASE$ROUTE" "${RESEARCHER[@]}"
-	expect_status "1 researcher $ROUTE" 403
-	req GET "$BASE$ROUTE" "${BEARER[@]}"
-	expect_status "1 bearer $ROUTE" 403
-done
-pass '1 anonymous 401, researcher 403, bearer 403 on both endpoints'
-
 # connections: the token-holding ones go through the API so the backend
 # seals the secrets; the secret-free bybit connection is seeded directly.
 req POST "$BASE/api/SaveProviderConnection" "${TRADER[@]}" "${CT[@]}" \
@@ -123,15 +112,6 @@ sqlq -c "INSERT INTO backtestthis.account_snapshots (account_id, equity, day_pnl
 	UNION ALL SELECT '$TI_ID'::uuid, 150000, NULL::numeric, NULL::numeric, NULL::numeric,  now() - interval '2 hour'
 	UNION ALL SELECT '$TI_ID'::uuid, 200000, NULL::numeric, NULL::numeric, NULL::numeric,  now() - interval '1 hour'" >/dev/null
 pass 'seeded users, connections, accounts, and snapshots'
-
-BASE="http://localhost:$E2E_BACKEND_PORT"
-STUB="http://localhost:$STUB_PORT"
-
-ADMIN=(-H "Cookie: bt_session=$ADMIN_TOKEN")
-TRADER=(-H "Cookie: bt_session=$TRADER_TOKEN")
-TRADER2=(-H "Cookie: bt_session=$TRADER2_TOKEN")
-RESEARCHER=(-H "Cookie: bt_session=$RESEARCHER_TOKEN")
-CT=(-H 'Content-Type: application/json')
 
 # 1. anonymous 401, researcher 403, bearer 403 on both endpoints
 req GET "$BASE/api/FetchAccountSummaries"
