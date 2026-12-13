@@ -119,9 +119,9 @@ BB_ACCOUNT_ID=$(sqlq -c "INSERT INTO backtestthis.provider_accounts (connection_
 	VALUES ('$BB_ID', 'bybit', 'BB-1', 'Bybit', 'USDT') RETURNING id")
 
 sqlq -c "INSERT INTO backtestthis.account_snapshots (account_id, equity, day_pnl, open_pnl, margin_pct, created_at)
-	SELECT '$TI_ID', 100000, NULL, NULL, NULL, now() - interval '3 hour'
-	UNION ALL SELECT '$TI_ID', 150000, NULL, NULL, NULL, now() - interval '2 hour'
-	UNION ALL SELECT '$TI_ID', 200000, NULL, NULL, NULL, now() - interval '1 hour'" >/dev/null
+	SELECT '$TI_ID'::uuid, 100000, NULL::numeric, NULL::numeric, NULL::numeric,  now() - interval '3 hour'
+	UNION ALL SELECT '$TI_ID'::uuid, 150000, NULL::numeric, NULL::numeric, NULL::numeric,  now() - interval '2 hour'
+	UNION ALL SELECT '$TI_ID'::uuid, 200000, NULL::numeric, NULL::numeric, NULL::numeric,  now() - interval '1 hour'" >/dev/null
 pass 'seeded users, connections, accounts, and snapshots'
 
 BASE="http://localhost:$E2E_BACKEND_PORT"
