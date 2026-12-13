@@ -14,6 +14,7 @@ import (
 
 	_ "time/tzdata" // the alpine runtime image ships no tz database
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
@@ -104,10 +105,18 @@ func run() error {
 		providers.NewProber(providerStore),
 		providers.NewLastCheck(rdb),
 	)
+	accountSvc := account.NewService(
+		providerSvc,
+		account.NewPgStore(pool),
+		account.NewRedisCache(rdb, cfg.AccountCacheTTL),
+		cfg.AccountCacheTTL,
+		cfg.AccountSnapshotInterval,
+	)
 
 	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{
 		Auth: svc, Scheduler: schedulerSvc, Market: marketSvc,
 		Templates: templatesSvc, Notes: notesSvc, Providers: providerSvc,
+		Account: accountSvc,
 	}))
 
 	serveErr := make(chan error, 1)

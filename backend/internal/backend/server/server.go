@@ -4,6 +4,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
@@ -21,6 +22,7 @@ type Deps struct {
 	Templates *templates.Service
 	Notes     *notes.Service
 	Providers *providers.Service
+	Account   *account.Service
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -31,6 +33,7 @@ func New(deps Deps) http.Handler {
 	t := &templates.Handlers{Svc: deps.Templates}
 	n := &notes.Handlers{Svc: deps.Notes}
 	p := &providers.Handlers{Svc: deps.Providers}
+	a := &account.Handlers{Svc: deps.Account}
 	return web.NewRouter(
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
@@ -68,5 +71,7 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodPost, Pattern: "/api/UpdateProviderAccount", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.UpdateAccount))},
 		web.Route{Method: http.MethodPost, Pattern: "/api/DeleteProviderAccount", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(p.DeleteAccount))},
 		web.Route{Method: http.MethodPost, Pattern: "/api/SyncProviderInstruments", Handler: auth.RequireActor(deps.Auth, auth.RequireAdmin(p.SyncInstruments))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchAccountSummaries", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(a.Summaries))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchAccountSummary", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(a.Summary))},
 	)
 }

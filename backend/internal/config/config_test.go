@@ -50,6 +50,52 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAccountIntervals(t *testing.T) {
+	cfg, err := Load(getenvFrom(map[string]string{
+		"DATABASE_URL":         "postgres://x",
+		"REDIS_URL":            "redis://y",
+		"PROVIDER_SECRETS_KEY": testSecretsKey,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccountCacheTTL != 60*time.Second {
+		t.Errorf("AccountCacheTTL %v", cfg.AccountCacheTTL)
+	}
+	if cfg.AccountSnapshotInterval != 3600*time.Second {
+		t.Errorf("AccountSnapshotInterval %v", cfg.AccountSnapshotInterval)
+	}
+
+	cfg, err = Load(getenvFrom(map[string]string{
+		"DATABASE_URL":             "postgres://x",
+		"REDIS_URL":                "redis://y",
+		"PROVIDER_SECRETS_KEY":     testSecretsKey,
+		"ACCOUNT_CACHE_SECONDS":    "30",
+		"ACCOUNT_SNAPSHOT_SECONDS": "1800",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccountCacheTTL != 30*time.Second || cfg.AccountSnapshotInterval != 1800*time.Second {
+		t.Errorf("explicit intervals: %v %v", cfg.AccountCacheTTL, cfg.AccountSnapshotInterval)
+	}
+
+	for name, values := range map[string]map[string]string{
+		"zero cache": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "ACCOUNT_CACHE_SECONDS": "0",
+		},
+		"negative snapshot": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "ACCOUNT_SNAPSHOT_SECONDS": "-5",
+		},
+	} {
+		if _, err := Load(getenvFrom(values)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
 func TestLoadRequiredValues(t *testing.T) {
 	if _, err := Load(getenvFrom(nil)); err == nil {
 		t.Error("expected DATABASE_URL error")

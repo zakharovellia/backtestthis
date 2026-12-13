@@ -12,21 +12,23 @@ import (
 
 // Config carries every tunable the backend reads at startup.
 type Config struct {
-	HTTPAddr           string
-	DatabaseURL        string
-	DBSchema           string
-	RedisURL           string
-	GitHubClientID     string
-	GitHubClientSecret string
-	AuthCallbackURL    string
-	SecretsKey         string
-	StateTTL           time.Duration
-	SessionDays        int
-	CookieSecure       bool
-	GitHubAuthorizeURL string
-	GitHubTokenURL     string
-	GitHubAPIURL       string
-	LogLevel           string
+	HTTPAddr                string
+	DatabaseURL             string
+	DBSchema                string
+	RedisURL                string
+	GitHubClientID          string
+	GitHubClientSecret      string
+	AuthCallbackURL         string
+	SecretsKey              string
+	StateTTL                time.Duration
+	SessionDays             int
+	CookieSecure            bool
+	AccountCacheTTL         time.Duration
+	AccountSnapshotInterval time.Duration
+	GitHubAuthorizeURL      string
+	GitHubTokenURL          string
+	GitHubAPIURL            string
+	LogLevel                string
 }
 
 // dbSchemaRE matches a PostgreSQL identifier that needs no quoting.
@@ -57,6 +59,24 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("AUTH_STATE_TTL_SECONDS must be positive")
 	}
 	cfg.StateTTL = time.Duration(seconds) * time.Second
+
+	cacheSeconds, err := integer(getenv, "ACCOUNT_CACHE_SECONDS", 60)
+	if err != nil {
+		return Config{}, err
+	}
+	if cacheSeconds <= 0 {
+		return Config{}, errors.New("ACCOUNT_CACHE_SECONDS must be positive")
+	}
+	cfg.AccountCacheTTL = time.Duration(cacheSeconds) * time.Second
+
+	snapshotSeconds, err := integer(getenv, "ACCOUNT_SNAPSHOT_SECONDS", 3600)
+	if err != nil {
+		return Config{}, err
+	}
+	if snapshotSeconds <= 0 {
+		return Config{}, errors.New("ACCOUNT_SNAPSHOT_SECONDS must be positive")
+	}
+	cfg.AccountSnapshotInterval = time.Duration(snapshotSeconds) * time.Second
 
 	days, err := integer(getenv, "AUTH_SESSION_TTL_DAYS", 30)
 	if err != nil {
