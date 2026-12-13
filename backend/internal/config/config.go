@@ -25,6 +25,10 @@ type Config struct {
 	CookieSecure            bool
 	AccountCacheTTL         time.Duration
 	AccountSnapshotInterval time.Duration
+	LiveStreamQuota         int
+	LiveStreamMaxHz         int
+	LiveWatchRefresh        time.Duration
+	LiveStreamEntryTTL      time.Duration
 	GitHubAuthorizeURL      string
 	GitHubTokenURL          string
 	GitHubAPIURL            string
@@ -77,6 +81,42 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("ACCOUNT_SNAPSHOT_SECONDS must be positive")
 	}
 	cfg.AccountSnapshotInterval = time.Duration(snapshotSeconds) * time.Second
+
+	for _, rule := range []struct {
+		name     string
+		fallback int
+		target   *int
+	}{
+		{"LIVE_STREAM_QUOTA", 5, &cfg.LiveStreamQuota},
+		{"LIVE_STREAM_MAX_HZ", 25, &cfg.LiveStreamMaxHz},
+	} {
+		value, err := integer(getenv, rule.name, rule.fallback)
+		if err != nil {
+			return Config{}, err
+		}
+		if value <= 0 {
+			return Config{}, errors.New(rule.name + " must be positive")
+		}
+		*rule.target = value
+	}
+
+	for _, rule := range []struct {
+		name     string
+		fallback int
+		target   *time.Duration
+	}{
+		{"LIVE_WATCH_REFRESH_SECONDS", 30, &cfg.LiveWatchRefresh},
+		{"LIVE_STREAM_ENTRY_TTL_SECONDS", 90, &cfg.LiveStreamEntryTTL},
+	} {
+		value, err := integer(getenv, rule.name, rule.fallback)
+		if err != nil {
+			return Config{}, err
+		}
+		if value <= 0 {
+			return Config{}, errors.New(rule.name + " must be positive")
+		}
+		*rule.target = time.Duration(value) * time.Second
+	}
 
 	days, err := integer(getenv, "AUTH_SESSION_TTL_DAYS", 30)
 	if err != nil {

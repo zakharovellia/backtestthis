@@ -6,6 +6,7 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
@@ -23,6 +24,7 @@ type Deps struct {
 	Notes     *notes.Service
 	Providers *providers.Service
 	Account   *account.Service
+	Live      *live.Service
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -34,6 +36,7 @@ func New(deps Deps) http.Handler {
 	n := &notes.Handlers{Svc: deps.Notes}
 	p := &providers.Handlers{Svc: deps.Providers}
 	a := &account.Handlers{Svc: deps.Account}
+	l := &live.Handlers{Svc: deps.Live}
 	return web.NewRouter(
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
@@ -73,5 +76,12 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodPost, Pattern: "/api/SyncProviderInstruments", Handler: auth.RequireActor(deps.Auth, auth.RequireAdmin(p.SyncInstruments))},
 		web.Route{Method: http.MethodGet, Pattern: "/api/FetchAccountSummaries", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(a.Summaries))},
 		web.Route{Method: http.MethodGet, Pattern: "/api/FetchAccountSummary", Handler: auth.RequireActor(deps.Auth, providers.RequireTrader(a.Summary))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/LiveStream", Handler: auth.RequireActor(deps.Auth, live.RequireUser(l.Stream))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchLiveState", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.State))},
+		web.Route{Method: http.MethodGet, Pattern: "/api/FetchLiveJournal", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Journal))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/PauseLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Pause))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/ResumeLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Resume))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/RestartLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Restart))},
+		web.Route{Method: http.MethodPost, Pattern: "/api/SetLiveStrategyInstruments", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.SetInstruments))},
 	)
 }

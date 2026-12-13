@@ -14,8 +14,11 @@ import (
 
 	_ "time/tzdata" // the alpine runtime image ships no tz database
 
+	"github.com/google/uuid"
+
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
@@ -29,6 +32,21 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/pg"
 	"github.com/zakharovellia/backtestthis/backend/internal/redisx"
 )
+
+// liveAccounts adapts the providers and account services to the primary
+// account summary the live showcase needs.
+type liveAccounts struct {
+	providers *providers.Service
+	account   *account.Service
+}
+
+func (a liveAccounts) PrimaryAccount(ctx context.Context, actor auth.Actor) (providers.Account, bool, error) {
+	return a.providers.PrimaryAccount(ctx, actor)
+}
+
+func (a liveAccounts) Summary(ctx context.Context, actor auth.Actor, id uuid.UUID) (account.Summary, error) {
+	return a.account.Summary(ctx, actor, id)
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -90,7 +108,8 @@ func run() error {
 		return fmt.Errorf("seed system jobs: %w", err)
 	}
 	marketStore := market.NewPgStore(pool)
-	marketSvc := market.NewService(marketStore, market.NewHot(rdb))
+	marketHot := market.NewHot(rdb)
+	marketSvc := market.NewService(marketStore, marketHot)
 	templatesSvc := templates.NewService(templates.NewPgStore(pool), marketStore)
 	notesSvc := notes.NewService(notes.NewPgStore(pool), marketStore)
 
@@ -112,11 +131,25 @@ func run() error {
 		cfg.AccountCacheTTL,
 		cfg.AccountSnapshotInterval,
 	)
+	liveSvc := live.NewService(
+		live.NewPgStore(pool),
+		marketHot,
+		marketStore,
+		live.NewRedis(rdb),
+		svc,
+		liveAccounts{providers: providerSvc, account: accountSvc},
+		live.ServiceConfig{
+			Quota:    cfg.LiveStreamQuota,
+			MaxHz:    cfg.LiveStreamMaxHz,
+			Refresh:  cfg.LiveWatchRefresh,
+			EntryTTL: cfg.LiveStreamEntryTTL,
+		},
+	)
 
 	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{
 		Auth: svc, Scheduler: schedulerSvc, Market: marketSvc,
 		Templates: templatesSvc, Notes: notesSvc, Providers: providerSvc,
-		Account: accountSvc,
+		Account: accountSvc, Live: liveSvc,
 	}))
 
 	serveErr := make(chan error, 1)

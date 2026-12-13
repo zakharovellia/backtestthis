@@ -65,6 +65,11 @@ func TestLoadAccountIntervals(t *testing.T) {
 	if cfg.AccountSnapshotInterval != 3600*time.Second {
 		t.Errorf("AccountSnapshotInterval %v", cfg.AccountSnapshotInterval)
 	}
+	if cfg.LiveStreamQuota != 5 || cfg.LiveStreamMaxHz != 25 ||
+		cfg.LiveWatchRefresh != 30*time.Second || cfg.LiveStreamEntryTTL != 90*time.Second {
+		t.Errorf("live defaults: %v %v %v %v", cfg.LiveStreamQuota, cfg.LiveStreamMaxHz,
+			cfg.LiveWatchRefresh, cfg.LiveStreamEntryTTL)
+	}
 
 	cfg, err = Load(getenvFrom(map[string]string{
 		"DATABASE_URL":             "postgres://x",
@@ -80,6 +85,24 @@ func TestLoadAccountIntervals(t *testing.T) {
 		t.Errorf("explicit intervals: %v %v", cfg.AccountCacheTTL, cfg.AccountSnapshotInterval)
 	}
 
+	cfg, err = Load(getenvFrom(map[string]string{
+		"DATABASE_URL":                  "postgres://x",
+		"REDIS_URL":                     "redis://y",
+		"PROVIDER_SECRETS_KEY":          testSecretsKey,
+		"LIVE_STREAM_QUOTA":             "7",
+		"LIVE_STREAM_MAX_HZ":            "10",
+		"LIVE_WATCH_REFRESH_SECONDS":    "15",
+		"LIVE_STREAM_ENTRY_TTL_SECONDS": "60",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LiveStreamQuota != 7 || cfg.LiveStreamMaxHz != 10 ||
+		cfg.LiveWatchRefresh != 15*time.Second || cfg.LiveStreamEntryTTL != 60*time.Second {
+		t.Errorf("explicit live values: %v %v %v %v", cfg.LiveStreamQuota, cfg.LiveStreamMaxHz,
+			cfg.LiveWatchRefresh, cfg.LiveStreamEntryTTL)
+	}
+
 	for name, values := range map[string]map[string]string{
 		"zero cache": {
 			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
@@ -88,6 +111,22 @@ func TestLoadAccountIntervals(t *testing.T) {
 		"negative snapshot": {
 			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
 			"PROVIDER_SECRETS_KEY": testSecretsKey, "ACCOUNT_SNAPSHOT_SECONDS": "-5",
+		},
+		"zero stream quota": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "LIVE_STREAM_QUOTA": "0",
+		},
+		"negative max hz": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "LIVE_STREAM_MAX_HZ": "-1",
+		},
+		"zero watch refresh": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "LIVE_WATCH_REFRESH_SECONDS": "0",
+		},
+		"zero entry ttl": {
+			"DATABASE_URL": "postgres://x", "REDIS_URL": "redis://y",
+			"PROVIDER_SECRETS_KEY": testSecretsKey, "LIVE_STREAM_ENTRY_TTL_SECONDS": "0",
 		},
 	} {
 		if _, err := Load(getenvFrom(values)); err == nil {
