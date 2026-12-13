@@ -30,16 +30,12 @@ type summaryScalars struct {
 	MarginPct json.RawMessage `json:"margin_pct"`
 }
 
-// hyperliquidScalars carries the clearinghouseState numbers the
-// account module derives its metrics from.
 type hyperliquidScalars struct {
 	AccountValue    json.RawMessage `json:"account_value"`
 	TotalMarginUsed json.RawMessage `json:"total_margin_used"`
 	UnrealizedPnl   json.RawMessage `json:"unrealized_pnl"`
 }
 
-// accountState carries the served state values; control/state
-// overwrites groups at runtime.
 type accountState struct {
 	Finam       summaryScalars     `json:"finam"`
 	TInvest     summaryScalars     `json:"t_invest"`
@@ -142,8 +138,6 @@ func (s *stub) finamAccounts(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
-// finamSummary serves the summary of any account id behind the stub
-// session.
 func (s *stub) finamSummary(w http.ResponseWriter, r *http.Request) {
 	if !bearer(r, "stub-jwt") {
 		http.Error(w, `{"detail":"no session"}`, http.StatusUnauthorized)
@@ -218,8 +212,6 @@ func (s *stub) tinvestAccounts(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
-// tinvestPortfolio serves the summary of the account_id the account
-// module names.
 func (s *stub) tinvestPortfolio(w http.ResponseWriter, r *http.Request) {
 	if !bearer(r, s.tinvestTok) {
 		http.Error(w, `{"detail":"unauthorized"}`, http.StatusUnauthorized)
@@ -260,9 +252,6 @@ func (s *stub) controlInstruments(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// controlState is the partial update body of POST /stub/control/state;
-// a nil group keeps the current values and a nil field keeps the
-// current scalar.
 type controlState struct {
 	Finam       *summaryScalars     `json:"finam"`
 	TInvest     *summaryScalars     `json:"t_invest"`
@@ -321,8 +310,6 @@ func derefScalars(s *summaryScalars) summaryScalars {
 	return *s
 }
 
-// checkScalars reports the first scalar that is neither absent, null,
-// a JSON string, nor a JSON number.
 func checkScalars(s summaryScalars) string {
 	for _, raw := range []json.RawMessage{s.Equity, s.DayPnl, s.OpenPnl, s.MarginPct} {
 		if message := checkScalar(raw); message != "" {
