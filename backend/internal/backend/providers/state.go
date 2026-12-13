@@ -24,8 +24,6 @@ type StateResult struct {
 // ErrStateUnsupported reports a provider whose trading state cannot be read.
 var ErrStateUnsupported = errors.New("provider does not support account state")
 
-// stateProviders lists the provider codes whose account state the
-// account module reads; every other code answers ErrStateUnsupported.
 var stateProviders = map[string]bool{"finam": true, "t-invest": true, "hyperliquid": true}
 
 // AccountState reads the fresh trading state of one account from its
@@ -171,23 +169,13 @@ type finamSummary struct {
 	MarginPct json.RawMessage `json:"margin_pct"`
 }
 
-// stateFinam opens a session exactly like the instruments listing and
-// reads the account summary with the session token.
 func stateFinam(ctx context.Context, client *http.Client, base, token, externalAccountID string) (StateResult, error) {
-	body, err := json.Marshal(map[string]string{"secret": token})
+	sessionToken, err := openFinamSession(ctx, client, base, token)
 	if err != nil {
 		return StateResult{}, err
 	}
-	raw, err := callJSON(ctx, client, http.MethodPost, joinURL(base, "/v1/sessions"), "", bytes.NewReader(body))
-	if err != nil {
-		return StateResult{}, err
-	}
-	var session finamSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Token == "" {
-		return StateResult{}, fmt.Errorf("%w: сессия не открыта", ErrRefused)
-	}
-	raw, err = callJSON(ctx, client, http.MethodGet,
-		joinURL(base, "/v1/accounts/"+url.PathEscape(externalAccountID)+"/summary"), "Bearer "+session.Token, nil)
+	raw, err := callJSON(ctx, client, http.MethodGet,
+		joinURL(base, "/v1/accounts/"+url.PathEscape(externalAccountID)+"/summary"), "Bearer "+sessionToken, nil)
 	if err != nil {
 		return StateResult{}, err
 	}
@@ -226,8 +214,6 @@ type tinvestPortfolio struct {
 	MarginPct json.RawMessage `json:"margin_pct"`
 }
 
-// stateTInvest reads the portfolio of one account id behind the
-// connection's bearer token.
 func stateTInvest(ctx context.Context, client *http.Client, base, token, externalAccountID string) (StateResult, error) {
 	body, err := json.Marshal(map[string]string{"account_id": externalAccountID})
 	if err != nil {

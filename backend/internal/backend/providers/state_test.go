@@ -15,11 +15,6 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
 )
 
-// detailLimitRunes mirrors the providers package detailLimit for this
-// external test package.
-const detailLimitRunes = 200
-
-// readAllBody drains one request body.
 func readAllBody(t *testing.T, r *http.Request) string {
 	t.Helper()
 	raw, err := io.ReadAll(r.Body)
@@ -29,15 +24,11 @@ func readAllBody(t *testing.T, r *http.Request) string {
 	return string(raw)
 }
 
-// stateService builds a providers service over a store whose finam
-// connection carries a sealed token secret.
 func stateService(t *testing.T, store *fakeStore) *providers.Service {
 	t.Helper()
 	return providers.NewService(store, testVault(), nil, newFakeLastCheck())
 }
 
-// seedStateConnection inserts one connection with an optional sealed
-// token secret and returns its id.
 func seedStateConnection(t *testing.T, store *fakeStore, code, token string) uuid.UUID {
 	t.Helper()
 	ownerID := uuid.New()
@@ -62,7 +53,6 @@ func seedStateConnection(t *testing.T, store *fakeStore, code, token string) uui
 	return connection.ID
 }
 
-// seedStateAccount inserts one account bound to the connection.
 func seedStateAccount(t *testing.T, store *fakeStore, connectionID uuid.UUID, code, externalAccountID string) providers.Account {
 	t.Helper()
 	account, err := store.InsertAccount(context.Background(), providers.Account{
@@ -342,7 +332,7 @@ func TestAccountStateDetailCut(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a refusal")
 	}
-	if len([]rune(err.Error())) > detailLimitRunes {
+	if len([]rune(err.Error())) > providers.DetailLimit {
 		t.Fatalf("detail over the limit: %d runes", len([]rune(err.Error())))
 	}
 }

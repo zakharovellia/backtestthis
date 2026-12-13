@@ -31,20 +31,12 @@ type finamInstruments struct {
 // listing shape is unverified against the real API and stays isolated
 // here.
 func fetchFinamInstruments(ctx context.Context, client *http.Client, base, token string, spec Spec) ([]FetchedInstrument, error) {
-	body, err := json.Marshal(map[string]string{"secret": token})
+	sessionToken, err := openFinamSession(ctx, client, base, token)
 	if err != nil {
 		return nil, err
-	}
-	raw, err := callJSON(ctx, client, http.MethodPost, joinURL(base, "/v1/sessions"), "", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	var session finamSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Token == "" {
-		return nil, fmt.Errorf("%w: сессия не открыта", ErrRefused)
 	}
 
-	raw, err = callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/instruments"), "Bearer "+session.Token, nil)
+	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/instruments"), "Bearer "+sessionToken, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -27,8 +27,8 @@ var (
 // probeTimeout bounds every live probe call.
 const probeTimeout = 5 * time.Second
 
-// detailLimit caps every probe error detail handed to an API caller.
-const detailLimit = 200
+// DetailLimit caps every provider error detail handed to an API caller.
+const DetailLimit = 200
 
 // Endpoints resolves provider endpoint URLs from provider_endpoints.
 type Endpoints interface {
@@ -124,6 +124,25 @@ type finamSession struct {
 	Token string `json:"token"`
 }
 
+// openFinamSession exchanges the secret token for a session JWT. The
+// session shape follows the streamer's Finam adapter
+// (backend/docs/streamer-contract.md section 5).
+func openFinamSession(ctx context.Context, client *http.Client, base, token string) (string, error) {
+	body, err := json.Marshal(map[string]string{"secret": token})
+	if err != nil {
+		return "", err
+	}
+	raw, err := callJSON(ctx, client, http.MethodPost, joinURL(base, "/v1/sessions"), "", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	var session finamSession
+	if err := json.Unmarshal(raw, &session); err != nil || session.Token == "" {
+		return "", fmt.Errorf("%w: сессия не открыта", ErrRefused)
+	}
+	return session.Token, nil
+}
+
 // finamAccount is one account row of GET /v1/accounts.
 type finamAccount struct {
 	ID       string `json:"id"`
@@ -135,26 +154,15 @@ type finamAccounts struct {
 	Accounts []finamAccount `json:"accounts"`
 }
 
-// probeFinam opens a JWT session with the secret token and lists the
-// accounts under it. The session shape follows the streamer's Finam
-// adapter (backend/docs/streamer-contract.md section 5); the accounts
+// probeFinam lists the accounts under the secret token. The accounts
 // listing is unverified against the real API.
 func probeFinam(ctx context.Context, client *http.Client, base string, secrets map[string]string) (ProbeResult, error) {
-	token := secrets["token"]
-	body, err := json.Marshal(map[string]string{"secret": token})
+	sessionToken, err := openFinamSession(ctx, client, base, secrets["token"])
 	if err != nil {
 		return ProbeResult{}, err
-	}
-	raw, err := callJSON(ctx, client, http.MethodPost, joinURL(base, "/v1/sessions"), "", bytes.NewReader(body))
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	var session finamSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Token == "" {
-		return ProbeResult{}, fmt.Errorf("%w: сессия не открыта", ErrRefused)
 	}
 
-	raw, err = callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/accounts"), "Bearer "+session.Token, nil)
+	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/accounts"), "Bearer "+sessionToken, nil)
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -342,8 +350,8 @@ func sanitizeErr(err error, hide ...map[string]string) error {
 			}
 		}
 	}
-	if utf8.RuneCountInString(text) > detailLimit {
-		text = string([]rune(text)[:detailLimit])
+	if utf8.RuneCountInString(text) > DetailLimit {
+		text = string([]rune(text)[:DetailLimit])
 	}
 	return sanitizedError{text: text, cause: err}
 }

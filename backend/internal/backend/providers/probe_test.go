@@ -133,7 +133,7 @@ func TestTradingProbeRefusal(t *testing.T) {
 	if strings.Contains(err.Error(), "super-secret-token") {
 		t.Fatalf("secret leaked in detail: %s", err.Error())
 	}
-	if utf8Len(err.Error()) > detailLimit {
+	if utf8Len(err.Error()) > DetailLimit {
 		t.Fatalf("detail over the limit: %s", err.Error())
 	}
 }
