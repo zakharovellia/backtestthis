@@ -24,6 +24,21 @@ function credentials() {
 
 const log = (line) => console.log(`[e2e] ${line}`)
 
+// The panel appends the catalog size to its channel text, e.g.
+// "REST /v1/sessions · catalog of 5,253 instruments" or
+// "Public REST /v5/market/kline · no key · 0 perps". Only that suffix is a
+// count: the API paths carry version digits of their own, so stripping every
+// non-digit would read /v1/ + 5,253 as 15253.
+const ADVERTISED = /(\d[\d,]*)\s+(?:instruments|perps)\b/i
+
+function advertisedCount(code, channel) {
+  const match = ADVERTISED.exec(channel)
+  if (!match) {
+    throw new Error(`${code}: panel channel "${channel}" does not advertise an instrument count`)
+  }
+  return Number(match[1].replace(/,/g, ''))
+}
+
 test('provider checks and symbol lists on a live deployment', async ({ page }) => {
   const { user, pass } = credentials()
 
@@ -159,6 +174,11 @@ test('provider checks and symbol lists on a live deployment', async ({ page }) =
     const response = await fetch('/api/GetSymbols?include_inactive=true', { credentials: 'include' })
     return { status: response.status, body: await response.json() }
   })
+  expect(catalog.status, `GET /api/GetSymbols said ${catalog.status}: ${JSON.stringify(catalog.body)}`).toBe(200)
+  expect(
+    Array.isArray(catalog.body?.symbols),
+    `GET /api/GetSymbols returned no symbols array: ${JSON.stringify(catalog.body)?.slice(0, 500)}`,
+  ).toBe(true)
   const listed = catalog.body.symbols
   const byExchange = listed.reduce((acc, symbol) => {
     acc[symbol.exchange] = (acc[symbol.exchange] ?? 0) + 1
@@ -176,7 +196,7 @@ test('provider checks and symbol lists on a live deployment', async ({ page }) =
   for (const code of SYMBOLS) {
     const exchanges = routes[code].exchanges
     const owned = exchanges.length ? listed.filter((s) => exchanges.includes(s.exchange)) : []
-    const advertised = Number(routes[code].channel.replace(/[^\d]/g, '') || 0)
+    const advertised = advertisedCount(code, routes[code].channel)
     // Search the picker by the exchange the provider owns; a provider with no
     // exchange of its own can only be searched by name.
     const probe = exchanges[0] ?? code.toUpperCase()
@@ -195,12 +215,13 @@ test('provider checks and symbol lists on a live deployment', async ({ page }) =
     await page.keyboard.press('Escape')
 
     log(
-      `${code}: panel "${routes[code].channel}" (exchanges ${JSON.stringify(exchanges)}); ` +
+      `${code}: panel "${routes[code].channel}" advertised=${advertised} (exchanges ${JSON.stringify(exchanges)}); ` +
         `catalog ${owned.length} symbols; picker "${probe}" -> ${count} rows, ${pager}, first ${JSON.stringify(names)}`,
     )
     if (advertised === 0 || owned.length === 0 || count === 0) {
-      empty.push(`${code} [panel: "${routes[code].channel}", exchanges ${JSON.stringify(exchanges)}, ` +
-        `catalog ${owned.length}, picker "${probe}" ${count} rows / ${pager}]`)
+      empty.push(`${code} [panel: "${routes[code].channel}", advertised=${advertised}, ` +
+        `exchanges ${JSON.stringify(exchanges)}, catalog ${owned.length}, ` +
+        `picker "${probe}" ${count} rows / ${pager}]`)
     }
   }
 
