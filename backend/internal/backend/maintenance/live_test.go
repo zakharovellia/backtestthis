@@ -1,0 +1,430 @@
+package maintenance_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+)
+
+// liveEnv is a real PostgreSQL and Redis for the end-to-end executor tests.
+// Both are optional: without TEST_DATABASE_URL and TEST_REDIS_URL the tests
+// skip, so the unit suite still runs anywhere.
+type liveEnv struct {
+	pool *pgxpool.Pool
+	rdb  *redis.Client
+}
+
+func newLiveEnv(t *testing.T) *liveEnv {
+	t.Helper()
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	redisURL := os.Getenv("TEST_REDIS_URL")
+	if dbURL == "" || redisURL == "" {
+		t.Skip("TEST_DATABASE_URL or TEST_REDIS_URL is not set")
+	}
+	ctx := context.Background()
+	poolConfig, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Skipf("cannot parse TEST_DATABASE_URL: %v", err)
+	}
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = "backtestthis"
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		t.Skipf("cannot connect to TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `TRUNCATE scheduled_jobs, job_runs`); err != nil {
+		t.Skipf("scheduler tables are missing: %v", err)
+	}
+	options, err := redis.ParseURL(redisURL)
+	if err != nil {
+		t.Skipf("cannot parse TEST_REDIS_URL: %v", err)
+	}
+	rdb := redis.NewClient(options)
+	t.Cleanup(func() { rdb.Close() })
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Skipf("cannot reach TEST_REDIS_URL: %v", err)
+	}
+	if err := rdb.Del(ctx, scheduler.WakeStream).Err(); err != nil {
+		t.Fatalf("reset wake stream: %v", err)
+	}
+	return &liveEnv{pool: pool, rdb: rdb}
+}
+
+// startExecutor runs the real executor loop over the real Redis subscriber
+// and the real PostgreSQL store, and stops it on cleanup.
+func (l *liveEnv) startExecutor(t *testing.T, workerID string, poll time.Duration) *maintenance.Executor {
+	t.Helper()
+	executor := maintenance.NewExecutor(
+		scheduler.NewPgStore(l.pool),
+		scheduler.NewRedisSubscriber(l.rdb),
+		maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...),
+		maintenance.Config{
+			WorkerID:  workerID,
+			Poll:      poll,
+			Lease:     30 * time.Second,
+			Heartbeat: 5 * time.Second,
+		})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- executor.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("executor returned %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("executor did not stop")
+		}
+	})
+	return executor
+}
+
+func TestLiveWakeUpStartsAManuallyTriggeredRun(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	seconds := 3600
+	later := time.Now().UTC().Add(time.Hour)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live bybit", JobType: scheduler.QuoteBybit, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":["BTCUSDT"],"depth_mode":"days","depth_days":7}`),
+		NextRunAt: &later,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The executor polls once a minute here, so only the Redis signal can make
+	// it see the run promptly.
+	env.startExecutor(t, "live-worker", time.Minute)
+	time.Sleep(50 * time.Millisecond)
+
+	// The API path: insert the pending manual run, then publish the wake-up.
+	now := time.Now().UTC()
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual,
+		Attempt: 1, ScheduledFor: &now,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.NewRedisNotifier(env.rdb).Wake(ctx, "run_triggered:"+scheduler.QuoteBybit); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForLive(t, "the manually triggered run to finish", func() bool {
+		got, err := store.GetRun(ctx, run.ID)
+		return err == nil && got.FinishedAt != nil
+	})
+	finished, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Status != scheduler.RunSuccess {
+		t.Fatalf("status %q (error: %v)", finished.Status, finished.Error)
+	}
+	if finished.WorkerID == nil || *finished.WorkerID != "live-worker" {
+		t.Errorf("worker_id %v", finished.WorkerID)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(finished.Result, &result); err != nil {
+		t.Fatalf("result %s: %v", finished.Result, err)
+	}
+	if result["provider"] != "bybit" || result["instruments"] != float64(1) {
+		t.Errorf("result %v, want the requested symbol loaded", result)
+	}
+	var progress map[string]any
+	if err := json.Unmarshal(finished.Progress, &progress); err != nil {
+		t.Fatalf("progress %s: %v", finished.Progress, err)
+	}
+	if progress["processed_instruments"] != float64(1) {
+		t.Errorf("progress %v", progress)
+	}
+}
+
+func TestLiveDueScheduleStartsWithoutASignal(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	seconds := 3600
+	due := time.Now().UTC().Add(-time.Minute)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live finam", JobType: scheduler.QuoteFinam, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":[],"depth_mode":"days","depth_days":30}`),
+		NextRunAt: &due,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No wake-up is published: the fallback poll must still fire the due slot.
+	env.startExecutor(t, "due-worker", 100*time.Millisecond)
+	waitForLive(t, "the due schedule to fire", func() bool {
+		_, total, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+		return err == nil && total == 1
+	})
+	runs, _, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs[0].Trigger != scheduler.TriggerSchedule {
+		t.Errorf("trigger %q, want schedule", runs[0].Trigger)
+	}
+	waitForLive(t, "the scheduled run to finish", func() bool {
+		got, err := store.GetRun(ctx, runs[0].ID)
+		return err == nil && got.FinishedAt != nil
+	})
+	refreshed, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.NextRunAt == nil || !refreshed.NextRunAt.After(time.Now().UTC()) {
+		t.Errorf("next_run_at %v, want the slot advanced so the job does not spin", refreshed.NextRunAt)
+	}
+}
+
+func TestLiveRecoveryOfACrashedRun(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	seconds := 3600
+	later := time.Now().UTC().Add(time.Hour)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live hyperliquid", JobType: scheduler.QuoteHyperliquid, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":["ETH"],"depth_mode":"max"}`),
+		NextRunAt: &later,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A previous container claimed the run, saved a checkpoint, and died with
+	// its lease still marked running.
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deadWorker = "crashed-container"
+	claimed, err := store.ClaimRuns(ctx, deadWorker, 1, time.Minute)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim as the crashed container: %v %v", claimed, err)
+	}
+	if ok, err := store.SaveProgress(ctx, run.ID, deadWorker, scheduler.ProgressUpdate{
+		Progress:   json.RawMessage(`{"total_instruments":1,"processed_instruments":0}`),
+		Checkpoint: json.RawMessage(`{"processed":0,"candles":0}`),
+	}); err != nil || !ok {
+		t.Fatalf("seed checkpoint ok=%v err=%v", ok, err)
+	}
+	// Age the lease: the container that held it is gone.
+	if _, err := env.pool.Exec(ctx,
+		`UPDATE job_runs SET lease_until = now() - interval '1 minute', heartbeat_at = now() - interval '1 minute'
+		 WHERE id = $1::uuid`, run.ID.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	env.startExecutor(t, "healthy-worker", time.Minute)
+	waitForLive(t, "the crashed run to be recovered and rerun", func() bool {
+		got, err := store.GetRun(ctx, run.ID)
+		return err == nil && got.FinishedAt != nil
+	})
+	recovered, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Status != scheduler.RunSuccess {
+		t.Fatalf("status %q (error: %v)", recovered.Status, recovered.Error)
+	}
+	if recovered.Attempt != 2 {
+		t.Errorf("attempt %d, want the recovery to bump it", recovered.Attempt)
+	}
+	if recovered.WorkerID == nil || *recovered.WorkerID != "healthy-worker" {
+		t.Errorf("worker_id %v, want the recovering container", recovered.WorkerID)
+	}
+}
+
+func TestLiveCancelledRunningRunIsNotOverwritten(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	seconds := 3600
+	later := time.Now().UTC().Add(time.Hour)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live cancel", JobType: scheduler.QuoteFinam, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":["MOEX/*"],"depth_mode":"days","depth_days":1}`),
+		NextRunAt: &later,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cancelling before any executor claims it must leave it cancelled: the
+	// claim query only takes pending runs.
+	if _, err := store.CancelRun(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.NewRedisNotifier(env.rdb).Wake(ctx, "run_cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	env.startExecutor(t, "cancelled-worker", 100*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+
+	got, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != scheduler.RunCancelled {
+		t.Errorf("status %q, want the cancelled run untouched", got.Status)
+	}
+}
+
+func TestLiveConcurrentExecutorsClaimOnce(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	seconds := 3600
+	due := time.Now().UTC().Add(-time.Minute)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live queue", JobType: scheduler.QuoteBybit, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":["BTCUSDT","ETHUSDT"],"depth_mode":"days","depth_days":7}`),
+		NextRunAt: &due,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two containers race on one due slot: exactly one run, executed once.
+	env.startExecutor(t, "container-a", 100*time.Millisecond)
+	env.startExecutor(t, "container-b", 100*time.Millisecond)
+	waitForLive(t, "the due run to finish", func() bool {
+		runs, _, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+		return err == nil && len(runs) == 1 && runs[0].FinishedAt != nil
+	})
+	runs, total, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("runs %d, want the slot to have produced exactly one", total)
+	}
+	if runs[0].Status != scheduler.RunSuccess {
+		t.Errorf("status %q (error: %v)", runs[0].Status, runs[0].Error)
+	}
+}
+
+func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	svc := scheduler.NewService(store).WithNotifier(scheduler.NewRedisNotifier(env.rdb))
+
+	// Create the job through the service the API uses, then trigger it.
+	created, err := svc.CreateJob(ctx, scheduler.CreateInput{
+		Name: "api bybit", JobType: scheduler.QuoteBybit, ScheduleKind: scheduler.KindInterval,
+		IntervalSeconds: optInt(3600),
+		Params:          optRaw(`{"symbols":["BTCUSDT"],"depth_mode":"days","depth_days":7}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	triggered, err := svc.RunNow(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The trigger published the wake-up the executor is blocked on.
+	env.startExecutor(t, "api-worker", time.Minute)
+	waitForLive(t, "the API-triggered run to finish", func() bool {
+		got, err := svc.Run(ctx, triggered.ID)
+		return err == nil && got.FinishedAt != nil
+	})
+	finished, err := svc.Run(ctx, triggered.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Status != scheduler.RunSuccess {
+		t.Fatalf("status %q (error: %v)", finished.Status, finished.Error)
+	}
+	// The run detail the dashboard reads carries the progress the executor
+	// wrote, not the empty default.
+	var progress maintenance.Progress
+	if err := json.Unmarshal(finished.Progress, &progress); err != nil {
+		t.Fatalf("progress %s: %v", finished.Progress, err)
+	}
+	if progress.ProcessedInstruments != 1 || progress.TotalInstruments != 1 {
+		t.Errorf("progress %+v, want the executor's counters", progress)
+	}
+
+	// The job listing carries the same run as its last run.
+	jobs, err := svc.Jobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range jobs {
+		if job.ID != created.ID {
+			continue
+		}
+		if job.LastRun == nil || job.LastRun.Status != scheduler.RunSuccess {
+			t.Fatalf("last_run %+v", job.LastRun)
+		}
+		return
+	}
+	t.Fatal("the created job is missing from the listing")
+}
+
+// waitForLive polls condition until it holds or the deadline passes.
+func waitForLive(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func optInt(value int) scheduler.Optional[int] {
+	raw, _ := json.Marshal(value)
+	var optional scheduler.Optional[int]
+	_ = optional.UnmarshalJSON(raw)
+	return optional
+}
+
+func optRaw(raw string) scheduler.Optional[json.RawMessage] {
+	var optional scheduler.Optional[json.RawMessage]
+	_ = optional.UnmarshalJSON([]byte(raw))
+	return optional
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,6 +21,8 @@ var (
 	ErrSystemJob     = errors.New("system job edit requires allow_system")
 	ErrJobTypeChange = errors.New("job type change")
 	ErrActiveRun     = errors.New("job already has an active run")
+	ErrRunNotFound   = errors.New("run not found")
+	ErrRunFinished   = errors.New("run already finished")
 )
 
 // ValidationError carries a Russian 422 detail.
@@ -30,12 +33,42 @@ func (e *ValidationError) Error() string { return e.Detail }
 
 // Service owns the scheduler business rules between HTTP and the store.
 type Service struct {
-	store Store
+	store    Store
+	notifier Notifier
 }
 
 // NewService wires the service over its store.
 func NewService(store Store) *Service {
 	return &Service{store: store}
+}
+
+// WithNotifier makes the service wake the executor whenever a change can
+// make work due, and returns the service for chaining.
+func (s *Service) WithNotifier(notifier Notifier) *Service {
+	s.notifier = notifier
+	return s
+}
+
+// wake publishes a wake-up signal for a change that may have made work due.
+// The schedule and the run row are already committed at this point, so a
+// failed publish is logged and left to the executor's fallback poll: losing
+// the signal must never fail the request that produced the work.
+func (s *Service) wake(ctx context.Context, reason string) {
+	if s.notifier == nil {
+		return
+	}
+	if err := s.notifier.Wake(ctx, reason); err != nil {
+		slog.Warn("scheduler: wake-up signal not published", "reason", reason, "error", err)
+	}
+}
+
+// wakeFor wakes the executor for a saved job. Only a maintenance type that is
+// enabled and due has anything for it to pick up.
+func (s *Service) wakeFor(ctx context.Context, job Job, reason string) {
+	if !job.Enabled || !IsMaintenanceJobType(job.JobType) {
+		return
+	}
+	s.wake(ctx, reason+":"+job.JobType)
 }
 
 // JobTypes returns the registry sorted by code.
@@ -56,7 +89,12 @@ func (s *Service) CreateJob(ctx context.Context, in CreateInput) (Job, error) {
 	if err := job.validateAndCompute(time.Now().UTC(), true); err != nil {
 		return Job{}, err
 	}
-	return s.store.InsertJob(ctx, job)
+	created, err := s.store.InsertJob(ctx, job)
+	if err != nil {
+		return Job{}, err
+	}
+	s.wakeFor(ctx, created, "job_created")
+	return created, nil
 }
 
 // UpdateJob merges a partial body into the stored job, revalidates it, and
@@ -107,13 +145,50 @@ func (s *Service) UpdateJob(ctx context.Context, id uuid.UUID, expectedUpdatedAt
 	if err := job.validateAndCompute(time.Now().UTC(), setRunAt); err != nil {
 		return Job{}, err
 	}
-	return s.store.UpdateJob(ctx, job, expectedUpdatedAt)
+	updated, err := s.store.UpdateJob(ctx, job, expectedUpdatedAt)
+	if err != nil {
+		return Job{}, err
+	}
+	s.wakeFor(ctx, updated, "job_updated")
+	return updated, nil
 }
 
 // DeleteJob soft-deletes a job and cancels its active runs. Missing and
 // already deleted jobs delete as no-ops.
 func (s *Service) DeleteJob(ctx context.Context, id uuid.UUID) error {
 	return s.store.DeleteJob(ctx, id)
+}
+
+// SetEnabled pauses or resumes a job. Resuming recomputes next_run_at from
+// now so a long pause does not fire every missed slot at once, and wakes the
+// executor: a job resumed as due runs immediately.
+func (s *Service) SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) (Job, error) {
+	job, err := s.store.GetJob(ctx, id)
+	if err != nil {
+		return Job{}, err
+	}
+	job.Enabled = enabled
+	if enabled {
+		now := time.Now().UTC()
+		if job.ScheduleKind != KindOnce || job.RunAt == nil || !job.RunAt.After(now) {
+			if next, err := ComputeNextRun(job.ScheduleKind, job.CronExpr, job.Timezone,
+				job.IntervalSeconds, job.RunAt, job.LastRunAt, &now); err == nil {
+				job.NextRunAt = next
+			}
+		} else {
+			job.NextRunAt = job.RunAt
+		}
+	}
+	// The optimistic lock compares at second precision, the contract's
+	// timestamp precision; the stored updated_at carries microseconds.
+	updated, err := s.store.UpdateJob(ctx, job, job.UpdatedAt.Truncate(time.Second))
+	if err != nil {
+		return Job{}, err
+	}
+	if enabled {
+		s.wakeFor(ctx, updated, "job_enabled")
+	}
+	return updated, nil
 }
 
 // RunNow inserts a pending manual run unless the job forbids overlap and an
@@ -124,13 +199,34 @@ func (s *Service) RunNow(ctx context.Context, id uuid.UUID) (Run, error) {
 		return Run{}, err
 	}
 	now := time.Now().UTC()
-	return s.store.InsertRun(ctx, Run{
+	run, err := s.store.InsertRun(ctx, Run{
 		JobID:        id,
 		Status:       RunPending,
 		Trigger:      TriggerManual,
 		Attempt:      1,
 		ScheduledFor: &now,
 	}, job.OverlapPolicy == PolicyForbid)
+	if err != nil {
+		return Run{}, err
+	}
+	s.wakeFor(ctx, job, "run_triggered")
+	return run, nil
+}
+
+// CancelRun moves a pending or running run to cancelled. It wakes the
+// executor so a running container notices before its next heartbeat.
+func (s *Service) CancelRun(ctx context.Context, id uuid.UUID) (Run, error) {
+	run, err := s.store.CancelRun(ctx, id)
+	if err != nil {
+		return Run{}, err
+	}
+	s.wake(ctx, "run_cancelled")
+	return run, nil
+}
+
+// Run reads one run by id, for the run detail endpoint.
+func (s *Service) Run(ctx context.Context, id uuid.UUID) (Run, error) {
+	return s.store.GetRun(ctx, id)
 }
 
 // Runs lists job runs with a total count over the filter.
@@ -244,6 +340,13 @@ func (j *Job) validateAndCompute(now time.Time, setRunAt bool) error {
 	}
 	if err := t.ValidateParams(j.Params); err != nil {
 		return &ValidationError{"Некорректные параметры задания: " + err.Error()}
+	}
+	if t.Maintenance {
+		normalized, err := normalizeQuoteParams(j.Params)
+		if err != nil {
+			return &ValidationError{"Некорректные параметры задания: " + err.Error()}
+		}
+		j.Params = normalized
 	}
 	next, err := ComputeNextRun(j.ScheduleKind, j.CronExpr, j.Timezone, j.IntervalSeconds, j.RunAt, j.LastRunAt, &now)
 	if err != nil {

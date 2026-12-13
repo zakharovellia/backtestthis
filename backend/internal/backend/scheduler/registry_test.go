@@ -10,14 +10,17 @@ import (
 
 func TestJobTypesCatalog(t *testing.T) {
 	types := scheduler.JobTypes()
-	if len(types) != 5 {
-		t.Fatalf("types %d, want 5", len(types))
+	if len(types) != 8 {
+		t.Fatalf("types %d, want 8", len(types))
 	}
 	wantOrder := []string{
 		"quotes.backfill",
+		"quotes.bybit",
+		"quotes.finam",
 		"quotes.freshness.crypto",
 		"quotes.freshness.moex",
 		"quotes.freshness.moex-night",
+		"quotes.hyperliquid",
 		"quotes.reconcile",
 	}
 	for i, want := range wantOrder {

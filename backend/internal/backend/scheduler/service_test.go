@@ -23,14 +23,14 @@ func TestSeedSystemJobsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(jobs) != 5 {
-		t.Fatalf("seeded jobs %d, want 5", len(jobs))
+	if len(jobs) != 8 {
+		t.Fatalf("seeded jobs %d, want 8", len(jobs))
 	}
 	byName := map[string]scheduler.Job{}
 	for _, j := range jobs {
 		byName[j.Name] = j
 	}
-	if len(byName) != 5 {
+	if len(byName) != 8 {
 		t.Fatalf("names not unique: %v", byName)
 	}
 
@@ -69,6 +69,33 @@ func TestSeedSystemJobsIdempotent(t *testing.T) {
 	for _, code := range []string{"quotes.freshness.moex", "quotes.freshness.moex-night"} {
 		if _, ok := byName[code]; !ok {
 			t.Errorf("system job %s missing", code)
+		}
+	}
+	for _, code := range []string{scheduler.QuoteFinam, scheduler.QuoteBybit, scheduler.QuoteHyperliquid} {
+		job, ok := byName[code]
+		if !ok {
+			t.Errorf("system quote job %s missing", code)
+			continue
+		}
+		if !job.IsSystem || !job.Enabled {
+			t.Errorf("quote job %s flags %+v", code, job)
+		}
+		if !scheduler.IsMaintenanceJobType(code) {
+			t.Errorf("quote job %s is not routed to maintenance", code)
+		}
+		if job.TimeoutSeconds != scheduler.QuoteTimeoutSeconds || job.NextRunAt == nil {
+			t.Errorf("quote job %s limits %+v", code, job)
+		}
+		if string(job.Params) == "" || string(job.Params) == "{}" {
+			t.Errorf("quote job %s params %s, want the quote defaults", code, job.Params)
+		}
+	}
+	if finam, ok := byName[scheduler.QuoteFinam]; ok {
+		if finam.ScheduleKind != scheduler.KindCron || finam.CronExpr == nil || *finam.CronExpr != "0 20 0 * * *" {
+			t.Errorf("finam schedule %+v", finam)
+		}
+		if finam.Timezone == nil || *finam.Timezone != scheduler.DefaultTimezone {
+			t.Errorf("finam timezone %+v", finam.Timezone)
 		}
 	}
 }

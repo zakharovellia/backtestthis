@@ -30,7 +30,7 @@ jobs:
       - name: Unit-тесты
         working-directory: backend
         run: go test -count=1 ./...
-      - name: Тесты на живом PostgreSQL
+      - name: Тесты на живом PostgreSQL и Redis
         run: bash backend/scripts/test-pg.sh
 
   streamer:

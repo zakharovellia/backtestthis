@@ -66,7 +66,12 @@ type Job struct {
 	LastRun         *Run
 }
 
-// Run is a row of backtestthis.job_runs.
+// Run is a row of backtestthis.job_runs. Progress, Checkpoint and
+// ErrorDetails are written by the executor: progress carries the live
+// counters, checkpoint the cursor that lets a resumed run skip work already
+// done, error_details the structured failure beside the single-line error.
+// WorkerID, HeartbeatAt and LeaseUntil describe which executor holds the
+// run and until when, so a crashed executor's run is recovered by another.
 type Run struct {
 	ID           uuid.UUID
 	JobID        uuid.UUID
@@ -78,6 +83,12 @@ type Run struct {
 	FinishedAt   *time.Time
 	Error        *string
 	Result       json.RawMessage
+	Progress     json.RawMessage
+	Checkpoint   json.RawMessage
+	ErrorDetails json.RawMessage
+	WorkerID     *string
+	HeartbeatAt  *time.Time
+	LeaseUntil   *time.Time
 	CreatedAt    time.Time
 }
 

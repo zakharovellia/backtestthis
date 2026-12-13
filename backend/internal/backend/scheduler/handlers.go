@@ -27,7 +27,8 @@ type paramsSchemaView struct {
 	Fields []ParamField `json:"fields"`
 }
 
-// TypeView is the JSON shape of a registered job type.
+// TypeView is the JSON shape of a registered job type. Maintenance marks the
+// types the maintenance container executes.
 type TypeView struct {
 	Type               string           `json:"type"`
 	Title              string           `json:"title"`
@@ -37,9 +38,12 @@ type TypeView struct {
 	MinIntervalSeconds int              `json:"min_interval_seconds"`
 	TimeoutSeconds     int              `json:"timeout_seconds"`
 	MaxAttempts        int              `json:"max_attempts"`
+	Maintenance        bool             `json:"maintenance"`
 }
 
-// RunView is the JSON shape of a job run.
+// RunView is the JSON shape of a job run. Progress, checkpoint, and
+// error_details are written by the executor; worker_id, heartbeat_at and
+// lease_until show which executor owns a running run and until when.
 type RunView struct {
 	ID           uuid.UUID       `json:"id"`
 	JobID        uuid.UUID       `json:"job_id"`
@@ -50,7 +54,13 @@ type RunView struct {
 	StartedAt    *web.Timestamp  `json:"started_at"`
 	FinishedAt   *web.Timestamp  `json:"finished_at"`
 	Error        *string         `json:"error"`
+	ErrorDetails json.RawMessage `json:"error_details"`
 	Result       json.RawMessage `json:"result"`
+	Progress     json.RawMessage `json:"progress"`
+	Checkpoint   json.RawMessage `json:"checkpoint"`
+	WorkerID     *string         `json:"worker_id"`
+	HeartbeatAt  *web.Timestamp  `json:"heartbeat_at"`
+	LeaseUntil   *web.Timestamp  `json:"lease_until"`
 	CreatedAt    web.Timestamp   `json:"created_at"`
 }
 
@@ -93,8 +103,9 @@ type runsView struct {
 	Total int       `json:"total"`
 }
 
-// runNowView is the JSON shape of POST /api/RunJobNow: the job, the run
-// it started, and the run's pending status.
+// runNowView is the JSON shape of POST /api/RunJobNow: the job, the run it
+// started, and that run's status. The executor picks the run up when it
+// receives the wake-up signal the same call publishes.
 type runNowView struct {
 	ID     uuid.UUID `json:"id"`
 	RunID  uuid.UUID `json:"run_id"`
@@ -103,6 +114,11 @@ type runNowView struct {
 
 type idRequest struct {
 	ID uuid.UUID `json:"id"`
+}
+
+type setEnabledRequest struct {
+	ID      uuid.UUID `json:"id"`
+	Enabled bool      `json:"enabled"`
 }
 
 type updateJobRequest struct {
@@ -154,6 +170,7 @@ func (h *Handlers) FetchJobTypes(w http.ResponseWriter, r *http.Request) {
 			MinIntervalSeconds: t.MinIntervalSeconds,
 			TimeoutSeconds:     t.TimeoutSeconds,
 			MaxAttempts:        t.MaxAttempts,
+			Maintenance:        t.Maintenance,
 		})
 	}
 	web.WriteJSON(w, http.StatusOK, typesView{Types: views})
@@ -233,6 +250,51 @@ func (h *Handlers) RunJobNow(w http.ResponseWriter, r *http.Request) {
 	web.WriteJSON(w, http.StatusOK, runNowView{ID: req.ID, RunID: run.ID, Status: run.Status})
 }
 
+// SetJobEnabled pauses or resumes a job.
+func (h *Handlers) SetJobEnabled(w http.ResponseWriter, r *http.Request) {
+	var req setEnabledRequest
+	if !web.ReadJSON(w, r, &req) {
+		return
+	}
+	job, err := h.Svc.SetEnabled(r.Context(), req.ID, req.Enabled)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, jobViewFrom(job))
+}
+
+// CancelJobRun cancels a pending or running run.
+func (h *Handlers) CancelJobRun(w http.ResponseWriter, r *http.Request) {
+	var req idRequest
+	if !web.ReadJSON(w, r, &req) {
+		return
+	}
+	run, err := h.Svc.CancelRun(r.Context(), req.ID)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, runViewFrom(run))
+}
+
+// FetchRun answers one run's state, progress, checkpoint and error details.
+// It reads the run by the ?id= query parameter, matching FetchJobRuns.
+func (h *Handlers) FetchRun(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("id")
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		web.Error(w, http.StatusUnprocessableEntity, "Некорректный идентификатор прогона")
+		return
+	}
+	run, err := h.Svc.Run(r.Context(), id)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, runViewFrom(run))
+}
+
 // FetchJobRuns lists run history with a total count.
 func (h *Handlers) FetchJobRuns(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
@@ -299,6 +361,10 @@ func (h *Handlers) fail(w http.ResponseWriter, err error) {
 		web.Error(w, http.StatusConflict, "Нельзя менять тип задания")
 	case errors.Is(err, ErrActiveRun):
 		web.Error(w, http.StatusConflict, "У задания уже есть незавершённый запуск")
+	case errors.Is(err, ErrRunNotFound):
+		web.Error(w, http.StatusNotFound, "Прогон не найден")
+	case errors.Is(err, ErrRunFinished):
+		web.Error(w, http.StatusConflict, "Прогон уже завершён")
 	default:
 		slog.Error("scheduler request failed", "error", err)
 		web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
@@ -335,11 +401,16 @@ func jobViewFrom(job Job) JobView {
 	return view
 }
 
-func runViewFrom(run Run) RunView {
-	result := run.Result
-	if result == nil {
-		result = json.RawMessage("{}")
+// rawOrEmpty renders a jsonb column that may be empty as the {} the
+// dashboard parses.
+func rawOrEmpty(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage("{}")
 	}
+	return raw
+}
+
+func runViewFrom(run Run) RunView {
 	return RunView{
 		ID:           run.ID,
 		JobID:        run.JobID,
@@ -350,7 +421,13 @@ func runViewFrom(run Run) RunView {
 		StartedAt:    timestampPtr(run.StartedAt),
 		FinishedAt:   timestampPtr(run.FinishedAt),
 		Error:        run.Error,
-		Result:       result,
+		ErrorDetails: rawOrEmpty(run.ErrorDetails),
+		Result:       rawOrEmpty(run.Result),
+		Progress:     rawOrEmpty(run.Progress),
+		Checkpoint:   rawOrEmpty(run.Checkpoint),
+		WorkerID:     run.WorkerID,
+		HeartbeatAt:  timestampPtr(run.HeartbeatAt),
+		LeaseUntil:   timestampPtr(run.LeaseUntil),
 		CreatedAt:    web.Timestamp(run.CreatedAt),
 	}
 }

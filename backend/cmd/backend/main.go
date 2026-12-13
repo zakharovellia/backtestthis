@@ -103,7 +103,12 @@ func run() error {
 			CallbackURL:  cfg.AuthCallbackURL,
 		},
 	)
-	schedulerSvc := scheduler.NewService(scheduler.NewPgStore(pool))
+	// The scheduler publishes a wake-up signal to the maintenance container
+	// after any change that can make a run due. The signal is a hint: the
+	// schedule and the pending run are already committed, so the executor's
+	// fallback poll picks up a lost signal.
+	schedulerSvc := scheduler.NewService(scheduler.NewPgStore(pool)).
+		WithNotifier(scheduler.NewRedisNotifier(rdb))
 	if err := schedulerSvc.SeedSystemJobs(ctx); err != nil {
 		return fmt.Errorf("seed system jobs: %w", err)
 	}

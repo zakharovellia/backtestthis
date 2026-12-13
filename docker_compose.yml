@@ -59,6 +59,23 @@ services:
     ports:
       - "8080:8080"
 
+  maintenance:
+    build:
+      context: .
+      dockerfile: backend/cmd/maintenance/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:pass@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+      DB_SCHEMA: backtestthis
+      MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
   dashboard:
     build:
       context: .

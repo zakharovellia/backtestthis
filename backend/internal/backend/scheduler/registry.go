@@ -29,6 +29,11 @@ type JobType struct {
 	DefaultMisfirePolicy string
 	ValidateParams       func(json.RawMessage) error
 
+	// Maintenance marks a type executed by the maintenance container rather
+	// than by any HTTP-side worker. The API still schedules it; only the
+	// executor claims its runs.
+	Maintenance bool
+
 	systemSchedule ScheduleSpec
 }
 
@@ -101,6 +106,48 @@ var jobTypes = []JobType{
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateEmptyParams,
 		systemSchedule:       ScheduleSpec{Kind: KindCron, CronExpr: "0 30 3 * * *", Timezone: "Europe/Moscow"},
+	},
+	{
+		Code:                 QuoteFinam,
+		Title:                "Загрузка котировок с Finam",
+		Description:          "Догружает минутные и дневные котировки MOEX с Finam в пределах доступной глубины провайдера.",
+		ParamsSchema:         QuoteParamsSchema(),
+		DefaultParams:        defaultQuoteParams,
+		MinIntervalSeconds:   QuoteMinIntervalSeconds,
+		TimeoutSeconds:       QuoteTimeoutSeconds,
+		MaxAttempts:          3,
+		DefaultMisfirePolicy: MisfireRunOnce,
+		ValidateParams:       validateQuoteParams,
+		Maintenance:          true,
+		systemSchedule:       ScheduleSpec{Kind: KindCron, CronExpr: "0 20 0 * * *", Timezone: "Europe/Moscow"},
+	},
+	{
+		Code:                 QuoteBybit,
+		Title:                "Загрузка котировок с Bybit",
+		Description:          "Догружает минутные и дневные котировки бессрочных контрактов Bybit до максимальной глубины биржи.",
+		ParamsSchema:         QuoteParamsSchema(),
+		DefaultParams:        defaultQuoteParams,
+		MinIntervalSeconds:   QuoteMinIntervalSeconds,
+		TimeoutSeconds:       QuoteTimeoutSeconds,
+		MaxAttempts:          3,
+		DefaultMisfirePolicy: MisfireRunOnce,
+		ValidateParams:       validateQuoteParams,
+		Maintenance:          true,
+		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 3600},
+	},
+	{
+		Code:                 QuoteHyperliquid,
+		Title:                "Загрузка котировок с Hyperliquid",
+		Description:          "Догружает минутные и дневные котировки бессрочных контрактов Hyperliquid до максимальной глубины биржи.",
+		ParamsSchema:         QuoteParamsSchema(),
+		DefaultParams:        defaultQuoteParams,
+		MinIntervalSeconds:   QuoteMinIntervalSeconds,
+		TimeoutSeconds:       QuoteTimeoutSeconds,
+		MaxAttempts:          3,
+		DefaultMisfirePolicy: MisfireRunOnce,
+		ValidateParams:       validateQuoteParams,
+		Maintenance:          true,
+		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 3600},
 	},
 }
 

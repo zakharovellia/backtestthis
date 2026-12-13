@@ -62,6 +62,24 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 
+  # Исполнитель фоновых заданий: просыпается по сигналу Redis из backend и
+  # берёт должные прогоны из PostgreSQL. Отдельный от backend контейнер,
+  # поэтому тяжёлая загрузка котировок не занимает его ресурсы.
+  maintenance:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/maintenance:${TAG:?TAG is required}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+      DB_SCHEMA: backtestthis
+      MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
   dashboard:
     image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:?TAG is required}
     depends_on:

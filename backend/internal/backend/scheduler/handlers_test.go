@@ -273,8 +273,8 @@ func TestFetchJobTypes(t *testing.T) {
 		Types []typeView `json:"types"`
 	}
 	decodeBody(t, rec, &body)
-	if len(body.Types) != 5 {
-		t.Fatalf("types %d, want 5", len(body.Types))
+	if len(body.Types) != 8 {
+		t.Fatalf("types %d, want 8", len(body.Types))
 	}
 	byType := map[string]typeView{}
 	for _, typ := range body.Types {
@@ -285,7 +285,7 @@ func TestFetchJobTypes(t *testing.T) {
 		if typ.ParamsSchema.Fields == nil {
 			t.Errorf("type %s renders no fields array", typ.Type)
 		}
-		if len(typ.ParamsSchema.Fields) != 0 {
+		if !scheduler.IsMaintenanceJobType(typ.Type) && len(typ.ParamsSchema.Fields) != 0 {
 			t.Errorf("type %s declares fields %v, want none", typ.Type, typ.ParamsSchema.Fields)
 		}
 	}
@@ -340,7 +340,9 @@ func TestFetchJobsSortedSystemFirstLowerName(t *testing.T) {
 			t.Errorf("jobs[%d] marked system", i)
 		}
 	}
-	wantSystem := []string{"quotes.backfill", "quotes.freshness.crypto", "quotes.freshness.moex", "quotes.freshness.moex-night", "quotes.reconcile"}
+	wantSystem := []string{
+		"quotes.backfill", "quotes.bybit", "quotes.finam", "quotes.freshness.crypto",
+		"quotes.freshness.moex", "quotes.freshness.moex-night", "quotes.hyperliquid", "quotes.reconcile"}
 	if len(body.SystemJobs) != len(wantSystem) {
 		t.Fatalf("system jobs %d, want %d", len(body.SystemJobs), len(wantSystem))
 	}

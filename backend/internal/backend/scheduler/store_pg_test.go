@@ -360,8 +360,8 @@ func TestPgSeedSystemJobsIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM scheduled_jobs`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 5 {
-		t.Fatalf("seeded jobs %d, want 5", count)
+	if count != 8 {
+		t.Fatalf("seeded jobs %d, want 8", count)
 	}
 	var cronExpr, tz *string
 	var seconds *int

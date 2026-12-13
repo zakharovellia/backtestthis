@@ -21,14 +21,30 @@ type Store interface {
 	DeleteJob(ctx context.Context, id uuid.UUID) error
 	InsertRun(ctx context.Context, run Run, forbidOverlap bool) (Run, error)
 	ListRuns(ctx context.Context, filter RunsFilter) ([]Run, int, error)
+	GetRun(ctx context.Context, id uuid.UUID) (Run, error)
+	CancelRun(ctx context.Context, id uuid.UUID) (Run, error)
 	SeedSystemJobs(ctx context.Context, jobs []Job) error
+}
+
+// ExecutorStore is the store surface the maintenance executor needs beyond
+// the API's: enqueueing due work, claiming runs, and holding their lease.
+// PgStore implements both halves over the same tables.
+type ExecutorStore interface {
+	Store
+	EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, error)
+	ClaimRuns(ctx context.Context, workerID string, limit int, lease time.Duration) ([]ClaimedRun, error)
+	RecoverStaleRuns(ctx context.Context, limit int) ([]ClaimedRun, error)
+	Heartbeat(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration) (bool, error)
+	SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, update ProgressUpdate) (bool, error)
+	FinishRun(ctx context.Context, runID uuid.UUID, workerID string, outcome RunOutcome) (bool, error)
 }
 
 const jobColumns = `id, name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone,
 	interval_seconds, run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params,
 	next_run_at, last_run_at, deleted_at, created_at, updated_at`
 
-const runColumns = `id, job_id, status, "trigger", attempt, scheduled_for, started_at, finished_at, error, result, created_at`
+const runColumns = `id, job_id, status, "trigger", attempt, scheduled_for, started_at, finished_at, error, result,
+	progress, checkpoint, error_details, worker_id, heartbeat_at, lease_until, created_at`
 
 // uniqueViolation is the PostgreSQL error code for unique constraint
 // violations, here the case-insensitive job name index.
@@ -231,6 +247,9 @@ func (s *PgStore) InsertRun(ctx context.Context, run Run, forbidOverlap bool) (R
 // insertRunRow inserts the run; with checkActive set, no row returns when
 // the job already has a pending or running run.
 func insertRunRow(ctx context.Context, db querier, run Run, checkActive bool) (Run, error) {
+	// progress, checkpoint and result keep their column defaults; error,
+	// worker_id, and the lease fields stay empty until an executor claims the
+	// run.
 	query := `
 		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for)
 		VALUES ($1, $2, $3, $4, $5)
@@ -330,7 +349,8 @@ func scanJob(row pgx.Row) (Job, error) {
 func scanRun(row pgx.Row) (Run, error) {
 	var r Run
 	err := row.Scan(&r.ID, &r.JobID, &r.Status, &r.Trigger, &r.Attempt, &r.ScheduledFor,
-		&r.StartedAt, &r.FinishedAt, &r.Error, &r.Result, &r.CreatedAt)
+		&r.StartedAt, &r.FinishedAt, &r.Error, &r.Result, &r.Progress, &r.Checkpoint,
+		&r.ErrorDetails, &r.WorkerID, &r.HeartbeatAt, &r.LeaseUntil, &r.CreatedAt)
 	if err != nil {
 		return Run{}, err
 	}

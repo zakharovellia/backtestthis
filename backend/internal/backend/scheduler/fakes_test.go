@@ -153,6 +153,34 @@ func (f *fakeStore) ListRuns(_ context.Context, filter scheduler.RunsFilter) ([]
 	return append([]scheduler.Run(nil), matched...), total, nil
 }
 
+// GetRun reads one run by id.
+func (f *fakeStore) GetRun(_ context.Context, id uuid.UUID) (scheduler.Run, error) {
+	for _, r := range f.runs {
+		if r.ID == id {
+			return r, nil
+		}
+	}
+	return scheduler.Run{}, scheduler.ErrRunNotFound
+}
+
+// CancelRun moves a pending or running run to cancelled, else reports that
+// it has already finished.
+func (f *fakeStore) CancelRun(_ context.Context, id uuid.UUID) (scheduler.Run, error) {
+	now := f.now()
+	for i := range f.runs {
+		if f.runs[i].ID != id {
+			continue
+		}
+		if f.runs[i].Status != scheduler.RunPending && f.runs[i].Status != scheduler.RunRunning {
+			return scheduler.Run{}, scheduler.ErrRunFinished
+		}
+		f.runs[i].Status = scheduler.RunCancelled
+		f.runs[i].FinishedAt = &now
+		return f.runs[i], nil
+	}
+	return scheduler.Run{}, scheduler.ErrRunNotFound
+}
+
 func (f *fakeStore) SeedSystemJobs(_ context.Context, jobs []scheduler.Job) error {
 	for _, job := range jobs {
 		if f.nameTaken(job.Name, "") {
