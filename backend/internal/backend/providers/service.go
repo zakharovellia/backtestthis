@@ -707,6 +707,14 @@ func (s *Service) UpdateAccount(ctx context.Context, actor auth.Actor, in Update
 	return updated, nil
 }
 
+// VisibleAccount loads the account when the caller may see it. The
+// canEdit predicate doubles as the visibility matrix: own accounts for
+// every session role, platform accounts for admins, and a foreign
+// account stays indistinguishable from a missing one.
+func (s *Service) VisibleAccount(ctx context.Context, actor auth.Actor, id uuid.UUID) (Account, error) {
+	return s.ownedAccount(ctx, actor, id)
+}
+
 // ownedAccount loads the account when the caller may change it.
 func (s *Service) ownedAccount(ctx context.Context, actor auth.Actor, id uuid.UUID) (Account, error) {
 	if actor.User == nil {
