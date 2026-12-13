@@ -1,0 +1,91 @@
+# Развёртывание на сервере: образы тянутся из GHCR, тег задаёт деплой.
+#   TAG=20261213-c498ec4 docker compose -f docker_compose.server.yml up -d
+name: backtestthis
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -q"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-pass}
+      PGHOST: postgres
+      PGUSER: postgres
+    volumes:
+      - ./sql/backend:/sql:ro
+    entrypoint: ["sh", "/sql/apply.sh"]
+    restart: "no"
+
+  backend:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backend:${TAG:?TAG is required}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+      DB_SCHEMA: backtestthis
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:?PROVIDER_SECRETS_KEY is required}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      AUTH_CALLBACK_URL: ${AUTH_CALLBACK_URL:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
+  dashboard:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:?TAG is required}
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    restart: unless-stopped
+
+  streamer:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/streamer:${TAG:?TAG is required}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+      DB_DATABASE: postgres
+      DB_SCHEMA: backtestthis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:?PROVIDER_SECRETS_KEY is required}
+      STREAMER_LISTEN_ADDR: 0.0.0.0:8090
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

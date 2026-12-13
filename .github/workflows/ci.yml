@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Формат и статический анализ
+        working-directory: backend
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+      - name: Unit-тесты
+        working-directory: backend
+        run: go test -count=1 ./...
+      - name: Тесты на живом PostgreSQL
+        run: bash backend/scripts/test-pg.sh
+
+  streamer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: streamer/go.mod
+          cache-dependency-path: streamer/go.sum
+      - name: Формат, анализ, тесты
+        working-directory: streamer
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -count=1 ./...
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Контрактные e2e по модулям
+        run: |
+          for suite in auth market scheduler workspace providers account live; do
+            echo "::group::e2e-$suite"
+            timeout 900 bash "backend/scripts/e2e-$suite.sh"
+            echo "::endgroup::"
+          done
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Установка, сборка, тесты
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+          npm test
