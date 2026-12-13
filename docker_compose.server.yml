@@ -38,8 +38,8 @@ services:
       PGHOST: postgres
       PGUSER: postgres
     volumes:
-      - ./sql/backend:/sql:ro
-    entrypoint: ["sh", "/sql/apply.sh"]
+      - ./sql:/sql:ro
+    entrypoint: ["sh", "/sql/backend/apply.sh"]
     restart: "no"
 
   backend:
