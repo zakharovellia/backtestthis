@@ -471,8 +471,8 @@ func TestTestProviderConnection(t *testing.T) {
 			http.Error(w, "denied", http.StatusUnauthorized)
 			return
 		}
-		if r.URL.Path == "/v1/accounts" {
-			_, _ = w.Write([]byte(`{"accounts":[{"id":"A1","name":"Основной","currency":"RUB"}]}`))
+		if r.URL.Path == "/v1/sessions/details" {
+			_, _ = w.Write([]byte(`{"account_ids":["A1"]}`))
 			return
 		}
 		http.NotFound(w, r)

@@ -26,7 +26,7 @@ func newTestProber(endpoints fakeEndpoints) *Prober {
 
 // serving the session and accounts calls.
 func TestFinamProbeAgainstStub(t *testing.T) {
-	var gotAuth string
+	var gotDetails string
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Content-Type") != "application/json" {
@@ -39,9 +39,9 @@ func TestFinamProbeAgainstStub(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"token":"jwt-1"}`))
 	})
-	mux.HandleFunc("GET /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		_, _ = w.Write([]byte(`{"accounts":[{"id":"A1","name":"Основной","currency":"RUB"},{"id":"A2","name":"","currency":"USD"}]}`))
+	mux.HandleFunc("POST /v1/sessions/details", func(w http.ResponseWriter, r *http.Request) {
+		gotDetails = readAll(t, r)
+		_, _ = w.Write([]byte(`{"account_ids":["A1","A2"],"readonly":false}`))
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -54,17 +54,17 @@ func TestFinamProbeAgainstStub(t *testing.T) {
 	if !result.OK || result.Summary == "" {
 		t.Fatalf("result = %+v", result)
 	}
-	if gotAuth != "Bearer jwt-1" {
-		t.Fatalf("accounts Authorization = %q", gotAuth)
+	if !strings.Contains(gotDetails, `"token":"jwt-1"`) {
+		t.Fatalf("details body: %s", gotDetails)
 	}
 	if len(result.Accounts) != 2 {
 		t.Fatalf("accounts = %+v", result.Accounts)
 	}
-	if result.Accounts[0].ExternalAccountID != "A1" || result.Accounts[0].Label != "Основной" || result.Accounts[0].Currency != "RUB" {
+	if result.Accounts[0].ExternalAccountID != "A1" || result.Accounts[0].Label != "A1" || result.Accounts[0].Currency != "RUB" {
 		t.Errorf("account[0] = %+v", result.Accounts[0])
 	}
-	if result.Accounts[1].Label != "A2" {
-		t.Errorf("empty name falls back to the id: %+v", result.Accounts[1])
+	if result.Accounts[1].ExternalAccountID != "A2" {
+		t.Errorf("account[1] = %+v", result.Accounts[1])
 	}
 }
 

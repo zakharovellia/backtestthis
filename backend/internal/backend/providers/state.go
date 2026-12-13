@@ -158,15 +158,22 @@ func stateHyperliquid(ctx context.Context, client *http.Client, base, externalAc
 	return result, nil
 }
 
-// finamSummary is the answer of GET /v1/accounts/{id}/summary. Each
-// scalar arrives as a JSON number or a decimal string and is absent or
-// null when the provider has no value. THIS SHAPE IS UNVERIFIED
-// against the real API and stays isolated here.
-type finamSummary struct {
-	Equity    json.RawMessage `json:"equity"`
-	DayPnl    json.RawMessage `json:"day_pnl"`
-	OpenPnl   json.RawMessage `json:"open_pnl"`
-	MarginPct json.RawMessage `json:"margin_pct"`
+// finamAccount is the GET /v1/accounts/{account_id} answer
+// (api.finam.ru/docs/rest). Decimal values arrive as {"value":"123.45"}.
+type finamAccount struct {
+	Equity           finamDecimal `json:"equity"`
+	UnrealizedProfit finamDecimal `json:"unrealized_profit"`
+	Positions        []struct {
+		DailyPnl finamDecimal `json:"daily_pnl"`
+	} `json:"positions"`
+	PortfolioMC struct {
+		MaintenanceMargin finamDecimal `json:"maintenance_margin"`
+	} `json:"portfolio_mc"`
+}
+
+// finamDecimal is the provider's decimal wrapper.
+type finamDecimal struct {
+	Value string `json:"value"`
 }
 
 func stateFinam(ctx context.Context, client *http.Client, base, token, externalAccountID string) (StateResult, error) {
@@ -175,32 +182,60 @@ func stateFinam(ctx context.Context, client *http.Client, base, token, externalA
 		return StateResult{}, err
 	}
 	raw, err := callJSON(ctx, client, http.MethodGet,
-		joinURL(base, "/v1/accounts/"+url.PathEscape(externalAccountID)+"/summary"), "Bearer "+sessionToken, nil)
+		joinURL(base, "/v1/accounts/"+url.PathEscape(externalAccountID)), "Bearer "+sessionToken, nil)
 	if err != nil {
 		return StateResult{}, err
 	}
-	var summary finamSummary
-	if err := json.Unmarshal(raw, &summary); err != nil {
-		return StateResult{}, fmt.Errorf("%w: неожиданный ответ со сводкой счёта", ErrRefused)
+	var account finamAccount
+	if err := json.Unmarshal(raw, &account); err != nil {
+		return StateResult{}, fmt.Errorf("%w: неожиданный ответ со счётом", ErrRefused)
 	}
 	result := StateResult{}
-	fields := []struct {
-		raw    json.RawMessage
-		target **float64
-	}{
-		{summary.Equity, &result.Equity},
-		{summary.DayPnl, &result.DayPnl},
-		{summary.OpenPnl, &result.OpenPnl},
-		{summary.MarginPct, &result.MarginPct},
+	equity, err := finamNumber(account.Equity.Value)
+	if err != nil {
+		return StateResult{}, err
 	}
-	for _, field := range fields {
-		value, err := stateNumber(field.raw)
+	result.Equity = equity
+	open, err := finamNumber(account.UnrealizedProfit.Value)
+	if err != nil {
+		return StateResult{}, err
+	}
+	result.OpenPnl = open
+	day := 0.0
+	for _, position := range account.Positions {
+		pnl, err := finamNumber(position.DailyPnl.Value)
 		if err != nil {
 			return StateResult{}, err
 		}
-		*field.target = value
+		if pnl != nil {
+			day += *pnl
+		}
+	}
+	result.DayPnl = &day
+	if equity != nil && *equity > 0 {
+		margin, err := finamNumber(account.PortfolioMC.MaintenanceMargin.Value)
+		if err != nil {
+			return StateResult{}, err
+		}
+		if margin != nil {
+			pct := *margin / *equity * 100
+			result.MarginPct = &pct
+		}
 	}
 	return result, nil
+}
+
+// finamNumber parses the provider's decimal string; empty means no value.
+func finamNumber(raw string) (*float64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return nil, fmt.Errorf("%w: некорректное число в ответе провайдера", ErrRefused)
+	}
+	return &value, nil
 }
 
 // tinvestPortfolio is the answer of POST /v1/portfolio. Each scalar

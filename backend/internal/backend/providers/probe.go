@@ -143,43 +143,40 @@ func openFinamSession(ctx context.Context, client *http.Client, base, token stri
 	return session.Token, nil
 }
 
-// finamAccount is one account row of GET /v1/accounts.
-type finamAccount struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Currency string `json:"currency"`
+// finamTokenDetails is the answer of POST /v1/sessions/details
+// (api.finam.ru/docs/rest): the session's account ids.
+type finamTokenDetails struct {
+	AccountIDs []string `json:"account_ids"`
 }
 
-type finamAccounts struct {
-	Accounts []finamAccount `json:"accounts"`
-}
-
-// probeFinam lists the accounts under the secret token. The accounts
-// listing is unverified against the real API.
+// probeFinam opens a session and lists the account ids it grants.
 func probeFinam(ctx context.Context, client *http.Client, base string, secrets map[string]string) (ProbeResult, error) {
 	sessionToken, err := openFinamSession(ctx, client, base, secrets["token"])
 	if err != nil {
 		return ProbeResult{}, err
 	}
 
-	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/accounts"), "Bearer "+sessionToken, nil)
+	body, err := json.Marshal(map[string]string{"token": sessionToken})
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	var listing finamAccounts
-	if err := json.Unmarshal(raw, &listing); err != nil {
+	raw, err := callJSON(ctx, client, http.MethodPost, joinURL(base, "/v1/sessions/details"), "", bytes.NewReader(body))
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	var details finamTokenDetails
+	if err := json.Unmarshal(raw, &details); err != nil {
 		return ProbeResult{}, fmt.Errorf("%w: неожиданный ответ со счетами", ErrRefused)
 	}
-	accounts := make([]DiscoveredAccount, 0, len(listing.Accounts))
-	for _, row := range listing.Accounts {
-		label := row.Name
-		if label == "" {
-			label = row.ID
+	accounts := make([]DiscoveredAccount, 0, len(details.AccountIDs))
+	for _, id := range details.AccountIDs {
+		if id == "" {
+			continue
 		}
 		accounts = append(accounts, DiscoveredAccount{
-			ExternalAccountID: row.ID,
-			Label:             label,
-			Currency:          row.Currency,
+			ExternalAccountID: id,
+			Label:             id,
+			Currency:          "RUB",
 		})
 	}
 	return ProbeResult{

@@ -14,47 +14,51 @@ import (
 // Instrument fetches mirror the probe clients: one isolated function per
 // provider, every URL resolved from provider_endpoints.
 
-// finamInstrument is one row of the finam instrument listing.
-type finamInstrument struct {
-	Symbol   string  `json:"symbol"`
-	Exchange string  `json:"exchange"`
-	Type     *string `json:"type"`
-	Country  *string `json:"country"`
+// finamAsset is one row of GET /v1/assets (api.finam.ru/docs/rest).
+type finamAsset struct {
+	Ticker     string  `json:"ticker"`
+	MIC        string  `json:"mic"`
+	Type       *string `json:"type"`
+	IsArchived bool    `json:"is_archived"`
 }
 
-type finamInstruments struct {
-	Instruments []finamInstrument `json:"instruments"`
+type finamAssets struct {
+	Assets []finamAsset `json:"assets"`
 }
+
+// finamExchangeByMIC maps the MIC codes Finam reports onto the exchange
+// codes of the platform catalog.
+var finamExchangeByMIC = map[string]string{"MISX": "MOEX"}
 
 // fetchFinamInstruments opens a session with the platform connection's
-// token and lists the instruments of the provider's exchanges. The
-// listing shape is unverified against the real API and stays isolated
-// here.
+// token and lists the provider's assets, keeping the ones whose MIC is a
+// catalog exchange. Archived assets are skipped and get deactivated by
+// the sync.
 func fetchFinamInstruments(ctx context.Context, client *http.Client, base, token string, spec Spec) ([]FetchedInstrument, error) {
 	sessionToken, err := openFinamSession(ctx, client, base, token)
 	if err != nil {
 		return nil, err
 	}
 
-	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/instruments"), "Bearer "+sessionToken, nil)
+	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/assets"), "Bearer "+sessionToken, nil)
 	if err != nil {
 		return nil, err
 	}
-	var listing finamInstruments
+	var listing finamAssets
 	if err := json.Unmarshal(raw, &listing); err != nil {
-		return nil, fmt.Errorf("%w: неожиданный ответ со инструментами", ErrRefused)
+		return nil, fmt.Errorf("%w: неожиданный ответ с инструментами", ErrRefused)
 	}
 	instruments := []FetchedInstrument{}
-	for _, row := range listing.Instruments {
-		if !slices.Contains(spec.InstrumentExchanges, row.Exchange) {
+	for _, row := range listing.Assets {
+		exchange, ok := finamExchangeByMIC[row.MIC]
+		if !ok || row.Ticker == "" || row.IsArchived || !slices.Contains(spec.InstrumentExchanges, exchange) {
 			continue
 		}
-		market := row.Exchange
+		market := row.MIC
 		instruments = append(instruments, FetchedInstrument{
-			Symbol:   row.Symbol,
-			Exchange: row.Exchange,
+			Symbol:   row.Ticker,
+			Exchange: exchange,
 			Type:     row.Type,
-			Country:  row.Country,
 			Market:   &market,
 		})
 	}

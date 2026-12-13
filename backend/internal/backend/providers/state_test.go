@@ -181,9 +181,9 @@ func TestAccountStateFinam(t *testing.T) {
 	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"token":"jwt-7"}`))
 	})
-	mux.HandleFunc("GET /v1/accounts/FIN-1/summary", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/accounts/FIN-1", func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		_, _ = w.Write([]byte(`{"equity":"1250000.50","day_pnl":"-1500.25","open_pnl":null,"margin_pct":"12.5"}`))
+		_, _ = w.Write([]byte(`{"account_id":"FIN-1","equity":{"value":"1000000"},"unrealized_profit":{"value":"-1500.25"},"positions":[{"daily_pnl":{"value":"-100.5"}},{"daily_pnl":{"value":"0"}}],"portfolio_mc":{"maintenance_margin":{"value":"125000"}}}`))
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -200,10 +200,10 @@ func TestAccountStateFinam(t *testing.T) {
 	if gotAuth != "Bearer jwt-7" {
 		t.Fatalf("Authorization = %q", gotAuth)
 	}
-	if state.Equity == nil || *state.Equity != 1250000.5 || state.DayPnl == nil || *state.DayPnl != -1500.25 {
+	if state.Equity == nil || *state.Equity != 1000000 || state.OpenPnl == nil || *state.OpenPnl != -1500.25 {
 		t.Fatalf("state = %+v", state)
 	}
-	if state.OpenPnl != nil || state.MarginPct == nil || *state.MarginPct != 12.5 {
+	if state.DayPnl == nil || *state.DayPnl != -100.5 || state.MarginPct == nil || *state.MarginPct != 12.5 {
 		t.Fatalf("state = %+v", state)
 	}
 }
