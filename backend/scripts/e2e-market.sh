@@ -30,7 +30,11 @@ sqlq <<'SQL'
 INSERT INTO backtestthis.exchanges (code, timezone, is_24_7) VALUES
 	('MOEX', 'Europe/Moscow', false),
 	('SPB', 'Europe/Moscow', false),
-	('CRYPTO', 'UTC', true);
+	('CRYPTO', 'UTC', true)
+ON CONFLICT (code) DO UPDATE SET timezone = EXCLUDED.timezone, is_24_7 = EXCLUDED.is_24_7;
+DELETE FROM backtestthis.trading_sessions;
+DELETE FROM backtestthis.special_sessions;
+DELETE FROM backtestthis.market_holidays;
 INSERT INTO backtestthis.trading_sessions (exchange_code, weekday, start_time, end_time)
 	SELECT 'MOEX', w, '10:00', '18:40' FROM generate_series(1, 5) AS w;
 INSERT INTO backtestthis.trading_sessions (exchange_code, weekday, start_time, end_time)

@@ -60,10 +60,12 @@ INSERT INTO backtestthis.provider_endpoints (provider_code, channel, protocol, u
 	('finam', 'trading', 'http', '$STUB'),
 	('t-invest', 'trading', 'http', '$STUB'),
 	('hyperliquid', 'trading', 'http', '$STUB'),
-	('bybit', 'quotes', 'http', '$STUB/stub/quotes');
+	('bybit', 'quotes', 'http', '$STUB/stub/quotes')
+ON CONFLICT (provider_code, channel) WHERE is_active DO UPDATE SET url = EXCLUDED.url, protocol = EXCLUDED.protocol;
 INSERT INTO backtestthis.provider_exchanges (exchange_code, channel, provider_code) VALUES
 	('MOEX', 'quotes', 'finam'),
-	('HYPERLIQUID', 'quotes', 'hyperliquid');
+	('HYPERLIQUID', 'quotes', 'hyperliquid')
+ON CONFLICT (exchange_code, channel, provider_code) DO UPDATE SET priority = EXCLUDED.priority;
 SQL
 
 ADMIN=(-H "Cookie: bt_session=$ADMIN_TOKEN")

@@ -82,7 +82,8 @@ INSERT INTO backtestthis.sessions (user_id, token_hash, expires_at)
 INSERT INTO backtestthis.service_tokens (label, token_hash, scopes)
 	VALUES ('live-svc', '${BEARER_HASH}', '{live}');
 INSERT INTO backtestthis.provider_endpoints (provider_code, channel, protocol, url) VALUES
-	('finam', 'trading', 'http', '$STUB');
+	('finam', 'trading', 'http', '$STUB')
+ON CONFLICT (provider_code, channel) WHERE is_active DO UPDATE SET url = EXCLUDED.url, protocol = EXCLUDED.protocol;
 SQL
 
 ADMIN=(-H "Cookie: bt_session=$ADMIN_TOKEN")
@@ -95,7 +96,8 @@ CT=(-H 'Content-Type: application/json')
 sqlq <<'SQL'
 INSERT INTO backtestthis.exchanges (code, timezone, is_24_7) VALUES
 	('MOEX', 'Europe/Moscow', false),
-	('SPB', 'Europe/Moscow', false);
+	('SPB', 'Europe/Moscow', false)
+ON CONFLICT (code) DO UPDATE SET timezone = EXCLUDED.timezone, is_24_7 = EXCLUDED.is_24_7;
 INSERT INTO backtestthis.symbols (exchange_code, symbol, type, country, is_active) VALUES
 	('MOEX', 'SBER', 'stock', 'RU', true),
 	('MOEX', 'GAZP', 'stock', 'RU', true),

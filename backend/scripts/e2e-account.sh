@@ -64,7 +64,8 @@ INSERT INTO backtestthis.service_tokens (label, token_hash, scopes)
 INSERT INTO backtestthis.provider_endpoints (provider_code, channel, protocol, url) VALUES
 	('finam', 'trading', 'http', '$STUB'),
 	('t-invest', 'trading', 'http', '$STUB'),
-	('hyperliquid', 'trading', 'http', '$STUB');
+	('hyperliquid', 'trading', 'http', '$STUB')
+ON CONFLICT (provider_code, channel) WHERE is_active DO UPDATE SET url = EXCLUDED.url, protocol = EXCLUDED.protocol;
 SQL
 
 ADMIN=(-H "Cookie: bt_session=$ADMIN_TOKEN")

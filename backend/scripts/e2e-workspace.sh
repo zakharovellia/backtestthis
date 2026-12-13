@@ -31,7 +31,8 @@ SVC_HASH=$(printf '%s' "$SVC_TOKEN" | sha256sum | cut -d' ' -f1)
 sqlq <<'SQL'
 INSERT INTO backtestthis.exchanges (code, timezone, is_24_7) VALUES
 	('MOEX', 'Europe/Moscow', false),
-	('SPB', 'Europe/Moscow', false);
+	('SPB', 'Europe/Moscow', false)
+ON CONFLICT (code) DO UPDATE SET timezone = EXCLUDED.timezone, is_24_7 = EXCLUDED.is_24_7;
 INSERT INTO backtestthis.symbols (exchange_code, symbol, type, country, is_active) VALUES
 	('MOEX', 'SBER', 'stock', 'RU', true),
 	('MOEX', 'GAZP', 'stock', 'RU', true),
