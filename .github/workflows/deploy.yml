@@ -86,7 +86,7 @@ jobs:
           test -f .env || { echo "нет /opt/backtestthis/.env, заполни его по deploy/README.md"; exit 1; }
           TAG=$TAG docker compose -f docker_compose.server.yml pull --quiet
           TAG=$TAG docker compose -f docker_compose.server.yml up -d --remove-orphans
-          code=\$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/api/AuthMe)
+          code=\$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://127.0.0.1:3000/api/AuthMe)
           [ "\$code" = "401" ] || { echo "проверка живости не прошла: \$code"; exit 1; }
           echo "развёрнут $TAG"
           REMOTE
