@@ -14,3 +14,6 @@ dist/
 
 # Agent worktrees
 /.claude/worktrees/
+
+# Keep the example env file
+!.env.example

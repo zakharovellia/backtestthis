@@ -1,0 +1,7 @@
+.git
+.claude
+.audit
+todo.md
+**/node_modules
+dashboard/dist
+backend/bin
