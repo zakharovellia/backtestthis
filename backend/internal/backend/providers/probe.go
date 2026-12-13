@@ -109,7 +109,7 @@ func (p *Prober) QuoteSource(ctx context.Context, providerCode string) (ProbeRes
 			return ProbeResult{}, sanitizeErr(err)
 		}
 	default:
-		if err := tcpProbe(ctx, parsed.Host); err != nil {
+		if err := tcpProbe(ctx, probeAddress(parsed)); err != nil {
 			return ProbeResult{}, sanitizeErr(err)
 		}
 	}
@@ -312,6 +312,20 @@ func httpProbe(ctx context.Context, client *http.Client, urlText string) error {
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// probeAddress is the host:port to dial for a non-HTTP endpoint. Addresses
+// like wss://api.hyperliquid.xyz/ws carry no port, so the default comes
+// from the scheme.
+func probeAddress(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	port := "80"
+	if u.Scheme == "wss" || u.Scheme == "https" {
+		port = "443"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // tcpProbe dials the host:port of a non-HTTP quote endpoint.

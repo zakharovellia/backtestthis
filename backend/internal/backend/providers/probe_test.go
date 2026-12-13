@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -185,6 +186,27 @@ func TestQuoteSourceHTTP(t *testing.T) {
 	}
 	if !result.OK || len(result.Accounts) != 0 {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestProbeAddressDefaultsPort(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"wss://api.hyperliquid.xyz/ws", "api.hyperliquid.xyz:443"},
+		{"ws://api.finam.ru/ws", "api.finam.ru:80"},
+		{"wss://host:8443/ws", "host:8443"},
+		{"ws://host:9000/ws", "host:9000"},
+	}
+	for _, tc := range cases {
+		parsed, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := probeAddress(parsed); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
 
