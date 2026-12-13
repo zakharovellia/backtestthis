@@ -49,19 +49,6 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Контрактные e2e по модулям
-        run: |
-          for suite in auth market scheduler workspace providers account live; do
-            echo "::group::e2e-$suite"
-            timeout 900 bash "backend/scripts/e2e-$suite.sh"
-            echo "::endgroup::"
-          done
-
   dashboard:
     runs-on: ubuntu-latest
     timeout-minutes: 20

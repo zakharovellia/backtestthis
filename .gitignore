@@ -10,8 +10,6 @@ dist/
 # Go build output
 /streamer/cmd/streamer/streamer
 /backend/backend
-/backend/bin/
-/backend/providerstub
 
 # Agent worktrees
 /.claude/worktrees/
