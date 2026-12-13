@@ -54,6 +54,8 @@ services:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       AUTH_CALLBACK_URL: ${AUTH_CALLBACK_URL:-}
+      # Secure-кука; включите при работе за TLS.
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 
@@ -63,7 +65,8 @@ services:
       backend:
         condition: service_started
     ports:
-      - "${DASHBOARD_PORT:-3000}:3000"
+      # За reverse proxy ставьте DASHBOARD_BIND=127.0.0.1.
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-3000}:3000"
     restart: unless-stopped
 
   streamer:
