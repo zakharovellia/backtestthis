@@ -117,11 +117,13 @@ func (s *Service) readMetrics(ctx context.Context, account providers.Account, st
 	}
 	state, err := s.providers.AccountState(ctx, account)
 	if err != nil {
-		if errors.Is(err, providers.ErrStateUnsupported) || strict {
+		if strict {
 			return Metrics{}, err
 		}
-		slog.Warn("account: provider state unavailable",
-			"account_id", account.ID, "provider", account.ProviderCode, "error", err)
+		if !errors.Is(err, providers.ErrStateUnsupported) {
+			slog.Warn("account: provider state unavailable",
+				"account_id", account.ID, "provider", account.ProviderCode, "error", err)
+		}
 		return Metrics{}, nil
 	}
 	m := Metrics{Equity: state.Equity, DayPnl: state.DayPnl, OpenPnl: state.OpenPnl, MarginPct: state.MarginPct}
