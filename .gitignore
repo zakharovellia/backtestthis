@@ -19,3 +19,8 @@ dist/
 # Keep the example env file
 !.env.example
 
+# Playwright E2E artifacts
+e2e/node_modules/
+e2e/test-results/
+e2e/playwright-report/
+e2e/.auth/
