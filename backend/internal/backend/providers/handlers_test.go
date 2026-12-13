@@ -703,3 +703,48 @@ func parseUUID(t *testing.T, id string) uuid.UUID {
 	}
 	return parsed
 }
+
+// TestSyncProviderInstrumentsHandler pins the admin sync endpoint over the
+// same public payloads the live exchanges answer, so the deploy path
+// (/api/SyncProviderInstruments) and the automatic background sync share
+// one fetch.
+func TestSyncProviderInstrumentsHandler(t *testing.T) {
+	bybitStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v5/market/instruments-info" {
+			t.Errorf("bybit path = %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"retCode":0,"retMsg":"OK","result":{"list":[
+		 {"symbol":"BTCUSDT","contractType":"LinearPerpetual","status":"Trading"},
+		 {"symbol":"BTCUSDT-25DEC26","contractType":"LinearFutures","status":"Trading"},
+		 {"symbol":"OLDUSDT","contractType":"LinearPerpetual","status":"Settled"}
+		],"nextPageCursor":""}}`))
+	}))
+	defer bybitStub.Close()
+
+	store := newFakeStore()
+	store.endpoints["bybit/trading"] = bybitStub.URL
+	store.syncCounters = providers.SyncCounters{Total: 1, Created: 1}
+	handler := newProvidersServer(store, newFakeLastCheck(), providers.NewProber(store))
+
+	rec := doJSONRequest(t, handler, http.MethodPost, "/api/SyncProviderInstruments",
+		`{"provider":"bybit"}`, withCookie(adminToken))
+	assertStatus(t, rec, http.StatusOK)
+	if counters := decodeBody[providers.SyncCounters](t, rec); counters.Total != 1 || counters.Created != 1 {
+		t.Fatalf("counters = %+v", counters)
+	}
+	synced := store.synced["bybit"]
+	if len(synced) != 1 || synced[0].Symbol != "BTCUSDT" || synced[0].Exchange != "BYBIT" {
+		t.Fatalf("synced = %+v", synced)
+	}
+
+	// Admin-only, and a provider without an endpoint answers 503.
+	rec = doJSONRequest(t, handler, http.MethodPost, "/api/SyncProviderInstruments",
+		`{"provider":"bybit"}`, withCookie(traderToken))
+	assertStatus(t, rec, http.StatusForbidden)
+	rec = doJSONRequest(t, handler, http.MethodPost, "/api/SyncProviderInstruments",
+		`{"provider":"hyperliquid"}`, withCookie(adminToken))
+	assertStatus(t, rec, http.StatusServiceUnavailable)
+	rec = doJSONRequest(t, handler, http.MethodPost, "/api/SyncProviderInstruments",
+		`{"provider":"tradingview"}`, withCookie(adminToken))
+	assertStatus(t, rec, http.StatusUnprocessableEntity)
+}

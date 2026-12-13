@@ -124,6 +124,10 @@ func run() error {
 		providers.NewProber(providerStore),
 		providers.NewLastCheck(rdb),
 	)
+	// Public catalogs (Hyperliquid, Bybit) refresh in the background: the
+	// deploy needs no manual sync, a failing exchange never delays
+	// startup, and the loop stops with ctx on shutdown.
+	providerSvc.StartCatalogSync(ctx)
 	accountSvc := account.NewService(
 		providerSvc,
 		account.NewPgStore(pool),

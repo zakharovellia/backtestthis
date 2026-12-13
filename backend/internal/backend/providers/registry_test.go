@@ -4,7 +4,8 @@ import "testing"
 
 // TestSpecsMatchCapabilityTable pins the spec 4.3 capability table: the
 // five providers, their flags, default currencies, and instrument
-// exchanges.
+// exchanges. Bybit publishes a public linear-perpetual catalog, so it
+// syncs like Hyperliquid and needs no stored connection.
 func TestSpecsMatchCapabilityTable(t *testing.T) {
 	want := []struct {
 		code                string
@@ -12,14 +13,15 @@ func TestSpecsMatchCapabilityTable(t *testing.T) {
 		tradingAuth         bool
 		serviceRequired     bool
 		sync                bool
+		publicCatalog       bool
 		instrumentExchanges []string
 		defaultCurrency     string
 	}{
-		{"finam", true, true, true, true, []string{"MOEX"}, "RUB"},
-		{"t-invest", true, true, true, true, []string{}, "RUB"},
-		{"hyperliquid", true, true, false, true, []string{"HYPERLIQUID"}, "USDC"},
-		{"bybit", true, false, false, false, []string{}, ""},
-		{"tradingview", false, false, false, false, []string{}, ""},
+		{"finam", true, true, true, true, false, []string{"MOEX"}, "RUB"},
+		{"t-invest", true, true, true, true, false, []string{}, "RUB"},
+		{"hyperliquid", true, true, false, true, true, []string{"HYPERLIQUID"}, "USDC"},
+		{"bybit", true, false, false, true, true, []string{"BYBIT"}, ""},
+		{"tradingview", false, false, false, false, false, []string{}, ""},
 	}
 
 	codes := []string{}
@@ -47,6 +49,9 @@ func TestSpecsMatchCapabilityTable(t *testing.T) {
 		if spec.Sync != row.sync {
 			t.Errorf("%s sync = %v", row.code, spec.Sync)
 		}
+		if spec.PublicCatalog != row.publicCatalog {
+			t.Errorf("%s public_catalog = %v", row.code, spec.PublicCatalog)
+		}
 		if spec.QuoteProbeSupported != row.quoteLoad {
 			t.Errorf("%s quote_probe_supported = %v, want quote_load value %v", row.code, spec.QuoteProbeSupported, row.quoteLoad)
 		}
@@ -67,6 +72,25 @@ func TestSpecsMatchCapabilityTable(t *testing.T) {
 	sorted := Specs()
 	if sorted[0].Code != "bybit" || sorted[len(sorted)-1].Code != "tradingview" {
 		t.Fatalf("Specs() is not sorted by code: %v", codes)
+	}
+}
+
+// TestPublicCatalogProvidersAreSyncable pins the auto-sync source of
+// truth: only providers that sync and need no secret, and never finam.
+func TestPublicCatalogProvidersAreSyncable(t *testing.T) {
+	public := publicCatalogProviders()
+	codes := []string{}
+	for _, spec := range public {
+		codes = append(codes, spec.Code)
+		if !spec.Sync || len(spec.InstrumentExchanges) == 0 {
+			t.Errorf("%s is public but not syncable: %+v", spec.Code, spec)
+		}
+		if spec.ServiceRequired {
+			t.Errorf("%s is public but needs a service connection", spec.Code)
+		}
+	}
+	if len(codes) != 2 || codes[0] != "bybit" || codes[1] != "hyperliquid" {
+		t.Fatalf("public catalogs = %v, want [bybit hyperliquid]", codes)
 	}
 }
 

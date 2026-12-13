@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -66,15 +69,20 @@ func fetchFinamInstruments(ctx context.Context, client *http.Client, base, token
 }
 
 // hyperliquidMeta is the universe answer of POST /info type=meta. The
-// shape is unverified against the real API and stays isolated here.
+// shape is checked against the live API: 235 coins, the delisted ones
+// carrying "isDelisted": true.
 type hyperliquidMeta struct {
 	Universe []struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		IsDelisted bool   `json:"isDelisted"`
 	} `json:"universe"`
+	Err *string `json:"err"`
 }
 
-// fetchHyperliquidInstruments lists the perpetual universe; every coin
-// lands on the HYPERLIQUID exchange with no external market qualifier.
+// fetchHyperliquidInstruments lists the perpetual universe; every live
+// coin lands on the HYPERLIQUID exchange with no external market
+// qualifier. Delisted coins are skipped: the exchange keeps them in the
+// universe for settlement only.
 func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base string, spec Spec) ([]FetchedInstrument, error) {
 	body, err := json.Marshal(map[string]string{"type": "meta"})
 	if err != nil {
@@ -88,9 +96,14 @@ func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base 
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, fmt.Errorf("%w: неожиданный ответ со инструментами", ErrRefused)
 	}
+	// The API reports a refused request inside a 200 answer. An error
+	// read as an empty universe would deactivate the whole catalog.
+	if meta.Err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrRefused, strings.TrimSpace(*meta.Err))
+	}
 	instruments := []FetchedInstrument{}
 	for _, coin := range meta.Universe {
-		if coin.Name == "" {
+		if coin.Name == "" || coin.IsDelisted {
 			continue
 		}
 		instruments = append(instruments, FetchedInstrument{
@@ -99,6 +112,82 @@ func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base 
 		})
 	}
 	return instruments, nil
+}
+
+// bybitPage is one page of GET /v5/market/instruments-info?category=linear.
+// The exchange answers {"retCode":0,"result":{"list":[…],
+// "nextPageCursor":"…"}}; a non-zero retCode carries the refusal text.
+type bybitPage struct {
+	RetCode int    `json:"retCode"`
+	RetMsg  string `json:"retMsg"`
+	Result  struct {
+		List           []bybitInstrument `json:"list"`
+		NextPageCursor string            `json:"nextPageCursor"`
+	} `json:"result"`
+}
+
+// bybitInstrument is one row of the linear listing. Only the fields the
+// sync reads are decoded: the row carries price and lot filters too.
+type bybitInstrument struct {
+	Symbol       string `json:"symbol"`
+	ContractType string `json:"contractType"`
+	Status       string `json:"status"`
+}
+
+// Bybit returns the whole linear listing on one page today (946 rows);
+// the pager keeps its contract for a listing that grows past it.
+const (
+	bybitPageLimit = 1000
+	bybitMaxPages  = 50
+)
+
+// fetchBybitInstruments lists the tradable linear perpetuals of the
+// public market API. The listing is walked by nextPageCursor until the
+// exchange reports no further page; a repeated cursor or a walk past
+// bybitMaxPages is an error, so a truncated catalog never reaches the
+// symbol sync.
+func fetchBybitInstruments(ctx context.Context, client *http.Client, base string, spec Spec) ([]FetchedInstrument, error) {
+	instruments := []FetchedInstrument{}
+	seen := map[string]bool{}
+	cursor := ""
+	for page := 1; ; page++ {
+		query := url.Values{}
+		query.Set("category", "linear")
+		query.Set("limit", strconv.Itoa(bybitPageLimit))
+		if cursor != "" {
+			query.Set("cursor", cursor)
+		}
+		raw, err := callJSON(ctx, client, http.MethodGet,
+			joinURL(base, "/v5/market/instruments-info?"+query.Encode()), "", nil)
+		if err != nil {
+			return nil, err
+		}
+		var listing bybitPage
+		if err := json.Unmarshal(raw, &listing); err != nil {
+			return nil, fmt.Errorf("%w: неожиданный ответ со инструментами", ErrRefused)
+		}
+		if listing.RetCode != 0 {
+			return nil, fmt.Errorf("%w: Bybit ответил %d: %s",
+				ErrRefused, listing.RetCode, strings.TrimSpace(listing.RetMsg))
+		}
+		for _, row := range listing.Result.List {
+			if row.Symbol == "" || row.Status != "Trading" || row.ContractType != "LinearPerpetual" {
+				continue
+			}
+			instruments = append(instruments, FetchedInstrument{
+				Symbol:   row.Symbol,
+				Exchange: spec.InstrumentExchanges[0],
+			})
+		}
+		cursor = listing.Result.NextPageCursor
+		if cursor == "" {
+			return instruments, nil
+		}
+		if seen[cursor] || page >= bybitMaxPages {
+			return nil, fmt.Errorf("%w: Bybit не закончил список инструментов за %d страниц", ErrRefused, page)
+		}
+		seen[cursor] = true
+	}
 }
 
 // fetchInstruments resolves the trading endpoint and dispatches to the
@@ -128,6 +217,12 @@ func (s *Service) fetchInstruments(ctx context.Context, spec Spec) ([]FetchedIns
 		return instruments, nil
 	case "hyperliquid":
 		instruments, err := fetchHyperliquidInstruments(ctx, s.http, base, spec)
+		if err != nil {
+			return nil, sanitizeErr(err)
+		}
+		return instruments, nil
+	case "bybit":
+		instruments, err := fetchBybitInstruments(ctx, s.http, base, spec)
 		if err != nil {
 			return nil, sanitizeErr(err)
 		}

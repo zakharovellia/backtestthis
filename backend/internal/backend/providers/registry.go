@@ -41,6 +41,10 @@ type Spec struct {
 	ServiceRequired     bool
 	QuoteLoad           bool
 	Sync                bool
+	// PublicCatalog marks a provider whose instrument catalog comes from
+	// a public API without a stored connection or secret, so the backend
+	// refreshes it unattended at startup and on the periodic tick.
+	PublicCatalog       bool
 	InstrumentExchanges []string
 	DefaultCurrency     string
 	Fields              []Field
@@ -126,6 +130,7 @@ var specs = []Spec{
 		ServiceRequired:     false,
 		QuoteLoad:           true,
 		Sync:                true,
+		PublicCatalog:       true,
 		InstrumentExchanges: []string{"HYPERLIQUID"},
 		DefaultCurrency:     "USDC",
 		Fields: []Field{
@@ -141,8 +146,9 @@ var specs = []Spec{
 		TradingAuth:         false,
 		ServiceRequired:     false,
 		QuoteLoad:           true,
-		Sync:                false,
-		InstrumentExchanges: []string{},
+		Sync:                true,
+		PublicCatalog:       true,
+		InstrumentExchanges: []string{"BYBIT"},
 		DefaultCurrency:     "",
 		Fields:              []Field{},
 	},

@@ -113,6 +113,7 @@ type fakeStore struct {
 	executionSettings map[uuid.UUID]bool
 	endpoints         map[string]string
 	syncCounters      providers.SyncCounters
+	synced            map[string][]providers.FetchedInstrument
 }
 
 func newFakeStore() *fakeStore {
@@ -123,6 +124,7 @@ func newFakeStore() *fakeStore {
 		accounts:          map[uuid.UUID]providers.Account{},
 		executionSettings: map[uuid.UUID]bool{},
 		endpoints:         map[string]string{},
+		synced:            map[string][]providers.FetchedInstrument{},
 	}
 }
 
@@ -349,9 +351,10 @@ func (f *fakeStore) ActiveEndpoint(_ context.Context, providerCode, channel stri
 	return url, ok, nil
 }
 
-func (f *fakeStore) SyncInstruments(_ context.Context, _ string, _ []providers.FetchedInstrument) (providers.SyncCounters, error) {
+func (f *fakeStore) SyncInstruments(_ context.Context, providerCode string, instruments []providers.FetchedInstrument) (providers.SyncCounters, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.synced[providerCode] = append([]providers.FetchedInstrument(nil), instruments...)
 	return f.syncCounters, nil
 }
 
