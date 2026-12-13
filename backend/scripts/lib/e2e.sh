@@ -47,7 +47,9 @@ e2e_start_db() {
   timeout 120 docker run -d --name "$E2E_PG_CONTAINER" -e POSTGRES_PASSWORD=pass -p "$E2E_PG_PORT:5432" postgres:16-alpine >/dev/null
   timeout 120 docker run -d --name "$E2E_REDIS_CONTAINER" -p "$E2E_REDIS_PORT:6379" redis:7-alpine >/dev/null
 
-  pg_ready() { timeout 10 docker exec "$E2E_PG_CONTAINER" pg_isready -U postgres -q 2>/dev/null; }
+  # Проверка по TCP: временный сервер initdb слушает только сокет, поэтому
+  # проверка без хоста может ложно решить, что база готова.
+  pg_ready() { timeout 10 docker exec "$E2E_PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null; }
   redis_ready() { [ "$(timeout 10 docker exec "$E2E_REDIS_CONTAINER" redis-cli ping 2>/dev/null)" = "PONG" ]; }
 
   if ! e2e_wait_ready postgres pg_ready; then

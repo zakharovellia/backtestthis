@@ -12,11 +12,22 @@ docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$CONTAINER" -e POSTGRES_PASSWORD=pass -p "$PORT:5432" postgres:16-alpine >/dev/null
 trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
 
+# Проверяем по TCP: временный сервер initdb слушает только сокет, и готовая
+# на вид база может на самом деле ещё инициализироваться.
+ready=0
 for _ in $(seq 1 60); do
-  docker exec "$CONTAINER" pg_isready -U postgres -q 2>/dev/null && break
+  if docker exec "$CONTAINER" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null; then
+    ready=1
+    break
+  fi
   sleep 1
 done
-docker exec "$CONTAINER" pg_isready -U postgres -q || { echo "FAIL postgres did not become ready"; exit 1; }
+if [ "$ready" != 1 ]; then
+  echo "FAIL postgres did not become ready"
+  docker ps -a --filter "name=$CONTAINER"
+  docker logs "$CONTAINER" 2>&1 | tail -20
+  exit 1
+fi
 
 for file in "$ROOT"/sql/backend/*.sql; do
   docker exec -i "$CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q < "$file"
