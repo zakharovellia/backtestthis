@@ -396,6 +396,32 @@ func (s *Service) Accounts(ctx context.Context, actor auth.Actor) ([]Account, er
 	return s.store.ListAccounts(ctx, viewerOf(actor))
 }
 
+// PrimaryAccount picks the actor's primary active account: the first
+// own active account by creation, else the first platform account for
+// an admin.
+func (s *Service) PrimaryAccount(ctx context.Context, actor auth.Actor) (Account, bool, error) {
+	accounts, err := s.store.ListAccounts(ctx, viewerOf(actor))
+	if err != nil {
+		return Account{}, false, err
+	}
+	if actor.User == nil {
+		return Account{}, false, nil
+	}
+	for _, account := range accounts {
+		if account.IsActive && account.OwnerID != nil && *account.OwnerID == actor.User.ID {
+			return account, true, nil
+		}
+	}
+	if isAdmin(actor) {
+		for _, account := range accounts {
+			if account.IsActive && account.IsPlatform() {
+				return account, true, nil
+			}
+		}
+	}
+	return Account{}, false, nil
+}
+
 // DeleteConnection removes a connection without bound accounts.
 func (s *Service) DeleteConnection(ctx context.Context, actor auth.Actor, id uuid.UUID) error {
 	stored, _, err := s.store.GetConnection(ctx, id)

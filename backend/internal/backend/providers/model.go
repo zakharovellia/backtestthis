@@ -43,6 +43,7 @@ type Account struct {
 	ConnectionID      uuid.UUID
 	ProviderCode      string
 	ExternalAccountID string
+	OwnerID           *uuid.UUID
 	OwnerLogin        string
 	Label             string
 	Currency          string
@@ -53,6 +54,9 @@ type Account struct {
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 }
+
+// IsPlatform reports whether the account rides a platform connection.
+func (a Account) IsPlatform() bool { return a.OwnerID == nil }
 
 // DiscoveredAccount is one trading account a probe found at the provider.
 type DiscoveredAccount struct {

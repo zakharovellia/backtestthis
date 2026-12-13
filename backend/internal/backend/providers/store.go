@@ -393,10 +393,10 @@ func (s *PgStore) ConnectionAccountsCount(ctx context.Context, id uuid.UUID) (in
 	return count, err
 }
 
-// accountColumns reads every account field; the owner login of the
+// accountColumns reads every account field; the owner identity of the
 // connection rides along for the API views.
 const accountColumns = `a.id, a.connection_id, a.provider_code, a.external_account_id,
-	u.login, a.label, a.currency, a.is_active, a.risk_pct, a.max_daily_loss_pct,
+	c.user_id, u.login, a.label, a.currency, a.is_active, a.risk_pct, a.max_daily_loss_pct,
 	a.max_positions, a.created_at, a.updated_at`
 
 const accountFrom = `FROM backtestthis.provider_accounts a
@@ -407,15 +407,17 @@ const accountFrom = `FROM backtestthis.provider_accounts a
 func scanAccount(row pgx.Row) (Account, error) {
 	var (
 		a            Account
+		ownerID      *uuid.UUID
 		owner        *string
 		maxDailyLoss *float64
 		maxPositions *int32
 	)
 	if err := row.Scan(&a.ID, &a.ConnectionID, &a.ProviderCode, &a.ExternalAccountID,
-		&owner, &a.Label, &a.Currency, &a.IsActive, &a.RiskPct, &maxDailyLoss, &maxPositions,
+		&ownerID, &owner, &a.Label, &a.Currency, &a.IsActive, &a.RiskPct, &maxDailyLoss, &maxPositions,
 		&a.CreatedAt, &a.UpdatedAt); err != nil {
 		return Account{}, err
 	}
+	a.OwnerID = ownerID
 	if owner != nil {
 		a.OwnerLogin = *owner
 	}
