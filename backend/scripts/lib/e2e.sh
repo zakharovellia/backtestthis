@@ -22,21 +22,46 @@ e2e_cleanup() {
   rm -rf "$E2E_TMP"
 }
 
+# e2e_wait_ready вызывает проверку до успеха, не дольше минуты.
+e2e_wait_ready() {
+  local what=$1
+  shift
+  local i
+  for i in $(seq 1 60); do
+    if "$@"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
 # e2e_start_db brings up postgres:16-alpine and redis:7-alpine and waits for
-# both to answer.
+# both to answer. Имя освобождается до конца, иначе следующий набор после
+# предыдущего может не получить контейнер или порт.
 e2e_start_db() {
   timeout 30 docker rm -f "$E2E_PG_CONTAINER" "$E2E_REDIS_CONTAINER" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 30); do
+    docker ps -a --format '{{.Names}}' | grep -qx "$E2E_PG_CONTAINER" || break
+    sleep 1
+  done
   timeout 120 docker run -d --name "$E2E_PG_CONTAINER" -e POSTGRES_PASSWORD=pass -p "$E2E_PG_PORT:5432" postgres:16-alpine >/dev/null
   timeout 120 docker run -d --name "$E2E_REDIS_CONTAINER" -p "$E2E_REDIS_PORT:6379" redis:7-alpine >/dev/null
 
   pg_ready() { timeout 10 docker exec "$E2E_PG_CONTAINER" pg_isready -U postgres -q 2>/dev/null; }
   redis_ready() { [ "$(timeout 10 docker exec "$E2E_REDIS_CONTAINER" redis-cli ping 2>/dev/null)" = "PONG" ]; }
 
-  local i
-  for i in $(seq 1 60); do pg_ready && break; sleep 1; done
-  pg_ready || { echo "FAIL postgres did not become ready"; exit 1; }
-  for i in $(seq 1 60); do redis_ready && break; sleep 1; done
-  redis_ready || { echo "FAIL redis did not become ready"; exit 1; }
+  if ! e2e_wait_ready postgres pg_ready; then
+    echo "FAIL postgres did not become ready"
+    docker ps -a --filter "name=$E2E_PG_CONTAINER" | tail -3
+    timeout 20 docker logs "$E2E_PG_CONTAINER" 2>&1 | tail -20
+    exit 1
+  fi
+  if ! e2e_wait_ready redis redis_ready; then
+    echo "FAIL redis did not become ready"
+    docker ps -a --filter "name=$E2E_REDIS_CONTAINER" | tail -3
+    timeout 20 docker logs "$E2E_REDIS_CONTAINER" 2>&1 | tail -20
+    exit 1
+  fi
 }
 
 # e2e_apply_migrations applies sql/backend/*.sql in filename order.

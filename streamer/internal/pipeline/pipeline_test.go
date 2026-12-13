@@ -20,6 +20,16 @@ func newTestPipeline(t *testing.T) (*Pipeline, *miniredis.Miniredis) {
 	return New(client), server
 }
 
+// newTestPipelineAt фиксирует часы конвейера: окно live:bars подрезается по
+// now, поэтому тесты с абсолютными датами ломались после того, как фикстура
+// становилась старше суток.
+func newTestPipelineAt(t *testing.T, now time.Time) (*Pipeline, *miniredis.Miniredis) {
+	t.Helper()
+	pipeline, server := newTestPipeline(t)
+	pipeline.now = func() time.Time { return now }
+	return pipeline, server
+}
+
 func bar(start time.Time) model.Bar {
 	return model.Bar{Datetime: model.NewStamp(start), Open: 10, High: 12, Low: 9, Close: 11, Volume: 10}
 }
@@ -49,9 +59,10 @@ func TestPushOpenSnapshot(t *testing.T) {
 }
 
 func TestPushClosedBarAppendsWindow(t *testing.T) {
-	pipeline, server := newTestPipeline(t)
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	pipeline, server := newTestPipelineAt(t, now)
 	ctx := context.Background()
-	start := time.Date(2026, 12, 3, 10, 17, 0, 0, time.UTC)
+	start := now.Add(-3 * time.Minute)
 	tick := model.Tick{Bar: bar(start), Closed: true}
 
 	if err := pipeline.Push(ctx, "SBER", tick); err != nil {
@@ -88,10 +99,11 @@ func TestPushClosedBarAppendsWindow(t *testing.T) {
 }
 
 func TestPushTrimsWindow(t *testing.T) {
-	pipeline, server := newTestPipeline(t)
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	pipeline, server := newTestPipelineAt(t, now)
 	ctx := context.Background()
 
-	old := bar(time.Now().Add(-Retention - time.Hour))
+	old := bar(now.Add(-Retention - time.Hour))
 	if err := pipeline.Push(ctx, "SBER", model.Tick{Bar: old, Closed: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +113,15 @@ func TestPushTrimsWindow(t *testing.T) {
 }
 
 func TestLastBar(t *testing.T) {
-	pipeline, _ := newTestPipeline(t)
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	pipeline, _ := newTestPipelineAt(t, now)
 	ctx := context.Background()
 
 	if _, ok, err := pipeline.LastBar(ctx, "SBER"); err != nil || ok {
 		t.Fatalf("пустое окно: %v, %v", ok, err)
 	}
 
-	start := time.Date(2026, 12, 3, 10, 17, 0, 0, time.UTC)
+	start := now.Add(-10 * time.Minute)
 	for _, bar := range []model.Bar{bar(start), bar(start.Add(5 * time.Minute))} {
 		if err := pipeline.Append(ctx, "SBER", bar); err != nil {
 			t.Fatal(err)
