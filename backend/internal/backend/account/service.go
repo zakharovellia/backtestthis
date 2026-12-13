@@ -103,9 +103,9 @@ func (s *Service) summaryOf(ctx context.Context, account providers.Account, stri
 
 // readMetrics reads one account's live metrics: the cache first, then
 // the provider, and the snapshot after every fresh read. In strict
-// mode every provider failure propagates; otherwise only the
-// unsupported-provider outcome propagates and the rest degrades to
-// zero metrics.
+// mode every provider failure propagates to the status mapping;
+// otherwise every failure degrades to zero metrics, silently for the
+// unsupported-provider outcome.
 func (s *Service) readMetrics(ctx context.Context, account providers.Account, strict bool) (Metrics, error) {
 	if s.cacheTTL > 0 {
 		cached, hit, err := s.cache.Get(ctx, account.ID)
