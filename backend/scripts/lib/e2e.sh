@@ -18,19 +18,19 @@ E2E_TMP="$(mktemp -d)"
 # e2e_cleanup removes every container the run started, plus any extra
 # containers the caller passes by name, and the scratch directory.
 e2e_cleanup() {
-  docker rm -f "$@" "$E2E_BACKEND_CONTAINER" "$E2E_PG_CONTAINER" "$E2E_REDIS_CONTAINER" >/dev/null 2>&1 || true
+  timeout 30 docker rm -f "$@" "$E2E_BACKEND_CONTAINER" "$E2E_PG_CONTAINER" "$E2E_REDIS_CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$E2E_TMP"
 }
 
 # e2e_start_db brings up postgres:16-alpine and redis:7-alpine and waits for
 # both to answer.
 e2e_start_db() {
-  docker rm -f "$E2E_PG_CONTAINER" "$E2E_REDIS_CONTAINER" >/dev/null 2>&1 || true
-  docker run -d --name "$E2E_PG_CONTAINER" -e POSTGRES_PASSWORD=pass -p "$E2E_PG_PORT:5432" postgres:16-alpine >/dev/null
-  docker run -d --name "$E2E_REDIS_CONTAINER" -p "$E2E_REDIS_PORT:6379" redis:7-alpine >/dev/null
+  timeout 30 docker rm -f "$E2E_PG_CONTAINER" "$E2E_REDIS_CONTAINER" >/dev/null 2>&1 || true
+  timeout 120 docker run -d --name "$E2E_PG_CONTAINER" -e POSTGRES_PASSWORD=pass -p "$E2E_PG_PORT:5432" postgres:16-alpine >/dev/null
+  timeout 120 docker run -d --name "$E2E_REDIS_CONTAINER" -p "$E2E_REDIS_PORT:6379" redis:7-alpine >/dev/null
 
-  pg_ready() { docker exec "$E2E_PG_CONTAINER" pg_isready -U postgres -q 2>/dev/null; }
-  redis_ready() { [ "$(docker exec "$E2E_REDIS_CONTAINER" redis-cli ping 2>/dev/null)" = "PONG" ]; }
+  pg_ready() { timeout 10 docker exec "$E2E_PG_CONTAINER" pg_isready -U postgres -q 2>/dev/null; }
+  redis_ready() { [ "$(timeout 10 docker exec "$E2E_REDIS_CONTAINER" redis-cli ping 2>/dev/null)" = "PONG" ]; }
 
   local i
   for i in $(seq 1 60); do pg_ready && break; sleep 1; done
@@ -43,7 +43,7 @@ e2e_start_db() {
 e2e_apply_migrations() {
   local file
   for file in "$ROOT"/sql/backend/*.sql; do
-    docker exec -i "$E2E_PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q < "$file"
+    timeout 60 docker exec -i "$E2E_PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q < "$file"
   done
 }
 
@@ -51,19 +51,19 @@ e2e_apply_migrations() {
 # stub into backend/bin/.
 e2e_build() {
   mkdir -p "$E2E_BIN_DIR"
-  docker run --rm -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build -w /w/backend \
+  timeout 600 docker run --rm -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build -w /w/backend \
     golang:1.27-alpine sh -c "CGO_ENABLED=0 go build -o bin/backend ./cmd/backend && CGO_ENABLED=0 go build -o bin/githubstub ./scripts/githubstub && CGO_ENABLED=0 go build -o bin/providerstub ./scripts/providerstub"
 }
 
 # e2e_run_backend starts the backend container on the host network. Extra
 # arguments go to docker run, one -e NAME=value per environment entry.
 e2e_run_backend() {
-  docker rm -f "$E2E_BACKEND_CONTAINER" >/dev/null 2>&1 || true
-  docker run -d --name "$E2E_BACKEND_CONTAINER" --network host -v "$E2E_BIN_DIR":/app:ro "$@" \
+  timeout 30 docker rm -f "$E2E_BACKEND_CONTAINER" >/dev/null 2>&1 || true
+  timeout 120 docker run -d --name "$E2E_BACKEND_CONTAINER" --network host -v "$E2E_BIN_DIR":/app:ro "$@" \
     alpine:3.20 /app/backend >/dev/null
 
   backend_ready() {
-    [ "$(http -o /dev/null -w '%{http_code}' "http://localhost:$E2E_BACKEND_PORT/health" 2>/dev/null)" = "200" ]
+    [ "$(http --max-time 2 -o /dev/null -w '%{http_code}' "http://localhost:$E2E_BACKEND_PORT/health" 2>/dev/null)" = "200" ]
   }
   local i
   for i in $(seq 1 30); do backend_ready && break; sleep 1; done
@@ -81,7 +81,7 @@ else
     for arg in "$@"; do
       args+=("${arg/#$E2E_TMP//e2e}")
     done
-    docker run --rm --network host --user "$(id -u):$(id -g)" -v "$E2E_TMP":/e2e curlimages/curl "${args[@]}"
+    timeout 15 docker run --rm --network host --user "$(id -u):$(id -g)" -v "$E2E_TMP":/e2e curlimages/curl "${args[@]}"
   }
 fi
 
