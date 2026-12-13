@@ -19,6 +19,3 @@ dist/
 # Keep the example env file
 !.env.example
 
-# Ansible
-deploy/ansible/inventory.ini
-deploy/ansible/*.retry

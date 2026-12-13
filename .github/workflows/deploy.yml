@@ -57,58 +57,36 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Поставить Ansible
-        run: |
-          pip install --quiet ansible-core
-          ansible-galaxy collection install --quiet community.docker community.general
-      - name: Ключ, known_hosts и пароль vault
+      - name: Тег образа
+        id: tag
+        run: echo "value=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Деплой по SSH
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          ANSIBLE_VAULT_PASSWORD: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
+          TAG: ${{ steps.tag.outputs.value }}
+          SHA: ${{ github.sha }}
         run: |
           if [ -z "$DEPLOY_HOST" ]; then
-            echo "DEPLOY_HOST не задан, деплой пропущен. Секреты: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_PATH, ANSIBLE_VAULT_PASSWORD."
+            echo "DEPLOY_HOST не задан, деплой пропущен. Нужны секреты DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY."
             exit 0
           fi
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
           chmod 600 "$HOME/.ssh/id_ed25519"
           ssh-keyscan -H "$DEPLOY_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
-          if [ -n "$ANSIBLE_VAULT_PASSWORD" ]; then
-            printf '%s' "$ANSIBLE_VAULT_PASSWORD" > "$RUNNER_TEMP/vault-pass"
-            chmod 600 "$RUNNER_TEMP/vault-pass"
-          fi
-      - name: Тег образа
-        id: tag
-        run: echo "value=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - name: Ansible-деплой
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
-          TAG: ${{ steps.tag.outputs.value }}
-          SHA: ${{ github.sha }}
-        working-directory: deploy/ansible
-        run: |
-          if [ -z "$DEPLOY_HOST" ]; then
-            echo "DEPLOY_HOST не задан, деплой пропущен"
-            exit 0
-          fi
-          VAULT_ARGS=()
-          if [ -f "$RUNNER_TEMP/vault-pass" ]; then
-            VAULT_ARGS=(--vault-password-file "$RUNNER_TEMP/vault-pass")
-          fi
-          ansible-playbook -i "$DEPLOY_HOST," deploy.yml \
-            -e ansible_user="$DEPLOY_USER" \
-            -e ansible_ssh_private_key_file="$HOME/.ssh/id_ed25519" \
-            -e "deploy_path=${DEPLOY_PATH:-/opt/backtestthis}" \
-            -e "deploy_ref=$SHA" \
-            -e "deploy_tag=$TAG" \
-            "${VAULT_ARGS[@]}"
+          ssh "$DEPLOY_USER@$DEPLOY_HOST" bash -s <<REMOTE
+          set -e
+          cd /opt/backtestthis
+          git fetch --quiet origin main
+          git reset --hard $SHA
+          test -f .env || { echo "нет /opt/backtestthis/.env, заполни его по deploy/README.md"; exit 1; }
+          TAG=$TAG docker compose -f docker_compose.server.yml pull --quiet
+          TAG=$TAG docker compose -f docker_compose.server.yml up -d --remove-orphans
+          code=\$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/api/AuthMe)
+          [ "\$code" = "401" ] || { echo "проверка живости не прошла: \$code"; exit 1; }
+          echo "развёрнут $TAG"
+          REMOTE

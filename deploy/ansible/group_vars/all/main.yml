@@ -1,5 +1,0 @@
-# Несекретные настройки развёртывания. Секреты лежат в vault.yml.
-image_namespace: zakharovellia/backtestthis
-dashboard_port: 3000
-log_level: info
-auth_callback_url: https://backtestthis.example.com/api/AuthCallback
