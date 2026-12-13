@@ -7,6 +7,9 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+    ports:
+      # Только loopback: доступ через SSH-туннель, наружу база не смотрит.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
