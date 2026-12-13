@@ -70,20 +70,31 @@ req GET "$BASE/api/AuthCallback?code=x&state=$STATE"
 [ "$(location)" = "/?auth=error" ] || fail "3 reuse stays an error, got $(location)"
 pass "3b reusing the same state stays an error"
 
-# 4. denied user
+# 4. новый пользователь допускается сразу
 req GET "$BASE/api/AuthLogin?provider=github"
 expect_status "4 fresh login" 302
 STATE=$(location | state_of)
 [ -n "$STATE" ] || fail "4 fresh login carries no state"
 req GET "$BASE/api/AuthCallback?code=good&state=$STATE"
-expect_status "4 denied callback" 302
-[ "$(location)" = "/?auth=denied" ] || fail "4 denied redirect $(location), want /?auth=denied"
-expect_no_header "4 denied response carries no cookie" "set-cookie"
+expect_status "4 allowed callback" 302
+[ "$(location)" = "/?auth=ok" ] || fail "4 allowed redirect $(location), want /?auth=ok"
+expect_header "4 allowed response sets cookie" "bt_session="
 [ "$(sql "SELECT count(*) FROM backtestthis.users WHERE login='octocat'")" = "1" ] \
   || fail "4 user row for octocat missing"
-pass "4 denied user -> 302 /?auth=denied, no Set-Cookie, user row created"
+pass "4 user is allowed by default -> 302 /?auth=ok with cookie"
 
-# 5. allowed admin login
+# 4b. блокировка руками закрывает вход
+sql "UPDATE backtestthis.users SET is_allowed=false WHERE login='octocat'" >/dev/null
+req GET "$BASE/api/AuthLogin?provider=github"
+expect_status "4b login for blocked user" 302
+STATE=$(location | state_of)
+req GET "$BASE/api/AuthCallback?code=good&state=$STATE"
+expect_status "4b denied callback" 302
+[ "$(location)" = "/?auth=denied" ] || fail "4b denied redirect $(location), want /?auth=denied"
+expect_no_header "4b denied response carries no cookie" "set-cookie"
+pass "4b blocked user -> 302 /?auth=denied, no Set-Cookie"
+
+# 5. разблокировка и админ
 sql "UPDATE backtestthis.users SET is_allowed=true, role='admin' WHERE login='octocat'" >/dev/null
 req GET "$BASE/api/AuthLogin?provider=github"
 expect_status "5 login for allowed user" 302

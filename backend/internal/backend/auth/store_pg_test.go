@@ -47,8 +47,8 @@ func TestUpsertUserConflictRefreshes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.IsAllowed || first.Role != "trader" {
-		t.Errorf("new user %+v, want disallowed trader", first)
+	if !first.IsAllowed || first.Role != "trader" {
+		t.Errorf("new user %+v, want allowed trader", first)
 	}
 	if first.LastLoginAt == nil {
 		t.Error("last_login_at missing on insert")
@@ -67,6 +67,17 @@ func TestUpsertUserConflictRefreshes(t *testing.T) {
 	}
 	if second.LastLoginAt == nil || !second.LastLoginAt.After(*first.LastLoginAt) {
 		t.Error("upsert did not refresh last_login_at")
+	}
+
+	if _, err := store.pool.Exec(ctx, `UPDATE users SET is_allowed = false WHERE id = $1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	third, err := store.UpsertUser(ctx, "github", profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.IsAllowed {
+		t.Error("upsert re-allowed a blocked user")
 	}
 
 	users, err := store.ListUsers(ctx)

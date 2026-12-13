@@ -37,7 +37,8 @@ func NewPgStore(pool *pgxpool.Pool) *PgStore {
 }
 
 // UpsertUser inserts or refreshes a provider identity and stamps the login
-// time. New users start as disallowed traders.
+// time. New users start allowed; blocking a user is a manual admin action
+// and a blocked user stays blocked across re-logins.
 func (s *PgStore) UpsertUser(ctx context.Context, provider string, profile OAuthProfile) (User, error) {
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO users (provider, provider_user_id, login, name, avatar_url, last_login_at)

@@ -393,6 +393,7 @@ func TestCallbackExchangeFailure(t *testing.T) {
 
 func TestCallbackDeniedUser(t *testing.T) {
 	store := newFakeStore()
+	store.allowNewUsers = false
 	state := newFakeState()
 	handler := newTestServer(store, state, newTestOAuth(t, http.StatusOK))
 	stateValue := mintState(t, handler, state, "/")
@@ -411,7 +412,6 @@ func TestCallbackDeniedUser(t *testing.T) {
 
 func TestCallbackSuccessCreatesSession(t *testing.T) {
 	store := newFakeStore()
-	store.allowNewUsers = true
 	state := newFakeState()
 	handler := newTestServer(store, state, newTestOAuth(t, http.StatusOK))
 	stateValue := mintState(t, handler, state, "/#day")
@@ -458,7 +458,6 @@ func TestCallbackSuccessCreatesSession(t *testing.T) {
 
 func TestCallbackRedirectInsertsQueryParam(t *testing.T) {
 	store := newFakeStore()
-	store.allowNewUsers = true
 	state := newFakeState()
 	handler := newTestServer(store, state, newTestOAuth(t, http.StatusOK))
 	stateValue := mintState(t, handler, state, "/x?y=1")

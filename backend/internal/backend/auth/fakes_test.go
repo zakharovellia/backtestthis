@@ -26,9 +26,10 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		ghosts:   map[uuid.UUID]auth.User{},
-		sessions: map[string]auth.Session{},
-		tokens:   map[string]auth.ServiceToken{},
+		ghosts:        map[uuid.UUID]auth.User{},
+		sessions:      map[string]auth.Session{},
+		tokens:        map[string]auth.ServiceToken{},
+		allowNewUsers: true,
 	}
 }
 

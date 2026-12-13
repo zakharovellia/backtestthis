@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS backtestthis.users (
     name text,
     avatar_url text,
     role text NOT NULL DEFAULT 'trader' CHECK (role IN ('admin', 'trader', 'researcher')),
-    is_allowed boolean NOT NULL DEFAULT false,
+    is_allowed boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     last_login_at timestamptz,
