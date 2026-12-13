@@ -80,9 +80,9 @@ func newFixture(t *testing.T, cacheTTL, snapshotInterval time.Duration) *fixture
 		switch {
 		case r.URL.Path == "/v1/sessions":
 			_, _ = w.Write([]byte(`{"token":"jwt"}`))
-		case strings.HasSuffix(r.URL.Path, "/summary"):
+		case strings.HasPrefix(r.URL.Path, "/v1/accounts/"):
 			finamHits++
-			_, _ = w.Write([]byte(`{"equity":"1250000.50","day_pnl":"-1500.25","open_pnl":"3200.75","margin_pct":"12.5"}`))
+			_, _ = w.Write([]byte(`{"account_id":"FIN-1","equity":{"value":"1250000.50"},"unrealized_profit":{"value":"3200.75"},"positions":[{"daily_pnl":{"value":"-1500.25"}}],"portfolio_mc":{"maintenance_margin":{"value":"156250.0625"}}}`))
 		case r.URL.Path == "/v1/portfolio":
 			tinvestHits++
 			_, _ = w.Write([]byte(`{"equity":240000.5,"day_pnl":-1200.25,"open_pnl":8100.75,"margin_pct":18.4}`))
