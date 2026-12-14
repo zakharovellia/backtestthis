@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenance"
 )
 
 // liveEnv is a real PostgreSQL and Redis for the end-to-end executor tests.

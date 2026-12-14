@@ -12,6 +12,8 @@ dist/
 /streamer/streamer
 /backend/backend
 /backend/cmd/backend/backend
+/maintenance/maintenance
+/maintenance/cmd/maintenance/maintenance
 
 # Agent worktrees
 /.claude/worktrees/

@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenance"
 )
 
 // fakeQuoteLoader stands in for an exchange loader: it resolves the requested
