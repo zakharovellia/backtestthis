@@ -76,6 +76,9 @@ services:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
       REDIS_URL: redis://redis:6379/0
       DB_SCHEMA: backtestthis
+      # Тот же ключ vault, что у backend и streamer: им расшифровывается токен
+      # служебного подключения Finam.
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:?PROVIDER_SECRETS_KEY is required}
       MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped

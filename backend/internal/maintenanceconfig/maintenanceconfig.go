@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,6 +26,11 @@ type Config struct {
 	Batch       int
 	RunTimeout  time.Duration
 	LogLevel    string
+	// SecretsKey is the base64 vault master key the encrypted provider secrets
+	// are opened with. Only the Finam token needs it; without the key the Finam
+	// job fails with a configuration error while Bybit and Hyperliquid, whose
+	// APIs are public, keep working.
+	SecretsKey string
 }
 
 // dbSchemaRE matches a PostgreSQL identifier that needs no quoting.
@@ -38,6 +44,7 @@ func Load(getenv func(string) string) (Config, error) {
 		RedisURL:    getenv("REDIS_URL"),
 		WorkerID:    getenv("MAINTENANCE_WORKER_ID"),
 		LogLevel:    value(getenv, "LOG_LEVEL", "info"),
+		SecretsKey:  strings.TrimSpace(getenv("PROVIDER_SECRETS_KEY")),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")

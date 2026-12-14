@@ -3,38 +3,35 @@ package maintenance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 )
 
-// QuoteLoader loads candles for one provider. The three exchange handlers
-// share their whole shape and differ only in which provider code they serve,
-// so the full backfill lands here in T-42 without touching the executor.
-//
-// Until then NewStubQuoteLoaders registers one stub per type: it validates
-// the job params the way the handler will, reports the instrument set it
-// would walk, and finishes green. A real loader replaces the stub value; the
-// handler code, the registry wiring, and every test stay as they are.
+// QuoteLoader loads candles for one provider. The exchange clients, the window
+// chunking, and the candle upsert live in the quoteload package; the interface
+// here is the run-level seam the executor tests drive.
 type QuoteLoader interface {
 	// Provider is the provider code, matching the job type's provider.
 	Provider() string
 	// Instruments lists the symbols the load covers: the requested ones, or
 	// the provider's whole catalog when none were requested.
 	Instruments(ctx context.Context, params scheduler.QuoteParams) ([]string, error)
-	// Load stores the candles of one instrument and returns how many bars it
-	// wrote. It resumes from checkpoint when the run is a retry.
+	// Load stores what one instrument is missing and publishes every stored
+	// page through report. A non-nil cursor means the instrument has more to
+	// load; nil means it finished.
 	Load(ctx context.Context, instrument string, params scheduler.QuoteParams,
-		checkpoint json.RawMessage, report Reporter) (LoadedInstrument, error)
+		checkpoint json.RawMessage, report PageReporter) (*quoteload.Cursor, error)
 }
 
-// LoadedInstrument is what one instrument's load reports back.
-type LoadedInstrument struct {
-	// Candles is how many bars the load stored for this instrument.
-	Candles int
-	// Checkpoint is the cursor to resume from, or nil when the load finished.
-	Checkpoint json.RawMessage
-}
+// PageReporter is what a loader publishes into: every stored page names the
+// candles it wrote and the instrument's resume cursor. It is the quoteload
+// reporter itself, aliased here so an exchange loader implements one interface
+// rather than two identical ones.
+type PageReporter = quoteload.Reporter
 
 // QuoteHandler executes one quote-load job type over a loader.
 type QuoteHandler struct {
@@ -51,9 +48,10 @@ func NewQuoteHandler(code string, loader QuoteLoader) *QuoteHandler {
 func (h *QuoteHandler) Type() string { return h.code }
 
 // Run executes the quote load: it lists the instruments, walks them one at a
-// time, reports progress after each, and returns the counters as the result.
-// Progress and the checkpoint are reported together, so a resumed run skips
-// the instruments its checkpoint says are done.
+// time, and reports progress and the checkpoint after every stored page. A
+// failing instrument is recorded and the walk moves on: one delisted symbol
+// must not abandon the other thousands. The run fails only on a cancellation, on
+// a run-wide configuration error, or when every instrument failed.
 func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter) (json.RawMessage, error) {
 	params, err := scheduler.DecodeQuoteParams(job.Params)
 	if err != nil {
@@ -61,70 +59,207 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 	}
 	instruments, err := h.loader.Instruments(ctx, params)
 	if err != nil {
-		return nil, fmt.Errorf("инструменты %s: %w", h.loader.Provider(), err)
-	}
-	cursor := decodeCursor(job.Checkpoint)
-	progress := Progress{TotalInstruments: len(instruments), CurrentSymbol: cursor.Symbol}
-	if cursor.Processed > len(instruments) {
-		cursor.Processed = len(instruments)
-	}
-	progress.ProcessedInstruments = cursor.Processed
-	progress.CandlesLoaded = cursor.Candles
-	if !report.Report(progress, encodeCursor(cursor)) {
-		return nil, context.Canceled
-	}
-
-	for i := cursor.Processed; i < len(instruments); i++ {
 		if report.Cancelled() {
 			return nil, context.Canceled
 		}
-		instrument := instruments[i]
-		progress.CurrentSymbol = instrument
-		loaded, err := h.loader.Load(ctx, instrument, params, cursor.Bars, report)
-		if err != nil {
-			// The counters of everything already loaded still go to the row,
-			// so a failed run says how far it got.
-			progress.Message = fmt.Sprintf("%s: %v", instrument, err)
-			report.Report(progress, encodeCursor(cursor))
-			return nil, fmt.Errorf("%s: %w", instrument, err)
+		return nil, fmt.Errorf("инструменты %s: %w", h.loader.Provider(), err)
+	}
+
+	state := &quoteRun{
+		provider:    h.loader.Provider(),
+		params:      params,
+		report:      report,
+		instruments: instruments,
+		cursor:      decodeQuoteCursor(job.Checkpoint),
+		started:     time.Now(),
+	}
+	state.cursor.clamp(len(instruments))
+	if !state.publish() {
+		return nil, context.Canceled
+	}
+
+	for index := state.cursor.Processed; index < len(instruments); index++ {
+		if report.Cancelled() {
+			return nil, context.Canceled
 		}
-		cursor.Processed = i + 1
-		cursor.Candles += loaded.Candles
-		cursor.Bars = loaded.Checkpoint
-		progress.ProcessedInstruments = cursor.Processed
-		progress.CandlesLoaded = cursor.Candles
-		if !report.Report(progress, encodeCursor(cursor)) {
+		state.symbol = instruments[index]
+		state.cursor.Symbol = state.symbol
+		if !state.publish() {
+			return nil, context.Canceled
+		}
+		next, err := h.loader.Load(ctx, state.symbol, params,
+			quoteload.EncodeCursor(state.cursor.Bars), state)
+		switch {
+		case err == nil:
+		case errors.Is(err, context.Canceled), errors.Is(err, quoteload.ErrCancelled):
+			// The executor classifies a context error as an interrupted run and
+			// leaves the checkpoint in place, so the next attempt resumes here.
+			return nil, context.Canceled
+		case errors.Is(err, context.DeadlineExceeded), isFatal(err):
+			return nil, fmt.Errorf("%s: %w", state.symbol, err)
+		default:
+			state.fail(state.symbol, err)
+			state.cursor.Processed = index + 1
+			state.cursor.Bars = nil
+			state.cursor.Symbol = ""
+			if !state.publish() {
+				return nil, context.Canceled
+			}
+			continue
+		}
+		state.cursor.Bars = next
+		if next != nil {
+			// The loader handed the instrument back unfinished: the run ends
+			// here and the next one resumes from exactly this cursor.
+			state.message = "продолжение загрузки " + state.symbol + " в следующем прогоне"
+			state.publish()
+			return state.result(), nil
+		}
+		state.cursor.Processed = index + 1
+		state.cursor.Symbol = ""
+		if !state.publish() {
 			return nil, context.Canceled
 		}
 	}
 
-	return json.Marshal(map[string]any{
-		"provider":              h.loader.Provider(),
-		"instruments":           len(instruments),
-		"candles_loaded":        cursor.Candles,
-		"depth_mode":            params.DepthMode,
-		"depth_days":            params.DepthDays,
-		"requested_symbols":     len(params.Symbols),
-		"loader":                "stub",
-		"loader_task":           "T-42",
-		"skipped_by_checkpoint": len(instruments) - cursor.Processed,
+	if len(state.failed) == len(instruments) && len(instruments) > 0 {
+		return nil, fmt.Errorf("%w: ни один инструмент не загружен (%d)", ErrAllInstrumentsFailed, len(instruments))
+	}
+	// A completed pass rewinds the checkpoint: the next run starts from the head
+	// of the list, where the per-instrument stored bounds make the walk cheap
+	// and the instruments that failed here get another try. The final progress
+	// still reports what this run stored.
+	state.message = ""
+	if !state.report.Report(state.progress(), json.RawMessage(`{}`)) {
+		return nil, context.Canceled
+	}
+	return state.result(), nil
+}
+
+// ErrAllInstrumentsFailed reports a run in which nothing loaded at all: the
+// exchange is down or every requested symbol is gone, and the operator should
+// see a failed run instead of a green one with zero candles.
+var ErrAllInstrumentsFailed = errors.New("ни один инструмент не загружен")
+
+// Report records one stored page and keeps the run alive.
+func (s *quoteRun) Report(candles int, symbol string, cursor *quoteload.Cursor) bool {
+	s.cursor.Candles += candles
+	if cursor != nil {
+		s.cursor.Bars = cursor
+	}
+	s.cursor.Symbol = symbol
+	return s.publish()
+}
+
+// Cancelled reports whether the run must stop.
+func (s *quoteRun) Cancelled() bool { return s.report.Cancelled() }
+
+// isFatal reports whether the error stops the whole run: a missing credential
+// or endpoint fails every remaining instrument the same way.
+func isFatal(err error) bool {
+	var runWide interface{ Fatal() bool }
+	return errors.As(err, &runWide) && runWide.Fatal()
+}
+
+// quoteRun is the handler's live state of one run.
+type quoteRun struct {
+	provider    string
+	params      scheduler.QuoteParams
+	report      Reporter
+	instruments []string
+	cursor      quoteCursor
+	symbol      string
+	message     string
+	started     time.Time
+	failed      []failedInstrument
+}
+
+// fail records one instrument the run could not load.
+func (s *quoteRun) fail(symbol string, err error) {
+	s.failed = append(s.failed, failedInstrument{Symbol: symbol, Error: err.Error()})
+}
+
+// publish writes the live counters and the checkpoint to the run row. It
+// reports whether the handler may continue.
+func (s *quoteRun) publish() bool {
+	return s.report.Report(s.progress(), encodeQuoteCursor(s.cursor))
+}
+
+// progress renders the live counters.
+func (s *quoteRun) progress() Progress {
+	return Progress{
+		TotalInstruments:     len(s.instruments),
+		ProcessedInstruments: s.cursor.Processed,
+		CandlesLoaded:        s.cursor.Candles,
+		CurrentSymbol:        s.cursor.Symbol,
+		Message:              s.message,
+	}
+}
+
+// result renders the run metrics.
+func (s *quoteRun) result() json.RawMessage {
+	raw, err := json.Marshal(map[string]any{
+		"provider":           s.provider,
+		"instruments":        len(s.instruments),
+		"candles_loaded":     s.cursor.Candles,
+		"failed_instruments": len(s.failed),
+		"failures":           s.failed,
+		"depth_mode":         s.params.DepthMode,
+		"depth_days":         s.params.DepthDays,
+		"elapsed_seconds":    int(time.Since(s.started).Seconds()),
 	})
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+// failedInstrument is one instrument a run could not load.
+type failedInstrument struct {
+	Symbol string `json:"symbol"`
+	Error  string `json:"error"`
+}
+
+// NamedLoader pairs a quote loader with the job type code it serves.
+type NamedLoader struct {
+	Code   string
+	Loader QuoteLoader
+}
+
+// NewQuoteHandlers builds one handler per loader, so the container registers the
+// three exchange handlers from one list.
+func NewQuoteHandlers(loaders ...NamedLoader) []Handler {
+	handlers := make([]Handler, 0, len(loaders))
+	for _, loader := range loaders {
+		handlers = append(handlers, NewQuoteHandler(loader.Code, loader.Loader))
+	}
+	return handlers
 }
 
 // quoteCursor is the checkpoint shape a quote load resumes from: how many
-// instruments are done, the candles counted so far, and the in-flight
-// instrument's own cursor from the loader.
+// instruments are done, the candles counted so far, the in-flight symbol, and
+// its loader cursor.
 type quoteCursor struct {
-	Processed int             `json:"processed"`
-	Candles   int             `json:"candles"`
-	Symbol    string          `json:"symbol,omitempty"`
-	Bars      json.RawMessage `json:"bars,omitempty"`
+	Processed int               `json:"processed"`
+	Candles   int               `json:"candles"`
+	Symbol    string            `json:"symbol,omitempty"`
+	Bars      *quoteload.Cursor `json:"bars,omitempty"`
 }
 
-// decodeCursor reads a checkpoint written by encodeCursor. An empty or
-// foreign checkpoint starts a fresh run: that is the safe direction, since a
-// loader treats its own missing cursor as "load everything".
-func decodeCursor(raw json.RawMessage) quoteCursor {
+// clamp keeps the resume index inside the instrument list.
+func (c *quoteCursor) clamp(total int) {
+	if c.Processed < 0 {
+		c.Processed = 0
+	}
+	if c.Processed > total {
+		c.Processed = total
+	}
+}
+
+// decodeQuoteCursor reads a checkpoint written by encodeQuoteCursor. An empty
+// or foreign checkpoint starts a fresh run: the safe direction, since a loader
+// treats a missing cursor as "load everything".
+func decodeQuoteCursor(raw json.RawMessage) quoteCursor {
 	var cursor quoteCursor
 	if len(raw) == 0 {
 		return cursor
@@ -135,60 +270,11 @@ func decodeCursor(raw json.RawMessage) quoteCursor {
 	return cursor
 }
 
-// encodeCursor renders a cursor as the checkpoint column.
-func encodeCursor(cursor quoteCursor) json.RawMessage {
+// encodeQuoteCursor renders a cursor as the checkpoint column.
+func encodeQuoteCursor(cursor quoteCursor) json.RawMessage {
 	raw, err := json.Marshal(cursor)
 	if err != nil {
 		return nil
 	}
 	return raw
-}
-
-// StubQuoteLoader stands in for the exchange loader until the backfill lands
-// in T-42. It resolves the requested symbols and reports zero candles: it
-// never invents data, and a run that reports success with zero candles is
-// visibly a stub in the run result.
-type StubQuoteLoader struct {
-	provider      string
-	exchanges     []string
-	instrumentSet []string
-}
-
-// NewStubQuoteLoader builds a stub over the exchange codes its provider
-// serves. The catalog listing is the follow-up task's job, so the stub
-// returns the requested symbols when the job names some, and the exchange
-// placeholder when it does not.
-func NewStubQuoteLoader(provider string, exchanges ...string) *StubQuoteLoader {
-	instruments := []string{}
-	for _, exchange := range exchanges {
-		instruments = append(instruments, exchange+"/*")
-	}
-	return &StubQuoteLoader{provider: provider, exchanges: exchanges, instrumentSet: instruments}
-}
-
-// Provider returns the provider code.
-func (l *StubQuoteLoader) Provider() string { return l.provider }
-
-// Instruments returns the requested symbols, or the exchange placeholder the
-// real catalog walk will replace.
-func (l *StubQuoteLoader) Instruments(_ context.Context, params scheduler.QuoteParams) ([]string, error) {
-	if len(params.Symbols) > 0 {
-		return params.Symbols, nil
-	}
-	return l.instrumentSet, nil
-}
-
-// Load returns no candles: the stub stores nothing.
-func (l *StubQuoteLoader) Load(_ context.Context, _ string, _ scheduler.QuoteParams,
-	_ json.RawMessage, _ Reporter) (LoadedInstrument, error) {
-	return LoadedInstrument{}, nil
-}
-
-// NewStubQuoteLoaders registers one stub handler per quote job type.
-func NewStubQuoteLoaders() []Handler {
-	return []Handler{
-		NewQuoteHandler(scheduler.QuoteFinam, NewStubQuoteLoader("finam", "MOEX", "NASDAQ", "NYSE")),
-		NewQuoteHandler(scheduler.QuoteBybit, NewStubQuoteLoader("bybit", "BYBIT")),
-		NewQuoteHandler(scheduler.QuoteHyperliquid, NewStubQuoteLoader("hyperliquid", "HYPERLIQUID")),
-	}
 }

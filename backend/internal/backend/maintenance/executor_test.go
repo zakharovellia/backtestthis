@@ -363,8 +363,8 @@ func TestRegistryRejectsUnknownAndDuplicateTypes(t *testing.T) {
 	}
 }
 
-func TestStubHandlersCoverQuoteTypes(t *testing.T) {
-	registry := maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...)
+func TestQuoteHandlersCoverQuoteTypes(t *testing.T) {
+	registry := maintenance.NewRegistry(fakeQuoteLoaders()...)
 	for _, code := range []string{scheduler.QuoteFinam, scheduler.QuoteBybit, scheduler.QuoteHyperliquid} {
 		if _, ok := registry.Handler(code); !ok {
 			t.Errorf("handler for %s missing", code)
@@ -379,7 +379,7 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 		Trigger: scheduler.TriggerManual, Attempt: 1})
 	sub := newFakeSub()
 	sub.signal()
-	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...),
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(fakeQuoteLoaders()...),
 		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second, WorkerID: "worker-1"})
 	defer cancel()
 
@@ -408,12 +408,22 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 	if result["provider"] != "bybit" {
 		t.Errorf("result provider %v", result["provider"])
 	}
+	// The pass finished, so the checkpoint is cleared: the next run starts from
+	// the head of the instrument list instead of skipping the whole queue.
 	var checkpoint map[string]any
 	if err := json.Unmarshal(got.Checkpoint, &checkpoint); err != nil {
 		t.Fatalf("checkpoint %s: %v", got.Checkpoint, err)
 	}
-	if checkpoint["processed"] == nil {
-		t.Errorf("checkpoint %s carries no cursor", got.Checkpoint)
+	if len(checkpoint) != 0 {
+		t.Errorf("checkpoint %s, want a cleared cursor after a finished pass", got.Checkpoint)
+	}
+	// The fake loader stores one page per instrument, and the empty job params
+	// walk its whole two-instrument catalog.
+	if result["candles_loaded"] != float64(6) {
+		t.Errorf("result candles_loaded %v, want the six candles the loader stored", result["candles_loaded"])
+	}
+	if progress.CandlesLoaded != 6 {
+		t.Errorf("progress candles_loaded %d, want the stored page count", progress.CandlesLoaded)
 	}
 }
 
@@ -625,7 +635,7 @@ func TestExecutorWakesOnSignalPromptly(t *testing.T) {
 	// wake-up can start it: the poll timeout is a minute.
 	sub := newFakeSub()
 	_, cancel := runExecutor(t, store, sub,
-		maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...),
+		maintenance.NewRegistry(fakeQuoteLoaders()...),
 		maintenance.Config{Poll: time.Minute, Lease: 5 * time.Second, WorkerID: "waker"})
 	defer cancel()
 	// The executor is now blocked on a one-minute poll: only a wake-up can
@@ -683,7 +693,7 @@ func TestExecutorSurvivesWakeUpErrors(t *testing.T) {
 	store.insertJob(quoteJob(scheduler.QuoteFinam))
 	sub := newFakeSub()
 	sub.errs = []error{errors.New("redis down")}
-	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...),
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(fakeQuoteLoaders()...),
 		maintenance.Config{Poll: 10 * time.Millisecond, Lease: 5 * time.Second})
 	defer cancel()
 

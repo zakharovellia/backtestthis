@@ -38,6 +38,25 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Heartbeat != 0 || cfg.RunTimeout != 0 {
 		t.Errorf("Heartbeat %v RunTimeout %v, want the zero fallbacks", cfg.Heartbeat, cfg.RunTimeout)
 	}
+	// Without the vault key the Finam job reports a configuration error and the
+	// public exchanges keep loading, so the key is optional for the container.
+	if cfg.SecretsKey != "" {
+		t.Errorf("SecretsKey %q, want it optional", cfg.SecretsKey)
+	}
+}
+
+func TestLoadReadsTheSecretsKey(t *testing.T) {
+	cfg, err := Load(getenvFrom(map[string]string{
+		"DATABASE_URL":         "postgres://x",
+		"REDIS_URL":            "redis://y",
+		"PROVIDER_SECRETS_KEY": "  MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=  ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SecretsKey != "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" {
+		t.Errorf("SecretsKey %q, want the trimmed key", cfg.SecretsKey)
+	}
 }
 
 func TestLoadRequiresDatabaseAndRedis(t *testing.T) {

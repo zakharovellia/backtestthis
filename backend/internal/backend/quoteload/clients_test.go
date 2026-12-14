@@ -1,0 +1,564 @@
+package quoteload_test
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
+)
+
+// clockAt is the instant the client tests answer "now" with.
+var clockAt = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+func TestBybitCandlesParsesTheKlineRows(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v5/market/kline" {
+			t.Errorf("path %q", r.URL.Path)
+		}
+		query := r.URL.Query()
+		if query.Get("symbol") != "BTCUSDT" || query.Get("interval") != "1" ||
+			query.Get("limit") != "1000" || query.Get("category") != "linear" {
+			t.Errorf("query %v", query)
+		}
+		// The API answers newest first; one row is malformed and must be dropped.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"symbol": "BTCUSDT",
+				"list": [][]string{
+					{"1797000060000", "10", "11", "9", "10.5", "1.5", "15"},
+					{"1797000000000", "1", "2", "0.5", "1.5", "10", "100"},
+					{"broken", "1", "2", "0.5", "1.5", "10", "100"},
+				},
+			},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       time.UnixMilli(1797000000000),
+		To:         time.UnixMilli(1797000060000),
+		Limit:      1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candles) != 2 {
+		t.Fatalf("candles %d, want the two well-formed rows", len(candles))
+	}
+	if candles[0].Open != 1 || candles[0].Close != 1.5 || candles[0].Volume != 10 {
+		t.Errorf("first candle %+v", candles[0])
+	}
+	if !candles[1].Time.Equal(time.UnixMilli(1797000060000)) {
+		t.Errorf("second candle time %s", candles[1].Time)
+	}
+}
+
+func TestBybitRefusalIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 10001, "retMsg": "params error",
+			"result": map[string]any{},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "NOPE"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt.Add(-time.Hour),
+		To:         clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrRefused) || !strings.Contains(err.Error(), "params error") {
+		t.Fatalf("error %v, want the refusal with its message", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls %d, want the refusal answered once", calls.Load())
+	}
+}
+
+func TestBybitInstrumentsWalksTheCursor(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		cursor := r.URL.Query().Get("cursor")
+		page := map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"list": []map[string]any{
+					{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading"},
+					{"symbol": "OLDUSDT", "contractType": "LinearPerpetual", "status": "Closed"},
+					{"symbol": "SPOTUSDT", "contractType": "Spot", "status": "Trading"},
+				},
+			},
+		}
+		if cursor == "" {
+			page["result"].(map[string]any)["nextPageCursor"] = "page-2"
+		} else {
+			page["result"].(map[string]any)["list"] = []map[string]any{
+				{"symbol": "ETHUSDT", "contractType": "LinearPerpetual", "status": "Trading"},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(page)
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	instruments, err := client.Instruments(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instruments) != 2 || instruments[0].Symbol != "BTCUSDT" || instruments[1].Symbol != "ETHUSDT" {
+		t.Fatalf("instruments %v, want the two tradable perpetuals", instruments)
+	}
+}
+
+func TestBybitInstrumentsRejectsALoopingCursor(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"list":           []map[string]any{{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading"}},
+				"nextPageCursor": "same",
+			},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the looping cursor refused", err)
+	}
+}
+
+func TestBybitRetriesA429WithRetryAfter(t *testing.T) {
+	quoteload.FastRetry(t)
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"retCode":10006,"retMsg":"Too many visits"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"list": [][]string{{strconv.FormatInt(clockAt.UnixMilli(), 10), "1", "2", "0.5", "1.5", "10", "100"}},
+			},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if err != nil {
+		t.Fatalf("error %v, want the retry to succeed", err)
+	}
+	if len(candles) != 1 {
+		t.Errorf("candles %d, want one after the retry", len(candles))
+	}
+	if calls.Load() != 2 {
+		t.Errorf("calls %d, want the one retry", calls.Load())
+	}
+}
+
+func TestBybitGivesUpAfterRepeatedServerErrors(t *testing.T) {
+	quoteload.FastRetry(t)
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("boom"))
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrStatus) {
+		t.Fatalf("error %v, want the exhausted retries", err)
+	}
+	// Six attempts: the client retries a 5xx until the attempt budget is spent.
+	if got := calls.Load(); got != 6 {
+		t.Errorf("calls %d, want the six attempts of the retry budget", got)
+	}
+}
+
+func TestHyperliquidCandlesParsesTheSnapshot(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/" && r.URL.Path != "" {
+			t.Errorf("request %s %s", r.Method, r.URL.Path)
+		}
+		var payload struct {
+			Type string `json:"type"`
+			Req  struct {
+				Coin      string `json:"coin"`
+				Interval  string `json:"interval"`
+				StartTime int64  `json:"startTime"`
+				EndTime   int64  `json:"endTime"`
+			} `json:"req"`
+		}
+		body := json.NewDecoder(r.Body)
+		if err := body.Decode(&payload); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		if payload.Type != "candleSnapshot" || payload.Req.Coin != "BTC" || payload.Req.Interval != "1m" {
+			t.Errorf("payload %+v", payload)
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"t": clockAt.UnixMilli(), "o": "1", "h": "2", "l": "0.5", "c": "1.5", "v": "10"},
+			{"t": clockAt.Add(-time.Minute).UnixMilli(), "o": "", "h": "2", "l": "0.5", "c": "1.5", "v": "10"},
+		})
+	})
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTC"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt.Add(-time.Minute),
+		To:         clockAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candles) != 1 {
+		t.Fatalf("candles %d, want the one row with prices", len(candles))
+	}
+	if candles[0].Open != 1 || candles[0].Volume != 10 {
+		t.Errorf("candle %+v", candles[0])
+	}
+}
+
+func TestHyperliquidUnknownCoinIsARefusal(t *testing.T) {
+	quoteload.FastRetry(t)
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("null"))
+	})
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "NOPE"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the unknown instrument refused", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls %d, want the refusal answered once", calls.Load())
+	}
+}
+
+func TestHyperliquidInstrumentsSkipsDelistedCoins(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		if payload["type"] != "meta" {
+			t.Errorf("payload %v", payload)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"universe": []map[string]any{
+				{"name": "BTC"},
+				{"name": "OLD", "isDelisted": true},
+				{"name": "ETH"},
+			},
+		})
+	})
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+	instruments, err := client.Instruments(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instruments) != 2 || instruments[0].Symbol != "BTC" || instruments[1].Symbol != "ETH" {
+		t.Fatalf("instruments %v, want the two live coins", instruments)
+	}
+}
+
+func TestHyperliquidMetaErrorIsARefusal(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"err": "service unavailable"})
+	})
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the meta refusal", err)
+	}
+}
+
+func TestFinamCandlesOpensASessionAndParsesBars(t *testing.T) {
+	var sessions atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			sessions.Add(1)
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("session body: %v", err)
+			}
+			if payload["secret"] != "api-token" {
+				t.Errorf("session secret %q", payload["secret"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-1"})
+		case "/v1/instruments/SBER@MISX/bars":
+			if got := r.Header.Get("Authorization"); got != "Bearer jwt-1" {
+				t.Errorf("authorization %q", got)
+			}
+			query := r.URL.Query()
+			if query.Get("timeframe") != "TIME_FRAME_M1" {
+				t.Errorf("timeframe %q", query.Get("timeframe"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"symbol": "SBER@MISX",
+				"bars": []map[string]any{
+					{"timestamp": "2026-12-13T11:59:00Z",
+						"open": map[string]string{"value": "100"}, "high": map[string]string{"value": "101"},
+						"low": map[string]string{"value": "99"}, "close": map[string]string{"value": "100.5"},
+						"volume": map[string]string{"value": "1000"}, "is_data_snapshot": false},
+					{"timestamp": "2026-12-13T12:00:00Z",
+						"open": map[string]string{"value": "1"}, "high": map[string]string{"value": "1"},
+						"low": map[string]string{"value": "1"}, "close": map[string]string{"value": "1"},
+						"volume": map[string]string{"value": "1"}, "is_data_snapshot": true},
+				},
+			})
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt.Add(-time.Minute),
+		To:         clockAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The snapshot bar of the forming minute is not history.
+	if len(candles) != 1 {
+		t.Fatalf("candles %d, want the one closed bar", len(candles))
+	}
+	if candles[0].Open != 100 || candles[0].Close != 100.5 || candles[0].Volume != 1000 {
+		t.Errorf("candle %+v", candles[0])
+	}
+	if sessions.Load() != 1 {
+		t.Errorf("sessions %d, want one per run", sessions.Load())
+	}
+
+	// A second call reuses the session: the API is charged once per run.
+	if _, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.Load() != 1 {
+		t.Errorf("sessions %d, want the cached session reused", sessions.Load())
+	}
+}
+
+func TestFinamReopensTheSessionOn401(t *testing.T) {
+	var sessions, bars atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			count := sessions.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-" + strconv.Itoa(int(count))})
+		case "/v1/instruments/SBER@MISX/bars":
+			if bars.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"code":16,"message":"Token is invalid or malformed"}`))
+				return
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer jwt-2" {
+				t.Errorf("authorization %q, want the refreshed session", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"symbol": "SBER@MISX", "bars": []any{}})
+		}
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
+	if _, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.Load() != 2 || bars.Load() != 2 {
+		t.Errorf("sessions %d bars %d, want one re-open and one repeat", sessions.Load(), bars.Load())
+	}
+}
+
+func TestFinamInstrumentsListsTheMoscowAssets(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt"})
+		case "/v1/assets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": []map[string]any{
+					{"ticker": "SBER", "mic": "MISX", "type": "stock"},
+					{"ticker": "OLD", "mic": "MISX", "type": "stock", "is_archived": true},
+					{"ticker": "AAPL", "mic": "XNAS", "type": "stock"},
+				},
+			})
+		}
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
+	instruments, err := client.Instruments(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instruments) != 1 || instruments[0].Symbol != "SBER" || instruments[0].Exchange != "MOEX" {
+		t.Fatalf("instruments %v, want the one live Moscow asset", instruments)
+	}
+	if instruments[0].ExternalMarket != "MISX" {
+		t.Errorf("market %q, want the MIC the API takes", instruments[0].ExternalMarket)
+	}
+}
+
+func TestFinamApiErrorCarriesTheMessage(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sessions" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt"})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":3,"message":"Символ должен быть в виде ticker@mic"}`))
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "SBER"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrRefused) || !strings.Contains(err.Error(), "ticker@mic") {
+		t.Fatalf("error %v, want the API message kept", err)
+	}
+}
+
+func TestFinamResolveRequiresTheMoscowMIC(t *testing.T) {
+	client := quoteload.NewFinam(nil, nil)
+	instrument, err := client.Resolve("sber@misx")
+	if err != nil || instrument.Symbol != "SBER" || instrument.Exchange != "MOEX" {
+		t.Fatalf("resolve %+v %v", instrument, err)
+	}
+	instrument, err = client.Resolve("SBER")
+	if err != nil || instrument.ExternalMarket != "MISX" {
+		t.Fatalf("bare ticker resolve %+v %v", instrument, err)
+	}
+	if _, err := client.Resolve("AAPL@XNAS"); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want a foreign MIC refused", err)
+	}
+	if _, err := client.Resolve("  "); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want an empty symbol refused", err)
+	}
+}
+
+func TestMissingEndpointIsAConfigurationError(t *testing.T) {
+	client := quoteload.NewBybit(fakeCredentials{endpoints: map[string]string{}, secrets: map[string]string{}, missing: map[string]bool{}}, nil)
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute, From: clockAt, To: clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrNotConfigured) {
+		t.Fatalf("error %v, want the missing endpoint named", err)
+	}
+}
+
+func TestFinamWithoutASecretIsAConfigurationError(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the client called the exchange without a credential")
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, ""), server.Client())
+	_, err := client.Instruments(t.Context())
+	if !errors.Is(err, quoteload.ErrNotConfigured) {
+		t.Fatalf("error %v, want the missing secret named", err)
+	}
+}
+
+func TestRetryAfterAcceptsBothHeaderForms(t *testing.T) {
+	quoteload.FastRetry(t)
+	// The client parses Retry-After as seconds or as an HTTP date; a malformed
+	// value falls back to the backoff. The behaviour is observable through a
+	// retry that succeeds, so this test checks the seconds form and the date form
+	// are both honoured without waiting the full delay.
+	for name, value := range map[string]string{
+		"seconds": "0",
+		"date":    time.Now().UTC().Add(-time.Minute).Format(http.TimeFormat),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Retry-After", value)
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"retCode": 0, "retMsg": "OK",
+					"result": map[string]any{"list": [][]string{}},
+				})
+			})
+			client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+			if _, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+				Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+				Timeframe:  quoteload.Minute, From: clockAt, To: clockAt,
+			}); err != nil {
+				t.Fatalf("error %v", err)
+			}
+			if calls.Load() != 2 {
+				t.Errorf("calls %d, want one retry", calls.Load())
+			}
+		})
+	}
+}
+
+func TestFortyTwoStatusIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("access too frequent"))
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute, From: clockAt, To: clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrStatus) {
+		t.Fatalf("error %v, want the refusal status", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls %d, want no retry of a 4xx", calls.Load())
+	}
+}
+
+func TestMalformedAnswerIsARefusal(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<html>not json</html>"))
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the malformed answer refused", err)
+	}
+}
+
+func TestEmptyAnswerIsARefusal(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the empty answer refused", err)
+	}
+}

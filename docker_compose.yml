@@ -72,6 +72,9 @@ services:
       DATABASE_URL: postgres://postgres:pass@postgres:5432/postgres
       REDIS_URL: redis://redis:6379/0
       DB_SCHEMA: backtestthis
+      # Ключ vault: им расшифровывается токен служебного подключения Finam.
+      # Bybit и Hyperliquid — публичные API, им ключ не нужен.
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
       MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped

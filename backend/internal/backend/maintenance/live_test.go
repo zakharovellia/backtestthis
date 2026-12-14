@@ -62,10 +62,18 @@ func newLiveEnv(t *testing.T) *liveEnv {
 // and the real PostgreSQL store, and stops it on cleanup.
 func (l *liveEnv) startExecutor(t *testing.T, workerID string, poll time.Duration) *maintenance.Executor {
 	t.Helper()
+	return l.startExecutorWith(t, workerID, poll, maintenance.NewRegistry(fakeQuoteLoaders()...))
+}
+
+// startExecutorWith runs the executor loop over a registry the caller built, so a
+// test can drive the real exchange loaders instead of the fakes.
+func (l *liveEnv) startExecutorWith(t *testing.T, workerID string, poll time.Duration,
+	registry *maintenance.Registry) *maintenance.Executor {
+	t.Helper()
 	executor := maintenance.NewExecutor(
 		scheduler.NewPgStore(l.pool),
 		scheduler.NewRedisSubscriber(l.rdb),
-		maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...),
+		registry,
 		maintenance.Config{
 			WorkerID:  workerID,
 			Poll:      poll,

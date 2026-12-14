@@ -17,7 +17,9 @@ import (
 	_ "time/tzdata" // the alpine runtime image ships no tz database
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
 	"github.com/zakharovellia/backtestthis/backend/internal/logging"
 	"github.com/zakharovellia/backtestthis/backend/internal/maintenanceconfig"
 	"github.com/zakharovellia/backtestthis/backend/internal/pg"
@@ -63,7 +65,34 @@ func run() error {
 	}
 	cancelPing()
 
-	registry := maintenance.NewRegistry(maintenance.NewStubQuoteLoaders()...)
+	// Each exchange loader owns its own pacing and retry policy: the run walks
+	// the instruments of the job and publishes the candles of every stored page,
+	// so a heavy backfill resumes from its checkpoint instead of restarting.
+	quoteStore := quoteload.NewPgStore(pool)
+	// The Finam token is a sealed connection secret, so opening it needs the
+	// same vault key the backend seals it with. Without the key the Finam job
+	// reports a configuration error; the public exchanges keep loading.
+	if cfg.SecretsKey != "" {
+		secretsVault, err := vault.NewFromBase64(cfg.SecretsKey)
+		if err != nil {
+			return err
+		}
+		quoteStore = quoteStore.WithSecrets(secretsVault)
+	}
+	registry := maintenance.NewRegistry(maintenance.NewQuoteHandlers(
+		maintenance.NamedLoader{
+			Code:   scheduler.QuoteFinam,
+			Loader: quoteload.NewLoader(quoteload.NewFinam(quoteStore, nil), quoteStore),
+		},
+		maintenance.NamedLoader{
+			Code:   scheduler.QuoteBybit,
+			Loader: quoteload.NewLoader(quoteload.NewBybit(quoteStore, nil), quoteStore),
+		},
+		maintenance.NamedLoader{
+			Code:   scheduler.QuoteHyperliquid,
+			Loader: quoteload.NewLoader(quoteload.NewHyperliquid(quoteStore, nil), quoteStore),
+		},
+	)...)
 	executor := maintenance.NewExecutor(
 		scheduler.NewPgStore(pool),
 		scheduler.NewRedisSubscriber(rdb),
