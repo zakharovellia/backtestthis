@@ -16,14 +16,14 @@ import (
 
 	_ "time/tzdata" // the alpine runtime image ships no tz database
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
 	"github.com/zakharovellia/backtestthis/backend/internal/logging"
-	"github.com/zakharovellia/backtestthis/backend/internal/maintenanceconfig"
 	"github.com/zakharovellia/backtestthis/backend/internal/pg"
 	"github.com/zakharovellia/backtestthis/backend/internal/redisx"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenance"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenanceconfig"
 )
 
 func main() {

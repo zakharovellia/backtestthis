@@ -49,6 +49,24 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: maintenance/go.mod
+          cache-dependency-path: |
+            maintenance/go.sum
+            backend/go.sum
+      - name: Формат, анализ, тесты
+        working-directory: maintenance
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -count=1 ./...
+
   dashboard:
     runs-on: ubuntu-latest
     timeout-minutes: 20

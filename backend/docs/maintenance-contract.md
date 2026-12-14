@@ -15,11 +15,11 @@
 | Сигнал пробуждения | `backend/internal/backend/scheduler/wake.go` | Redis stream, `Notifier` и `Subscriber` |
 | Параметры заданий котировок | `backend/internal/backend/scheduler/quotes.go` | `QuoteParams`, валидация, нормализация |
 | HTTP-слой | `backend/internal/backend/scheduler/handlers.go` | админские эндпоинты |
-| Исполнитель | `backend/internal/backend/maintenance/executor.go` | цикл `maintenance`, аренда, прогресс, вызов handler |
-| Handler-и котировок | `backend/internal/backend/maintenance/quotes.go` | `QuoteLoader`, `QuoteHandler`, порядок инструментов и чекпоинт прогона |
+| Исполнитель | `maintenance/internal/maintenance/executor.go` | цикл `maintenance`, аренда, прогресс, вызов handler |
+| Handler-и котировок | `maintenance/internal/maintenance/quotes.go` | `QuoteLoader`, `QuoteHandler`, порядок инструментов и чекпоинт прогона |
 | Загрузчики бирж | `backend/internal/backend/quoteload/` | клиенты Finam, Bybit, Hyperliquid, нарезка окон, пейсинг, upsert свечей |
-| Точка входа | `backend/cmd/maintenance/main.go` | контейнер |
-| Конфиг контейнера | `backend/internal/maintenanceconfig/` | переменные окружения |
+| Точка входа | `maintenance/cmd/maintenance/main.go` | контейнер |
+| Конфиг контейнера | `maintenance/internal/maintenanceconfig/` | переменные окружения |
 | Миграция | `sql/backend/003_maintenance.sql` | колонки исполнителя и индексы |
 
 ## Схема
@@ -193,7 +193,7 @@ type QuoteLoader interface {
 
 `NewQuoteHandler(code, loader)` оборачивает загрузчик в handler, `Type()`
 возвращает код задания, `NewQuoteHandlers(...)` собирает все три из одного
-списка. Регистрация — в `backend/cmd/maintenance/main.go`.
+списка. Регистрация — в `maintenance/cmd/maintenance/main.go`.
 
 Порядок работы прогона:
 
@@ -278,7 +278,7 @@ type QuoteLoader interface {
 
 ## Деплой
 
-- `backend/cmd/maintenance/Dockerfile` — статическая сборка, контекст — корень
+- `maintenance/cmd/maintenance/Dockerfile` — статическая сборка, контекст — корень
   репозитория, как у `backend` и `streamer`.
 - `docker_compose.yml` и `docker_compose.server.yml` — сервис `maintenance`,
   зависит от `migrate` (успешно завершён) и `redis` (healthy).

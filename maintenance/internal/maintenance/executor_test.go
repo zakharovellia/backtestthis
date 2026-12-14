@@ -10,8 +10,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenance"
 )
 
 // fakeStore is an in-memory scheduler.ExecutorStore with the concurrency of

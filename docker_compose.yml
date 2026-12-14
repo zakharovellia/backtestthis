@@ -62,7 +62,7 @@ services:
   maintenance:
     build:
       context: .
-      dockerfile: backend/cmd/maintenance/Dockerfile
+      dockerfile: maintenance/cmd/maintenance/Dockerfile
     depends_on:
       migrate:
         condition: service_completed_successfully

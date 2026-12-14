@@ -32,7 +32,7 @@ jobs:
           - name: streamer
             dockerfile: streamer/cmd/streamer/Dockerfile
           - name: maintenance
-            dockerfile: backend/cmd/maintenance/Dockerfile
+            dockerfile: maintenance/cmd/maintenance/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

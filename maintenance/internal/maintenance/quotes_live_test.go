@@ -12,9 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/maintenance"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/maintenance"
 )
 
 // TestLiveExecutorLoadsCandlesEndToEnd drives the whole production path: a due
