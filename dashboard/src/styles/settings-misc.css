@@ -918,3 +918,165 @@
     border-bottom: 0.5px solid var(--sep);
   }
 }
+
+/* ---------- background jobs: quote group, monitor, live progress ---------- */
+
+.job .badge.blue {
+  margin-left: 6px;
+  background: rgba(10, 132, 255, 0.16);
+  color: var(--blue-t);
+  font-weight: 600;
+}
+
+.job.is-quote .job-ico {
+  background: rgba(10, 132, 255, 0.16);
+  color: var(--blue-t);
+}
+
+.job-meta em.badge {
+  margin-left: 6px;
+  font-style: normal;
+  vertical-align: -1px;
+}
+
+.job-forbidden {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(255, 69, 58, 0.08);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 69, 58, 0.28);
+}
+
+.job-forbidden .job-ico {
+  background: rgba(255, 69, 58, 0.16);
+  color: var(--red-t);
+}
+
+.job-forbidden b {
+  display: block;
+  font-weight: 600;
+}
+
+.job-forbidden small {
+  display: block;
+  color: var(--label-3);
+  font-size: 11.5px;
+  margin-top: 2px;
+  max-width: 62ch;
+  line-height: 1.45;
+}
+
+.job-monitor-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 8px;
+}
+
+.job-monitor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--label-2);
+}
+
+.job-monitor-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--label-3);
+}
+
+.job-monitor-filter .select {
+  height: 24px;
+  font-size: 11.5px;
+}
+
+.job-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-run {
+  border-radius: 9px;
+  padding: 9px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  box-shadow: inset 0 0 0 0.5px var(--sep);
+}
+
+.job-run.is-active {
+  box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.42);
+  background: rgba(10, 132, 255, 0.07);
+}
+
+.job-run-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-run-when {
+  color: var(--label-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.job-run-progress {
+  margin-top: 8px;
+}
+
+.job-run-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.job-run-error {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 69, 58, 0.1);
+  color: var(--red-t);
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.job-run-error b {
+  font-weight: 600;
+}
+
+.job-run-error small {
+  display: block;
+  color: var(--label-3);
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+
+.job-run-result {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--label-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.job-run-result b {
+  font-weight: 500;
+  color: var(--label-3);
+}
+
+@media (max-width: 700px) {
+  .job-run-when {
+    display: none;
+  }
+}

@@ -4,24 +4,23 @@ import { fetchProviderSettings } from '@/api/providers'
 import {
   createJob,
   deleteJob,
-  fetchJobRuns,
   fetchJobTypes,
   fetchJobs,
   runJobNow,
+  setJobEnabled,
   updateJob,
   type Job,
   type JobMisfirePolicy,
   type JobOverlapPolicy,
-  type JobRun,
-  type JobRunStatus,
   type JobType,
 } from '@/api/scheduler'
 import { useAuth } from '@/auth/AuthContext'
 import { confirmDialog } from '@/components/ConfirmHost'
-import { ClockIcon, TrashIcon } from '@/components/Icons'
+import { ClockIcon, ShieldIcon, TrashIcon } from '@/components/Icons'
+import { JobMonitor } from '@/components/settings/JobMonitor'
 import { toast } from '@/components/ToastHost'
 import { useI18n } from '@/i18n/I18nContext'
-import type { TranslationKey } from '@/i18n/translations'
+import { isQuoteJob, quoteProviderOf, runStatusBadge, runStatusKey } from '@/settings/jobRuns'
 import {
   DAYS_ORDER,
   TIMEZONES,
@@ -30,7 +29,6 @@ import {
   commitDepthDays,
   draftFromJob,
   draftParams,
-  instantInZone,
   intervalLabel,
   intervalOptions,
   lastRunText,
@@ -55,16 +53,17 @@ interface ProviderOption {
   name: string
 }
 
-const RUNS_LIMIT = 10
-
-function statusBadge(status: JobRunStatus): string {
-  if (status === 'success') return 'badge long'
-  if (status === 'error' || status === 'timeout') return 'badge short'
-  return 'badge gray'
+/**
+ * Background quote-load jobs are the ones an admin watches for data
+ * freshness: they run in the maintenance container for minutes at a time and
+ * report live progress. Everything else stays in the ordinary job list.
+ */
+function quoteJobsOf(jobs: readonly Job[]): Job[] {
+  return jobs.filter(isQuoteJob)
 }
 
-function statusText(status: JobRunStatus, t: Translate): string {
-  return t(`set.sch.st.${status}` as TranslationKey)
+function otherJobsOf(jobs: readonly Job[]): Job[] {
+  return jobs.filter((job) => !isQuoteJob(job))
 }
 
 function Seg<T extends string>({
@@ -95,11 +94,31 @@ function Seg<T extends string>({
   )
 }
 
+function ForbiddenNotice() {
+  const { t } = useI18n()
+  return (
+    <div className="schedule-section">
+      <div className="job-forbidden" role="alert">
+        <span className="job-ico">
+          <ShieldIcon size={16} />
+        </span>
+        <div>
+          <b>{t('set.sch.forbiddenTitle')}</b>
+          <small>{t('set.sch.forbidden')}</small>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function ScheduleSection() {
   const { t, locale } = useI18n()
   const tr = t as Translate
   const { user } = useAuth()
-  const canManage = isAdminUser(user)
+  // Background jobs mutate server state and the API answers 403 to a
+  // non-admin, so the section never even loads for one: the navigation entry
+  // is hidden too, and reaching this view any other way shows the notice.
+  const admin = isAdminUser(user)
 
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [systemJobs, setSystemJobs] = useState<Job[]>([])
@@ -108,10 +127,11 @@ export function ScheduleSection() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [form, setForm] = useState<JobDraft | null>(null)
   const [busy, setBusy] = useState(false)
-  const [runsOpen, setRunsOpen] = useState<Record<string, boolean>>({})
-  const [runs, setRuns] = useState<Record<string, JobRun[]>>({})
+  const [monitorOpen, setMonitorOpen] = useState<Record<string, boolean>>({})
+  const [monitorVersion, setMonitorVersion] = useState<Record<string, number>>({})
 
   const load = useCallback(async () => {
+    if (!admin) return
     setLoadError(null)
     try {
       const [response, jobTypes, providerSettings] = await Promise.all([
@@ -132,7 +152,7 @@ export function ScheduleSection() {
       setSystemJobs([])
       setLoadError(apiErrorMessage(error))
     }
-  }, [])
+  }, [admin])
 
   useEffect(() => {
     void load()
@@ -207,39 +227,26 @@ export function ScheduleSection() {
     setSystemJobs((previous) => merge(previous))
   }
 
-  const loadRuns = useCallback(async (jobId: string) => {
-    try {
-      const history = await fetchJobRuns(jobId, RUNS_LIMIT)
-      setRuns((previous) => ({ ...previous, [jobId]: history }))
-    } catch (error) {
-      toast({ type: 'error', title: tr('set.sch.loadFail'), sub: apiErrorMessage(error) })
-    }
-  }, [tr])
-
-  const toggleRuns = (jobId: string) => {
-    setRunsOpen((previous) => {
-      const next = { ...previous, [jobId]: !previous[jobId] }
-      if (next[jobId]) void loadRuns(jobId)
-      return next
-    })
+  const toggleMonitor = (jobId: string) => {
+    setMonitorOpen((previous) => ({ ...previous, [jobId]: !previous[jobId] }))
+    setMonitorVersion((previous) => ({ ...previous, [jobId]: (previous[jobId] ?? 0) + 1 }))
   }
 
-  const refreshJob = async (jobId: string) => {
-    await load()
-    if (runsOpen[jobId]) await loadRuns(jobId)
-  }
+  const bumpMonitor = (jobId: string) =>
+    setMonitorVersion((previous) => ({ ...previous, [jobId]: (previous[jobId] ?? 0) + 1 }))
 
+  /**
+   * Pause/resume goes through SetJobEnabled rather than an UpdateJob patch:
+   * the server recomputes next_run_at from now on resume, so a long pause does
+   * not fire every missed slot at once, and it wakes the executor.
+   */
   const handleToggle = async (job: Job) => {
-    if (busy || !canManage) return
+    if (busy) return
     setBusy(true)
     try {
-      const saved = await updateJob({
-        id: job.id,
-        updated_at: job.updatedAt ?? new Date().toISOString(),
-        allow_system: job.isSystem || undefined,
-        enabled: !job.enabled,
-      })
+      const saved = await setJobEnabled(job.id, !job.enabled)
       replaceJob(saved)
+      bumpMonitor(job.id)
     } catch (error) {
       toast({ type: 'error', title: tr('set.sch.updateFail'), sub: apiErrorMessage(error) })
     } finally {
@@ -248,12 +255,18 @@ export function ScheduleSection() {
   }
 
   const handleRunNow = async (job: Job) => {
-    if (busy || !canManage) return
+    if (busy) return
     setBusy(true)
     try {
-      await runJobNow(job.id)
-      toast({ type: 'info', title: tr('set.sch.queue'), sub: job.name })
-      await refreshJob(job.id)
+      const started = await runJobNow(job.id)
+      toast({
+        type: 'info',
+        title: tr('set.sch.queue'),
+        sub: `${job.name} · ${tr(runStatusKey(started.status))}`,
+      })
+      await load()
+      setMonitorOpen((previous) => ({ ...previous, [job.id]: true }))
+      bumpMonitor(job.id)
     } catch (error) {
       toast({ type: 'error', title: tr('set.sch.updateFail'), sub: apiErrorMessage(error) })
     } finally {
@@ -262,7 +275,7 @@ export function ScheduleSection() {
   }
 
   const handleDelete = async (job: Job) => {
-    if (busy || !canManage) return
+    if (busy) return
     const confirmed = await confirmDialog({
       title: tr('set.sch.confirm.title'),
       message: job.isSystem
@@ -279,7 +292,7 @@ export function ScheduleSection() {
       await deleteJob(job.id)
       setJobs((previous) => (previous ? previous.filter((item) => item.id !== job.id) : previous))
       setSystemJobs((previous) => previous.filter((item) => item.id !== job.id))
-      setRunsOpen((previous) => {
+      setMonitorOpen((previous) => {
         const next = { ...previous }
         delete next[job.id]
         return next
@@ -292,7 +305,7 @@ export function ScheduleSection() {
   }
 
   const submitForm = async () => {
-    if (!form || busy || !canManage) return
+    if (!form || busy) return
     const type = typeOf(types, form.jobType)
     const schedule = schedulePayload(form)
     if (form.kind === 'once' && !schedule.run_at) {
@@ -320,6 +333,7 @@ export function ScheduleSection() {
           ...body,
         })
         replaceJob(saved)
+        bumpMonitor(job.id)
         toast({ type: 'success', title: tr('set.sch.updated'), sub: saved.name })
       } else {
         const saved = await createJob(body)
@@ -345,6 +359,8 @@ export function ScheduleSection() {
       })),
     [locale],
   )
+
+  if (!admin) return <ForbiddenNotice />
 
   if (loadError) {
     return (
@@ -473,6 +489,9 @@ export function ScheduleSection() {
             placeholder={tr('set.sch.f.paramList')}
             onChange={(event) => patchParam(field.key, splitList(event.target.value))}
           />
+          {field.key === 'symbols' ? (
+            <small className="g-note">{tr('set.sch.f.symbolsHint')}</small>
+          ) : null}
         </div>
       )
     }
@@ -504,23 +523,145 @@ export function ScheduleSection() {
     )
   }
 
+  const renderJob = (job: Job) => {
+    const type = typeOf(types, job.jobType)
+    const description = job.description || type?.description || ''
+    const quote = isQuoteJob(job)
+    const lastRun = job.lastRun
+    return (
+      <div className={`job${job.enabled ? '' : ' off'}${quote ? ' is-quote' : ''}`} key={job.id}>
+        <div className="job-top">
+          <div className="job-ico">
+            <ClockIcon size={16} />
+          </div>
+          <div className="t">
+            <b>
+              {job.name}
+              {job.isSystem ? (
+                <span className="badge gray">{tr('set.sch.system')}</span>
+              ) : null}
+              {quote ? (
+                <span className="badge blue">
+                  {tr('set.sch.quoteBadge', {
+                    provider: providerName(quoteProviderOf(job.jobType) ?? ''),
+                  })}
+                </span>
+              ) : null}
+              {job.enabled ? null : (
+                <span className="badge gray">{tr('set.sch.paused')}</span>
+              )}
+            </b>
+            <small title={description}>
+              {typeTitle(job.jobType)}
+              {description ? ` · ${description}` : ''}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="btn sm"
+            title={tr('set.sch.run')}
+            disabled={busy}
+            onClick={() => void handleRunNow(job)}
+          >
+            {tr('set.sch.run')}
+          </button>
+          {canManageJob(job) ? (
+            <button
+              type="button"
+              className="btn sm plain"
+              title={tr('set.sch.edit')}
+              disabled={busy}
+              onClick={() => startEdit(job)}
+            >
+              {tr('set.sch.edit')}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={`btn sm plain${monitorOpen[job.id] ? ' tinted' : ''}`}
+            aria-pressed={Boolean(monitorOpen[job.id])}
+            title={tr('set.sch.runs')}
+            onClick={() => toggleMonitor(job.id)}
+          >
+            {tr('set.sch.runs')}
+          </button>
+          {canManageJob(job) ? (
+            <button
+              type="button"
+              className="btn sm plain icon"
+              title={tr('set.sch.del')}
+              aria-label={tr('set.sch.del')}
+              disabled={busy}
+              onClick={() => void handleDelete(job)}
+            >
+              <TrashIcon size={14} />
+            </button>
+          ) : null}
+          <label className="switch sm">
+            <input
+              type="checkbox"
+              checked={job.enabled}
+              aria-label={`${tr('set.sch.f.enabled')}: ${job.name}`}
+              disabled={busy}
+              onChange={() => void handleToggle(job)}
+            />
+            <span />
+          </label>
+        </div>
+
+        <div className="job-meta">
+          <span>
+            {scheduleText(job, tr, locale)} · {paramsSummary(job, type, providerName, tr)}
+          </span>
+          <span data-next>
+            <ClockIcon size={13} />
+            {nextRunText(job, tr, locale)}
+          </span>
+          <span title={lastRun ? runDetail(lastRun) : undefined}>
+            {tr('set.sch.last', {
+              when: lastRunText(lastRun, tr, locale, job.timezone),
+            })}
+            {lastRun ? (
+              <>
+                {' '}
+                <em className={runStatusBadge(lastRun.status)}>
+                  {tr(runStatusKey(lastRun.status))}
+                </em>
+              </>
+            ) : null}
+          </span>
+        </div>
+
+        {monitorOpen[job.id] ? (
+          <JobMonitor
+            job={job}
+            canManage={admin}
+            version={monitorVersion[job.id] ?? 0}
+            onChanged={() => void load()}
+          />
+        ) : null}
+      </div>
+    )
+  }
+
+  const allJobs = [...jobs, ...systemJobs]
+  const quoteJobs = quoteJobsOf(allJobs)
+  const otherJobs = otherJobsOf(allJobs)
+
   return (
     <div className="schedule-section">
       <p className="set-desc">{tr('set.sch.hint')}</p>
-      {canManage ? null : <p className="g-note">{tr('set.sch.adminOnly')}</p>}
 
       <div className="g-title">
         <span>{tr('set.sch.title')}</span>
-        {canManage ? (
-          <button
-            type="button"
-            className="btn sm tinted"
-            disabled={busy || types.length === 0}
-            onClick={() => setForm(newDraft(types))}
-          >
-            {tr('set.sch.add')}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className="btn sm tinted"
+          disabled={busy || types.length === 0}
+          onClick={() => setForm(newDraft(types))}
+        >
+          {tr('set.sch.add')}
+        </button>
       </div>
 
       {form ? (
@@ -774,153 +915,31 @@ export function ScheduleSection() {
         </div>
       ) : null}
 
-      <div className="group jobs-group">
-        {jobs.length === 0 && systemJobs.length === 0 ? (
+      {allJobs.length === 0 ? (
+        <div className="group">
           <div className="row">
             <div className="t faint">{tr('set.sch.empty')}</div>
           </div>
-        ) : null}
-        {[...jobs, ...systemJobs].map((job) => {
-          const history = runs[job.id] ?? []
-          const type = typeOf(types, job.jobType)
-          const description = job.description || type?.description || ''
-          return (
-            <div className={`job${job.enabled ? '' : ' off'}`} key={job.id}>
-              <div className="job-top">
-                <div className="job-ico">
-                  <ClockIcon size={16} />
-                </div>
-                <div className="t">
-                  <b>
-                    {job.name}
-                    {job.isSystem ? (
-                      <span className="badge gray">{tr('set.sch.system')}</span>
-                    ) : null}
-                  </b>
-                  <small title={description}>
-                    {typeTitle(job.jobType)}
-                    {description ? ` · ${description}` : ''}
-                  </small>
-                </div>
-                {canManage ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      title={tr('set.sch.run')}
-                      disabled={busy}
-                      onClick={() => void handleRunNow(job)}
-                    >
-                      {tr('set.sch.run')}
-                    </button>
-                    {canManageJob(job) ? (
-                      <button
-                        type="button"
-                        className="btn sm plain"
-                        title={tr('set.sch.edit')}
-                        disabled={busy}
-                        onClick={() => startEdit(job)}
-                      >
-                        {tr('set.sch.edit')}
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
-                <button
-                  type="button"
-                  className={`btn sm plain${runsOpen[job.id] ? ' tinted' : ''}`}
-                  aria-pressed={Boolean(runsOpen[job.id])}
-                  onClick={() => toggleRuns(job.id)}
-                >
-                  {tr('set.sch.runs')}
-                </button>
-                {canManage && canManageJob(job) ? (
-                  <button
-                    type="button"
-                    className="btn sm plain icon"
-                    title={tr('set.sch.del')}
-                    aria-label={tr('set.sch.del')}
-                    disabled={busy}
-                    onClick={() => void handleDelete(job)}
-                  >
-                    <TrashIcon size={14} />
-                  </button>
-                ) : null}
-                {canManage ? (
-                  <label className="switch sm">
-                    <input
-                      type="checkbox"
-                      checked={job.enabled}
-                      aria-label={job.name}
-                      disabled={busy}
-                      onChange={() => void handleToggle(job)}
-                    />
-                    <span />
-                  </label>
-                ) : null}
-              </div>
+        </div>
+      ) : null}
 
-              <div className="job-meta">
-                <span>
-                  {scheduleText(job, tr, locale)} · {paramsSummary(job, type, providerName, tr)}
-                </span>
-                <span data-next>
-                  <ClockIcon size={13} />
-                  {nextRunText(job, tr, locale)}
-                </span>
-                <span title={job.lastRun ? runDetail(job.lastRun) : undefined}>
-                  {tr('set.sch.last', {
-                    when: lastRunText(job.lastRun, tr, locale, job.timezone),
-                  })}
-                </span>
-              </div>
+      {quoteJobs.length > 0 ? (
+        <>
+          <div className="g-title">
+            <span>{tr('set.sch.quoteGroup')}</span>
+          </div>
+          <div className="group jobs-group">{quoteJobs.map(renderJob)}</div>
+        </>
+      ) : null}
 
-              {runsOpen[job.id] ? (
-                <div className="job-runs">
-                  {history.length === 0 ? (
-                    <div className="faint">{tr('set.sch.runs.empty')}</div>
-                  ) : (
-                    <div className="tbl-wrap">
-                      <table className="tbl">
-                        <thead>
-                          <tr>
-                            <th>{tr('set.sch.col.time')}</th>
-                            <th>{tr('set.sch.col.trigger')}</th>
-                            <th>{tr('set.sch.col.status')}</th>
-                            <th>{tr('set.sch.col.detail')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {history.map((run) => (
-                            <tr key={run.id}>
-                              <td className="faint">
-                                {instantInZone(run.createdAt ?? run.startedAt, locale, job.timezone)}
-                              </td>
-                              <td className="faint">
-                                {tr(
-                                  run.trigger === 'manual'
-                                    ? 'set.sch.trigger.manual'
-                                    : 'set.sch.trigger.schedule',
-                                )}
-                              </td>
-                              <td>
-                                <span className={statusBadge(run.status)}>
-                                  {statusText(run.status, tr)}
-                                </span>
-                              </td>
-                              <td title={runDetail(run)}>{runDetail(run)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              ) : null}
-            </div>
-          )
-        })}
-      </div>
+      {otherJobs.length > 0 ? (
+        <>
+          <div className="g-title">
+            <span>{tr('set.sch.otherGroup')}</span>
+          </div>
+          <div className="group jobs-group">{otherJobs.map(renderJob)}</div>
+        </>
+      ) : null}
     </div>
   )
 }

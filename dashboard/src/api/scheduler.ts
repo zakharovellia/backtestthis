@@ -31,6 +31,8 @@ export interface JobType {
   readonly minIntervalSeconds: number
   readonly timeoutSeconds: number
   readonly maxAttempts: number
+  /** Executed by the maintenance container rather than an HTTP-side worker. */
+  readonly maintenance: boolean
 }
 
 export interface Job {
@@ -59,6 +61,22 @@ export interface Job {
   readonly updatedAt: string | null
 }
 
+/** Live counters the executor writes while a quote load runs. */
+export interface RunProgress {
+  readonly totalInstruments: number
+  readonly processedInstruments: number
+  readonly candlesLoaded: number
+  readonly currentSymbol: string
+  readonly message: string
+}
+
+/** Structured failure written beside the single-line error. */
+export interface RunErrorDetails {
+  readonly code: string
+  readonly jobType: string
+  readonly message: string
+}
+
 export interface JobRun {
   readonly id: string
   readonly jobId: string
@@ -69,7 +87,13 @@ export interface JobRun {
   readonly startedAt: string | null
   readonly finishedAt: string | null
   readonly error: string | null
+  readonly errorDetails: RunErrorDetails
   readonly result: Readonly<Record<string, unknown>>
+  readonly progress: RunProgress
+  readonly checkpoint: Readonly<Record<string, unknown>>
+  readonly workerId: string | null
+  readonly heartbeatAt: string | null
+  readonly leaseUntil: string | null
   readonly createdAt: string | null
 }
 
@@ -112,6 +136,13 @@ export interface RunNowResult {
   readonly status: JobRunStatus
 }
 
+export interface JobRunsQuery {
+  readonly jobId: string
+  readonly status?: JobRunStatus
+  readonly limit?: number
+  readonly offset?: number
+}
+
 export interface JobsResponse {
   readonly jobs: readonly Job[]
   readonly systemJobs: readonly Job[]
@@ -133,6 +164,11 @@ function flag(value: unknown, fallback: boolean): boolean {
 
 function amount(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function count(value: unknown): number {
+  const parsed = amount(value)
+  return parsed === null ? 0 : Math.max(0, Math.trunc(parsed))
 }
 
 function int(value: unknown, fallback: number): number {
@@ -191,6 +227,7 @@ function parseJobType(raw: unknown): JobType | null {
     minIntervalSeconds: int(raw.min_interval_seconds, 0),
     timeoutSeconds: int(raw.timeout_seconds, 0),
     maxAttempts: int(raw.max_attempts, 1),
+    maintenance: flag(raw.maintenance, false),
   }
 }
 
@@ -259,6 +296,36 @@ export function normalizeJobs(raw: unknown): JobsResponse {
   }
 }
 
+const EMPTY_PROGRESS: RunProgress = {
+  totalInstruments: 0,
+  processedInstruments: 0,
+  candlesLoaded: 0,
+  currentSymbol: '',
+  message: '',
+}
+
+export function normalizeProgress(raw: unknown): RunProgress {
+  if (!isRecord(raw)) return EMPTY_PROGRESS
+  return {
+    totalInstruments: count(raw.total_instruments),
+    processedInstruments: count(raw.processed_instruments),
+    candlesLoaded: count(raw.candles_loaded),
+    currentSymbol: text(raw.current_symbol) ?? '',
+    message: text(raw.message) ?? '',
+  }
+}
+
+const EMPTY_ERROR_DETAILS: RunErrorDetails = { code: '', jobType: '', message: '' }
+
+export function normalizeErrorDetails(raw: unknown): RunErrorDetails {
+  if (!isRecord(raw)) return EMPTY_ERROR_DETAILS
+  return {
+    code: text(raw.code) ?? '',
+    jobType: text(raw.job_type) ?? '',
+    message: text(raw.message) ?? '',
+  }
+}
+
 function parseJobRun(raw: unknown): JobRun | null {
   if (!isRecord(raw)) return null
   const id = text(raw.id)
@@ -274,9 +341,19 @@ function parseJobRun(raw: unknown): JobRun | null {
     startedAt: text(raw.started_at),
     finishedAt: text(raw.finished_at),
     error: text(raw.error),
+    errorDetails: normalizeErrorDetails(raw.error_details),
     result: plainObject(raw.result),
+    progress: normalizeProgress(raw.progress),
+    checkpoint: plainObject(raw.checkpoint),
+    workerId: text(raw.worker_id),
+    heartbeatAt: text(raw.heartbeat_at),
+    leaseUntil: text(raw.lease_until),
     createdAt: text(raw.created_at),
   }
+}
+
+export function normalizeJobRun(raw: unknown): JobRun | null {
+  return parseJobRun(raw)
 }
 
 export function normalizeJobRuns(raw: unknown): JobRun[] {
@@ -317,6 +394,14 @@ export async function deleteJob(id: string): Promise<void> {
   await apiClient.post('/api/DeleteJob', { id })
 }
 
+/** Pause or resume a job. The server recomputes next_run_at when resuming. */
+export async function setJobEnabled(id: string, enabled: boolean): Promise<Job> {
+  const { data } = await apiClient.post<unknown>('/api/SetJobEnabled', { id, enabled })
+  const job = normalizeJob(data)
+  if (!job) throw new Error('SetJobEnabled returned an unexpected body')
+  return job
+}
+
 export async function runJobNow(id: string): Promise<RunNowResult> {
   const { data } = await apiClient.post<unknown>('/api/RunJobNow', { id })
   if (!isRecord(data) || typeof data.run_id !== 'string') {
@@ -329,9 +414,27 @@ export async function runJobNow(id: string): Promise<RunNowResult> {
   }
 }
 
-export async function fetchJobRuns(jobId: string, limit: number): Promise<JobRun[]> {
-  const { data } = await apiClient.get<unknown>('/api/FetchJobRuns', {
-    params: { job_id: jobId, limit },
-  })
+/** Cancel a pending or running run; the server answers the cancelled run. */
+export async function cancelJobRun(runId: string): Promise<JobRun> {
+  const { data } = await apiClient.post<unknown>('/api/CancelJobRun', { id: runId })
+  const run = parseJobRun(data)
+  if (!run) throw new Error('CancelJobRun returned an unexpected body')
+  return run
+}
+
+/** One run with its live progress, checkpoint, lease and error details. */
+export async function fetchRun(runId: string): Promise<JobRun> {
+  const { data } = await apiClient.get<unknown>('/api/FetchRun', { params: { id: runId } })
+  const run = parseJobRun(data)
+  if (!run) throw new Error('FetchRun returned an unexpected body')
+  return run
+}
+
+export async function fetchJobRuns(query: JobRunsQuery): Promise<JobRun[]> {
+  const params: Record<string, string | number> = { job_id: query.jobId }
+  if (query.status) params.status = query.status
+  if (query.limit !== undefined) params.limit = query.limit
+  if (query.offset !== undefined) params.offset = query.offset
+  const { data } = await apiClient.get<unknown>('/api/FetchJobRuns', { params })
   return normalizeJobRuns(data)
 }
