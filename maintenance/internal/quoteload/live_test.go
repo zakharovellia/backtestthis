@@ -10,15 +10,15 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // The live smoke tests hit the exchanges' public endpoints. They are opt-in: a
 // normal test run must not depend on the network, so the tests skip unless
 // QUOTE_SMOKE=1. Run them with
 //
-//	QUOTE_SMOKE=1 go test -count=1 -run TestLive -v ./internal/backend/quoteload/
+//	QUOTE_SMOKE=1 go test -count=1 -run TestLive -v ./internal/quoteload/
 //
 // mustResolve maps a job symbol onto its catalog identity.
 func mustResolve[T interface {

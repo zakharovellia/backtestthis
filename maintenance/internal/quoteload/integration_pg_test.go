@@ -8,8 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // pgSource is a source backed by the real PostgreSQL store's catalog: the

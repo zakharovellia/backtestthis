@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // fakeCredentials resolves a fixed endpoint and secret per provider.

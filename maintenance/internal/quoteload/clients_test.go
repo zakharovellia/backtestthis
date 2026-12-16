@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // clockAt is the instant the client tests answer "now" with.

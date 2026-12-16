@@ -1,5 +1,5 @@
 // The module path carries the backend prefix so this module can import the
-// backend's internal packages it shares with the API (scheduler, quoteload,
+// backend's internal packages it shares with the API (scheduler,
 // vault, logging, pg, redisx). Go allows an internal import only from a path
 // under the parent of internal. The replace points at the sibling module in
 // the same repository.

@@ -17,7 +17,7 @@
 | HTTP-слой | `backend/internal/backend/scheduler/handlers.go` | админские эндпоинты |
 | Исполнитель | `maintenance/internal/maintenance/executor.go` | цикл `maintenance`, аренда, прогресс, вызов handler |
 | Handler-и котировок | `maintenance/internal/maintenance/quotes.go` | `QuoteLoader`, `QuoteHandler`, порядок инструментов и чекпоинт прогона |
-| Загрузчики бирж | `backend/internal/backend/quoteload/` | клиенты Finam, Bybit, Hyperliquid, нарезка окон, пейсинг, upsert свечей |
+| Загрузчики бирж | `maintenance/internal/quoteload/` | клиенты Finam, Bybit, Hyperliquid, нарезка окон, пейсинг, upsert свечей |
 | Точка входа | `maintenance/cmd/maintenance/main.go` | контейнер |
 | Конфиг контейнера | `maintenance/internal/maintenanceconfig/` | переменные окружения |
 | Миграция | `sql/backend/003_maintenance.sql` | колонки исполнителя и индексы |
@@ -179,7 +179,7 @@ Stream, а не pub/sub: сигнал, опубликованный во вре�
 
 ## Загрузчики котировок
 
-Полная загрузка живёт в `backend/internal/backend/quoteload/` и не меняет
+Полная загрузка живёт в `maintenance/internal/quoteload/` и не меняет
 исполнитель. Handler оставляет за собой порядок инструментов и чекпоинт прогона:
 
 ```go

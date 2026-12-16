@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // QuoteLoader loads candles for one provider. The exchange clients, the window

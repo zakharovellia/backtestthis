@@ -10,8 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/quoteload"
 	vaultpkg "github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
+	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
 
 // newPgStore connects to TEST_DATABASE_URL with the backend's search_path and
