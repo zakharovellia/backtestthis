@@ -91,7 +91,6 @@ func TestComputeNextRunCron(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 03:00:00 Moscow time is 00:00:00 UTC on the same day.
 	want := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	if !next.Equal(want) {
 		t.Errorf("next %s, want %s", next, want)

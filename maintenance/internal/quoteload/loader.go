@@ -190,8 +190,6 @@ func missingRanges(bounds Bounds, floor, ceiling time.Time, bounded bool,
 	}
 	ranges := []span{}
 	if head := bounds.Newest.Add(step); !head.After(headTop) {
-		// The head's floor is a stored candle boundary, so the walk always
-		// reaches it even across empty pages.
 		ranges = append(ranges, span{from: head, to: headTop, bounded: true})
 	}
 	if bounded && !bounds.Oldest.After(floor) {
@@ -251,10 +249,6 @@ func (l *Loader) walk(ctx context.Context, instrument Instrument, tf Timeframe, 
 			}
 		}
 		if stored > 0 {
-			// The page is stored before it is reported: a crash between the two
-			// rereads the page, and the upsert overwrites it instead of
-			// duplicating it. The published cursor is the end of the next
-			// window, one step below this page's oldest candle.
 			reached = from.Add(-step).UnixMilli()
 			if !report.Report(stored, instrument.Symbol, &Cursor{Timeframe: tf, To: reached}) {
 				return false, reached, ErrCancelled
@@ -297,7 +291,6 @@ func (l *Loader) floor(params scheduler.QuoteParams, spec IntervalSpec, step tim
 		}
 		candles = int(spec.Depth / step)
 	} else if published := int(spec.Depth / step); published > 0 && candles > published {
-		// Days mode never asks deeper than the exchange serves.
 		candles = published
 	}
 	if candles < 1 {

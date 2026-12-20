@@ -110,7 +110,6 @@ func TestPgEnqueueDueRunsIsIdempotent(t *testing.T) {
 		t.Error("scheduled run has no scheduled_for")
 	}
 
-	// A second sweep must not enqueue the same slot again.
 	if _, err := store.EnqueueDueRuns(ctx, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -120,8 +119,6 @@ func TestPgEnqueueDueRunsIsIdempotent(t *testing.T) {
 		t.Errorf("second sweep enqueued again: runs %d, want 1", total)
 	}
 
-	// The slot advance leaves next_run_at in the future, so the job is no
-	// longer due.
 	refreshed, err := store.GetJob(ctx, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -461,13 +458,11 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
-	// The dead executor saved a checkpoint before it died.
 	if ok, err := store.SaveProgress(ctx, run.ID, "dead", time.Minute, scheduler.ProgressUpdate{
 		Progress: json.RawMessage(`{"processed_instruments":2}`), Checkpoint: json.RawMessage(`{"processed":2,"candles":40}`),
 	}); err != nil || !ok {
 		t.Fatalf("seed checkpoint ok=%v err=%v", ok, err)
 	}
-	// Age the lease past expiry: the container that claimed it is gone.
 	if _, err := pool.Exec(ctx,
 		`UPDATE job_runs SET lease_until = now() - interval '1 minute', heartbeat_at = now() - interval '1 minute'
 		 WHERE id = $1::uuid`, run.ID.String()); err != nil {
@@ -492,7 +487,6 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 		t.Errorf("attempt %d, want 2", recovered.Attempt)
 	}
 
-	// The checkpoint survives recovery, so the rerun resumes.
 	claimed, ok, err := store.ClaimNextRun(ctx, "healthy", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("reclaim ok=%v err=%v", ok, err)
@@ -554,8 +548,6 @@ func TestPgDuplicateWakeUpsConverge(t *testing.T) {
 	ctx := t.Context()
 	job := seedDueJob(t, store, "duplicate-signal", scheduler.QuoteBybit)
 
-	// Six reconciliations of the same due job, as a burst of duplicate
-	// wake-up signals would cause, enqueue exactly one run.
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
@@ -596,8 +588,6 @@ func assertJSONEqual(t *testing.T, what string, got, want json.RawMessage) {
 func TestPgMisfireSkipDropsAWindowMissedByMoreThanOneSlot(t *testing.T) {
 	store, pool := newPgExecutorStore(t)
 	ctx := t.Context()
-	// An hourly job last due yesterday: with skip, the whole missed window is
-	// dropped and nothing runs.
 	seconds := 3600
 	missed := time.Now().UTC().Add(-24 * time.Hour)
 	skipJob, err := store.InsertJob(ctx, scheduler.Job{
@@ -630,7 +620,6 @@ func TestPgMisfireSkipDropsAWindowMissedByMoreThanOneSlot(t *testing.T) {
 		t.Errorf("next_run_at %v, want the future", refreshed.NextRunAt)
 	}
 
-	// The same gap with run_once fires exactly one catch-up run.
 	missedRunOnce := time.Now().UTC().Add(-24 * time.Hour)
 	runOnceJob, err := store.InsertJob(ctx, scheduler.Job{
 		Name: "hourly-run-once", JobType: scheduler.QuoteFinam, Enabled: true,
@@ -641,7 +630,6 @@ func TestPgMisfireSkipDropsAWindowMissedByMoreThanOneSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Forget the skip job so the sweep only sees the run_once one.
 	if _, err := pool.Exec(ctx, `UPDATE scheduled_jobs SET enabled = false WHERE id = $1::uuid`, skipJob.ID.String()); err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +739,6 @@ func TestPgEnqueueDueRunsKeepsOnceJobWhileActiveRun(t *testing.T) {
 		t.Errorf("job enabled=%v next_run_at=%v, want the slot kept for a later sweep", refreshed.Enabled, refreshed.NextRunAt)
 	}
 
-	// Once the active run ends, the kept slot fires on the next sweep.
 	if _, err := pool.Exec(ctx,
 		`UPDATE job_runs SET status = 'success', finished_at = now() WHERE id = $1`, active.ID); err != nil {
 		t.Fatal(err)
@@ -843,7 +830,6 @@ func TestPgSaveProgressExtendsLease(t *testing.T) {
 	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
-	// A near-expired lease, as a long handler leaves it between heartbeats.
 	if _, err := pool.Exec(ctx,
 		`UPDATE job_runs SET lease_until = now() + interval '5 seconds' WHERE id = $1`, run.ID); err != nil {
 		t.Fatal(err)

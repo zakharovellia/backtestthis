@@ -179,9 +179,7 @@ func (b *Bybit) Candles(ctx context.Context, req CandlesRequest) ([]Candle, erro
 		"interval", interval.Name,
 		"limit", strconv.Itoa(limit),
 	}
-	// start is inclusive and end is exclusive in the API's own contract; the
-	// loader asks for the closed bars of [From, To] and drops what falls
-	// outside anyway.
+	// start is inclusive and end is exclusive in the API's own contract.
 	pairs = append(pairs, "start", strconv.FormatInt(req.From.UnixMilli(), 10))
 	if !req.To.IsZero() {
 		pairs = append(pairs, "end", strconv.FormatInt(req.To.Add(time.Millisecond).UnixMilli(), 10))

@@ -88,7 +88,6 @@ func TestQuoteHandlerSkipsAFailedInstrumentAndKeepsGoing(t *testing.T) {
 	if cause, ok := failures[0].(map[string]any); !ok || cause["symbol"] != "BAD" {
 		t.Errorf("failure %v, want it named", failures[0])
 	}
-	// The walk skipped the failing instrument and loaded the one after it.
 	loaded := loader.loadedSymbols()
 	if len(loaded) != 3 || loaded[0] != "AAA" || loaded[1] != "BAD" || loaded[2] != "CCC" {
 		t.Errorf("loaded %v, want the whole list attempted", loaded)
@@ -120,8 +119,6 @@ func TestQuoteHandlerStopsOnAFatalError(t *testing.T) {
 	if !errors.Is(err, quoteload.ErrNotConfigured) {
 		t.Fatalf("error %v, want the configuration error to end the run", err)
 	}
-	// The first instrument failed and the walk stopped there: a missing
-	// credential fails every remaining instrument the same way.
 	if loaded := loader.loadedSymbols(); len(loaded) != 1 {
 		t.Errorf("loaded %v, want the walk to stop at the first instrument", loaded)
 	}
@@ -132,8 +129,6 @@ func TestQuoteHandlerResumesFromTheCheckpoint(t *testing.T) {
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
 	reporter := &recordReporter{}
 	job := quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`)
-	// The checkpoint of a run that finished two instruments of three: the
-	// cursor names the next instrument, not a position in a list.
 	job.Checkpoint = json.RawMessage(`{"symbol":"CCC"}`)
 
 	if _, err := handler.Run(t.Context(), job, reporter); err != nil {
@@ -152,9 +147,6 @@ func TestQuoteHandlerResumesFromTheCheckpoint(t *testing.T) {
 }
 
 func TestQuoteHandlerResumesBySymbolWhenTheCatalogShifts(t *testing.T) {
-	// "NEW" was listed after the checkpoint was written. An index into the
-	// old catalog would now name the wrong instrument, so the resume must
-	// find "BBB" by name.
 	loader := newFakeQuoteLoader("bybit", "AAA", "NEW", "BBB", "CCC")
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
 	reporter := &recordReporter{}
@@ -168,8 +160,6 @@ func TestQuoteHandlerResumesBySymbolWhenTheCatalogShifts(t *testing.T) {
 	if len(loaded) != 2 || loaded[0] != "BBB" || loaded[1] != "CCC" {
 		t.Fatalf("loaded %v, want BBB resumed at its new position and CCC after it", loaded)
 	}
-	// The saved Bars cursor was handed to the loader, which finished BBB
-	// without relisting it, and only CCC stored candles in this run.
 	if got := reporter.progresses[0]; got.ProcessedInstruments != 2 || got.CurrentSymbol != "BBB" {
 		t.Errorf("first progress %+v, want BBB resolved by name at index 2", got)
 	}
@@ -183,8 +173,6 @@ func TestQuoteHandlerRewindsWhenTheSavedSymbolIsDelisted(t *testing.T) {
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
 	reporter := &recordReporter{}
 	job := quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`)
-	// The saved symbol left the catalog. Its cursor must not go to another
-	// instrument: a reopened symbol is not the symbol that was being loaded.
 	job.Checkpoint = json.RawMessage(`{"symbol":"OLD","bars":{"tf":"1D","to":99}}`)
 
 	if _, err := handler.Run(t.Context(), job, reporter); err != nil {
@@ -197,8 +185,6 @@ func TestQuoteHandlerRewindsWhenTheSavedSymbolIsDelisted(t *testing.T) {
 	if got := reporter.progresses[0]; got.ProcessedInstruments != 0 || got.CurrentSymbol != "AAA" {
 		t.Errorf("first progress %+v, want the rewind to the head", got)
 	}
-	// Both instruments loaded their pages: the foreign Daily cursor was not
-	// reused, which would have finished AAA without storing anything.
 	if got := reporter.lastProgress(); got.CandlesLoaded != 6 {
 		t.Errorf("last progress %+v, want every instrument loaded from the head", got)
 	}
@@ -214,8 +200,6 @@ func TestQuoteHandlerPublishesThePageCursor(t *testing.T) {
 		reporter); err != nil {
 		t.Fatal(err)
 	}
-	// One page per instrument, then the final report: every intermediate
-	// checkpoint carries the loader cursor so a crash resumes mid-instrument.
 	var sawBars bool
 	for _, raw := range reporter.checkpoints {
 		var checkpoint map[string]any
@@ -244,8 +228,6 @@ func TestQuoteHandlerReturnsTheCursorOfAnUnfinishedInstrument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The unfinished instrument ends the run after its cursor is published, so
-	// the next run resumes inside it instead of starting the exchange over.
 	checkpoint := reporter.lastCheckpoint(t)
 	if checkpoint["symbol"] != "AAA" {
 		t.Errorf("checkpoint %s, want the unfinished symbol", checkpoint)
@@ -269,8 +251,6 @@ func TestQuoteHandlerReturnsTheCursorOfAnUnfinishedInstrument(t *testing.T) {
 func TestQuoteHandlerStopsOnCancellation(t *testing.T) {
 	loader := newFakeQuoteLoader("bybit", "AAA", "BBB")
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
-	// The second report ends the run: the page of the first instrument already
-	// landed, and the handler must stop before asking for the second.
 	reporter := &recordReporter{stopAt: 3}
 	_, err := handler.Run(t.Context(),
 		quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`),
@@ -301,8 +281,6 @@ func TestQuoteHandlerClearsTheCheckpointAfterAPass(t *testing.T) {
 		reporter); err != nil {
 		t.Fatal(err)
 	}
-	// The finished pass rewinds the cursor so the next run starts from the head
-	// of the list, where the per-instrument bounds make the walk cheap.
 	checkpoint := reporter.lastCheckpoint(t)
 	if len(checkpoint) != 0 {
 		t.Errorf("checkpoint %s, want it cleared after a full pass", checkpoint)

@@ -181,8 +181,6 @@ func (e *Executor) Run(ctx context.Context) error {
 		"worker", e.cfg.WorkerID, "types", e.registry.Types(),
 		"lease", e.cfg.Lease, "poll", e.cfg.Poll)
 
-	// Recover first: a run abandoned by a previous container is due work the
-	// loop below would otherwise wait on.
 	e.reconcile(ctx)
 	for {
 		if ctx.Err() != nil {
@@ -191,7 +189,6 @@ func (e *Executor) Run(ctx context.Context) error {
 		woke, err := e.wait(ctx)
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("maintenance: wake-up wait failed, reconciling on the fallback tick", "error", err)
-			// Back off a failing Redis instead of spinning on it.
 			select {
 			case <-ctx.Done():
 				return nil
@@ -258,8 +255,6 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 	run, job := claimed.Run, claimed.Job
 	handler, ok := e.registry.Handler(job.JobType)
 	if !ok {
-		// A registered schedule with no handler must not sit running until its
-		// lease expires: fail it now with a detail that names the cause.
 		e.finish(ctx, run, scheduler.RunOutcome{
 			Status: scheduler.RunError,
 			Error:  ptr("для типа задания нет обработчика: " + job.JobType),
@@ -302,9 +297,6 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 	cancelJob()
 	<-done
 
-	// Ownership is checked before the error is classified: a handler stopped
-	// because another executor took the run over, or because the admin
-	// cancelled it, must not write an outcome over the newer state of the row.
 	if reporter.lost() {
 		slog.Warn("maintenance: run stopped early, the lease was lost or the run cancelled",
 			"run", run.ID, "job", job.Name, "elapsed", time.Since(started))
@@ -324,8 +316,6 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 			"code": "timeout", "job_type": job.JobType, "message": err.Error(),
 		})
 	case err != nil && errors.Is(err, context.Canceled):
-		// The executor itself is shutting down, or the run was cancelled: the
-		// lease is still ours, so the outcome belongs on the row.
 		outcome.Status = scheduler.RunTimeout
 		outcome.Error = ptr("прогон прерван: " + err.Error())
 		outcome.ErrorDetails = errorDetails(map[string]any{
@@ -366,8 +356,6 @@ func runHandler(ctx context.Context, handler Handler, job JobContext, report Rep
 
 // finish writes the terminal state and logs it.
 func (e *Executor) finish(ctx context.Context, run scheduler.Run, outcome scheduler.RunOutcome) {
-	// The executor's own context may already be cancelled by shutdown; the
-	// outcome of a job that started still needs recording.
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbCallTimeout)
 	defer cancel()
 	written, err := e.store.FinishRun(writeCtx, run.ID, e.cfg.WorkerID, outcome)

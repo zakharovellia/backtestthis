@@ -115,8 +115,6 @@ func TestLiveWakeUpStartsAManuallyTriggeredRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The executor polls once a minute here, so only the Redis signal can make
-	// it see the run promptly.
 	env.startExecutor(t, "live-worker", time.Minute)
 	time.Sleep(50 * time.Millisecond)
 
@@ -181,7 +179,6 @@ func TestLiveDueScheduleStartsWithoutASignal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No wake-up is published: the fallback poll must still fire the due slot.
 	env.startExecutor(t, "due-worker", 100*time.Millisecond)
 	waitForLive(t, "the due schedule to fire", func() bool {
 		_, total, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
@@ -225,8 +222,6 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A previous container claimed the run, saved a checkpoint, and died with
-	// its lease still marked running.
 	run, err := store.InsertRun(ctx, scheduler.Run{
 		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
 	}, false)
@@ -243,7 +238,6 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 	}); err != nil || !ok {
 		t.Fatalf("seed checkpoint ok=%v err=%v", ok, err)
 	}
-	// Age the lease: the container that held it is gone.
 	if _, err := env.pool.Exec(ctx,
 		`UPDATE job_runs SET lease_until = now() - interval '1 minute', heartbeat_at = now() - interval '1 minute'
 		 WHERE id = $1::uuid`, run.ID.String()); err != nil {
@@ -288,8 +282,6 @@ func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The loader hands AAA back unfinished once, the way a run whose time
-	// budget ended stops mid-instrument.
 	loader := newFakeQuoteLoader("bybit", "AAA", "BBB")
 	loader.unfinished = 1
 	env.startExecutorWith(t, "inherit-worker", time.Minute,
@@ -319,8 +311,6 @@ func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
 		t.Fatalf("first run checkpoint %s, want the unfinished AAA cursor", finished.Checkpoint)
 	}
 
-	// The next run inherits that cursor through the same insert the API and
-	// the due sweep use, so it resumes inside AAA instead of from the head.
 	second, err := svc.RunNow(ctx, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -338,8 +328,6 @@ func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
 	})
 
 	loaded := loader.loadedSymbols()
-	// Run 1 opened AAA and stopped; run 2 resumed AAA off its cursor and
-	// walked on to BBB.
 	if len(loaded) != 3 || loaded[0] != "AAA" || loaded[1] != "AAA" || loaded[2] != "BBB" {
 		t.Fatalf("loaded %v, want the second run to resume at AAA and then load BBB", loaded)
 	}
@@ -382,8 +370,6 @@ func TestLiveCancelledRunningRunIsNotOverwritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Cancelling before any executor claims it must leave it cancelled: the
-	// claim query only takes pending runs.
 	if _, err := store.CancelRun(ctx, run.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +406,6 @@ func TestLiveConcurrentExecutorsClaimOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Two containers race on one due slot: exactly one run, executed once.
 	env.startExecutor(t, "container-a", 100*time.Millisecond)
 	env.startExecutor(t, "container-b", 100*time.Millisecond)
 	waitForLive(t, "the due run to finish", func() bool {
@@ -445,7 +430,6 @@ func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
 	store := scheduler.NewPgStore(env.pool)
 	svc := scheduler.NewService(store).WithNotifier(scheduler.NewRedisNotifier(env.rdb))
 
-	// Create the job through the service the API uses, then trigger it.
 	created, err := svc.CreateJob(ctx, scheduler.CreateInput{
 		Name: "api bybit", JobType: scheduler.QuoteBybit, ScheduleKind: scheduler.KindInterval,
 		IntervalSeconds: optInt(3600),
@@ -459,7 +443,6 @@ func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The trigger published the wake-up the executor is blocked on.
 	env.startExecutor(t, "api-worker", time.Minute)
 	waitForLive(t, "the API-triggered run to finish", func() bool {
 		got, err := svc.Run(ctx, triggered.ID)
@@ -472,8 +455,6 @@ func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
 	if finished.Status != scheduler.RunSuccess {
 		t.Fatalf("status %q (error: %v)", finished.Status, finished.Error)
 	}
-	// The run detail the dashboard reads carries the progress the executor
-	// wrote, not the empty default.
 	var progress maintenance.Progress
 	if err := json.Unmarshal(finished.Progress, &progress); err != nil {
 		t.Fatalf("progress %s: %v", finished.Progress, err)
@@ -482,7 +463,6 @@ func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
 		t.Errorf("progress %+v, want the executor's counters", progress)
 	}
 
-	// The job listing carries the same run as its last run.
 	jobs, err := svc.Jobs(ctx)
 	if err != nil {
 		t.Fatal(err)

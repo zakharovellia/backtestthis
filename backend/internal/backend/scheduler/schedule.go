@@ -79,8 +79,6 @@ func nextScheduleAfter(job *Job, now time.Time) (next *time.Time, fire, enabled 
 	}
 	fire = true
 	if job.MisfirePolicy == MisfireSkip && job.NextRunAt != nil {
-		// The slot right after the missed one: when it is already in the past,
-		// more than one slot was missed and skip drops the whole window.
 		afterMissed, err := ComputeNextRun(job.ScheduleKind, job.CronExpr, job.Timezone,
 			job.IntervalSeconds, job.RunAt, job.NextRunAt, &from)
 		if err == nil && afterMissed != nil && !afterMissed.After(now) {

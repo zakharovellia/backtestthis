@@ -106,7 +106,6 @@ func (s *fakeStore) UpsertCandles(_ context.Context, symbolID uuid.UUID, tf quot
 		return 0, s.failUpsert
 	}
 	key := symbolID.String() + "/" + string(tf)
-	// One row per datetime, exactly as the primary key behaves.
 	byTime := map[int64]quoteload.Candle{}
 	for _, candle := range s.candles[key] {
 		byTime[candle.Time.Unix()] = candle

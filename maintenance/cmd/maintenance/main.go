@@ -65,13 +65,7 @@ func run() error {
 	}
 	cancelPing()
 
-	// Each exchange loader owns its own pacing and retry policy: the run walks
-	// the instruments of the job and publishes the candles of every stored page,
-	// so a heavy backfill resumes from its checkpoint instead of restarting.
 	quoteStore := quoteload.NewPgStore(pool)
-	// The Finam token is a sealed connection secret, so opening it needs the
-	// same vault key the backend seals it with. Without the key the Finam job
-	// reports a configuration error; the public exchanges keep loading.
 	if cfg.SecretsKey != "" {
 		secretsVault, err := vault.NewFromBase64(cfg.SecretsKey)
 		if err != nil {

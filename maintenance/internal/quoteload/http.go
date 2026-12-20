@@ -163,11 +163,9 @@ func sleepUntil(ctx context.Context, at time.Time) error {
 
 // client performs the paced, retried JSON calls of one exchange.
 type client struct {
-	http *http.Client
-	name string
-	pace pacer
-	// retry is the client's retry and timeout policy, filled with production
-	// defaults at construction and replaceable per instance.
+	http  *http.Client
+	name  string
+	pace  pacer
 	retry RetryPolicy
 	// closeConn sends Connection: close on every request. The Finam gateway
 	// drops a reused keep-alive connection after about fifteen requests, so a
@@ -328,7 +326,7 @@ func (c *client) sleepBefore(ctx context.Context, attempt int, retryAfter time.D
 				break
 			}
 		}
-		// Half the delay plus up to the other half: every retry differs.
+		// Half the delay plus up to the other half.
 		delay = delay/2 + time.Duration(rand.Int64N(int64(delay/2)+1))
 	}
 	timer := time.NewTimer(delay)

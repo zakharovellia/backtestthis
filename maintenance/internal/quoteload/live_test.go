@@ -70,7 +70,6 @@ func TestLiveBybitInstrumentAndCandles(t *testing.T) {
 	if len(instruments) < 100 {
 		t.Errorf("instruments %d, want the whole linear perpetual list", len(instruments))
 	}
-	// A small recent window of one instrument proves request and parsing.
 	to := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
 	candles, err := client.Candles(ctx, quoteload.CandlesRequest{
 		Instrument: mustResolve(t, ctx, client, "BTCUSDT"),
@@ -94,7 +93,6 @@ func TestLiveBybitInstrumentAndCandles(t *testing.T) {
 			t.Errorf("candle %d is out of order", i)
 		}
 	}
-	// The daily timeframe round trip too.
 	daily, err := client.Candles(ctx, quoteload.CandlesRequest{
 		Instrument: mustResolve(t, ctx, client, "BTCUSDT"),
 		Timeframe:  quoteload.Daily,
@@ -238,7 +236,6 @@ func TestLiveLoaderAgainstPostgres(t *testing.T) {
 	if rows == 0 {
 		t.Error("the live load stored no candles")
 	}
-	// A second pass adds nothing: the load is idempotent against a live feed.
 	if _, err := loader.Load(ctx, "BTC", params, nil, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}

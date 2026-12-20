@@ -61,8 +61,6 @@ func windowSource(provider string, spec map[quoteload.Timeframe]quoteload.Interv
 // fixed clock.
 func newTestLoaderAt(source *fakeSource, at time.Time) (*quoteload.Loader, *fakeStore) {
 	store := newFakeStore()
-	// The executor's "leave time for the final report" budget would depend on a
-	// real deadline; the tests pass a context without one.
 	loader := quoteload.NewLoader(source, store).WithClock(fakeClock(at)).WithBudget(0)
 	return loader, store
 }
@@ -80,19 +78,14 @@ func TestLoaderWalkStaysInsideTheRequestLimit(t *testing.T) {
 	}{
 		"bybit 1000-bar pages": {
 			spec: bybitSpec, depth: 72 * time.Hour,
-			// 4320 minutes needs five pages: 1000 + 1000 + 1000 + 1000 + 320,
-			// then the daily timeframe in one page.
 			want: 6,
 		},
 		"hyperliquid 5000-bar page": {
 			spec: hyperliquidSpec, depth: 24 * time.Hour,
-			// 1440 minutes fit one page, and so does the day.
 			want: 2,
 		},
 		"finam day-wide windows": {
 			spec: finamSpec, depth: 3 * 24 * time.Hour,
-			// A day of minutes per request: three days of minutes, then the
-			// daily timeframe in one year-wide page.
 			want: 4,
 		},
 	}
@@ -124,7 +117,6 @@ func TestLoaderWalkStaysInsideTheRequestLimit(t *testing.T) {
 					t.Errorf("window %s..%s is wider than the span %s", request.From, request.To, width)
 				}
 			}
-			// The walk starts at the newest closed bar, not at the forming one.
 			if last := requests[0].To; !last.Equal(now.Add(-time.Minute)) {
 				t.Errorf("first window ends %s, want the newest closed minute %s",
 					last, now.Add(-time.Minute))
@@ -154,8 +146,6 @@ func TestLoaderBybitDeepBackfillPagesBackwards(t *testing.T) {
 	if len(requests) < 3 {
 		t.Fatalf("requests %d, want at least three pages", len(requests))
 	}
-	// Every minute page after the first must end below the previous page's
-	// oldest candle: the walk is strictly backward.
 	var minutes []quoteload.CandlesRequest
 	for _, request := range requests {
 		if request.Timeframe == quoteload.Minute {
@@ -183,7 +173,6 @@ func TestLoaderHyperliquidMaxIsBoundedByThePublishedDepth(t *testing.T) {
 		nil, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
-	// One page of minutes plus the one daily page the loader also walks.
 	minutes := 0
 	for _, request := range source.windows() {
 		if request.Timeframe == quoteload.Minute {
@@ -228,9 +217,6 @@ func TestLoaderFillsTheFreshHeadAndTheOlderTail(t *testing.T) {
 	loader, store := newTestLoader(source)
 	id := mustEnsure(t, store, "test", "AAA")
 
-	// The store already holds the newest hour and a deep tail: the run fills the
-	// tail below the oldest stored candle and the fresh head above the newest,
-	// and asks for nothing inside the stored ranges.
 	head := now.Add(-30 * time.Minute)
 	seed(store, id, head.Add(-time.Hour), head)
 	seed(store, id, now.Add(-20*24*time.Hour), now.Add(-10*24*time.Hour))
@@ -241,8 +227,6 @@ func TestLoaderFillsTheFreshHeadAndTheOlderTail(t *testing.T) {
 		nil, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
-	// The fresh head is asked for first, then the older tail: nothing between
-	// the stored head and the stored tail is requested.
 	headRequests, tailRequests := 0, 0
 	for _, request := range source.windows() {
 		switch {
@@ -262,9 +246,6 @@ func TestLoaderFillsTheFreshHeadAndTheOlderTail(t *testing.T) {
 	if rows <= storedBefore {
 		t.Errorf("stored %d rows, want the missing ranges filled above %d", rows, storedBefore)
 	}
-	// The two edges are now contiguous: from the floor up to the seeded tail, and
-	// from the fresh head to the newest closed candle. A hole strictly inside the
-	// stored span is what a reconcile job fills, not a backfill.
 	held := map[time.Time]bool{}
 	for _, candle := range store.stored(id, quoteload.Minute) {
 		held[candle.Time] = true
@@ -282,9 +263,6 @@ func TestLoaderFillsTheFreshHeadAndTheOlderTail(t *testing.T) {
 }
 
 func TestLoaderResumeLeavesNoGapInTheLookback(t *testing.T) {
-	// The crash-resume path over a ten-day lookback: the interrupted run keeps
-	// three pages and the resumed run must fill the rest contiguously, with no
-	// repeated request for the span the store already holds.
 	source := windowSource("test", bybitSpec, now.Add(-30*24*time.Hour))
 	loader, store := newTestLoader(source)
 	params := scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 10}
@@ -300,8 +278,6 @@ func TestLoaderResumeLeavesNoGapInTheLookback(t *testing.T) {
 	if _, err := loader.Load(t.Context(), "AAA", params, cursor, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
-	// Every minute of the lookback is stored exactly once: the upsert would hide
-	// a duplicate, so the row count is the assertion.
 	if rows := store.rows(id, quoteload.Minute); rows != 10*1440 {
 		t.Errorf("stored %d rows after the resume, want the contiguous %d minutes",
 			rows, 10*1440)
@@ -310,7 +286,6 @@ func TestLoaderResumeLeavesNoGapInTheLookback(t *testing.T) {
 		if request.Timeframe != quoteload.Minute {
 			continue
 		}
-		// The resumed walk starts at the cursor and only goes down.
 		if request.To.After(time.UnixMilli(cursor.To)) {
 			t.Errorf("resumed window %s..%s is above the cursor %s",
 				request.From, request.To, time.UnixMilli(cursor.To))
@@ -328,8 +303,6 @@ func TestLoaderSecondRunAsksOnlyForTheFreshHead(t *testing.T) {
 	first := len(source.windows())
 	source.requests = nil
 
-	// The same load one hour later: the stored day covers everything except the
-	// newest hour.
 	later := now.Add(time.Hour)
 	loader = loader.WithClock(fakeClock(later))
 	if _, err := loader.Load(t.Context(), "AAA", params, nil, &fakeReporter{}); err != nil {
@@ -342,7 +315,6 @@ func TestLoaderSecondRunAsksOnlyForTheFreshHead(t *testing.T) {
 	if len(second) >= first {
 		t.Errorf("second run asked %d windows, want fewer than the first %d", len(second), first)
 	}
-	// One day of minutes plus the fresh hour the second run filled.
 	if rows := store.rows(store.symbolID("test", "AAA"), quoteload.Minute); rows != 1500 {
 		t.Errorf("stored %d rows, want the 1440 minutes plus the fresh 60", rows)
 	}
@@ -357,7 +329,6 @@ func TestLoaderIdempotentUpsertNeverDuplicatesRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// One day of minutes plus one daily candle, whatever the number of runs.
 	rows := store.rows(store.symbolID("test", "AAA"), quoteload.Minute)
 	if rows != 1440 {
 		t.Errorf("stored %d minute rows after three identical loads, want the 1440 of the day", rows)
@@ -368,8 +339,6 @@ func TestLoaderResumesFromAnUnfinishedInstrumentCursor(t *testing.T) {
 	source := windowSource("test", bybitSpec, now.Add(-30*24*time.Hour))
 	loader, store := newTestLoader(source)
 
-	// The first run stores two pages and then its time budget runs out: the
-	// cursor names the timeframe still loading.
 	loader = loader.WithBudget(time.Hour)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Hour)
 	defer cancel()
@@ -387,7 +356,6 @@ func TestLoaderResumesFromAnUnfinishedInstrumentCursor(t *testing.T) {
 		t.Fatalf("first run stored %d rows, want the two pages", rowsAfterFirst)
 	}
 
-	// The resumed run continues from the cursor, not from the head.
 	source.requests = nil
 	if _, err := loader.Load(t.Context(), "AAA",
 		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 3},
@@ -570,8 +538,7 @@ func closedWeekendSource(spec map[quoteload.Timeframe]quoteload.IntervalSpec, cl
 
 func TestLoaderBoundedWalkCrossesTheWeekendHole(t *testing.T) {
 	// Tuesday's walk over a seven-day lookback meets three empty pages (the
-	// weekend and a Monday holiday) above Friday's bars. The floor is known, so
-	// the walk must reach it instead of ending on the second empty answer.
+	// weekend and a Monday holiday) above Friday's bars.
 	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 	source := closedWeekendSource(finamSpec, clock)
 	loader, store := newTestLoaderAt(source, clock)
@@ -625,8 +592,7 @@ func TestLoaderStaleCursorBelowANarrowedFloorStartsOver(t *testing.T) {
 }
 
 func TestLoaderUnboundedWalkStillStopsOnTheSecondEmptyPage(t *testing.T) {
-	// Bybit publishes no depth, so max mode has no floor to reach: the same hole
-	// ends the walk after two empty pages and nothing below it is fetched.
+	// Bybit publishes no depth, so max mode has no floor to reach.
 	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 	source := closedWeekendSource(bybitSpec, clock)
 	loader, store := newTestLoaderAt(source, clock)

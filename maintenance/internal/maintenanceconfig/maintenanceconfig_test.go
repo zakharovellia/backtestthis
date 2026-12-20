@@ -35,8 +35,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Heartbeat != 0 || cfg.RunTimeout != 0 {
 		t.Errorf("Heartbeat %v RunTimeout %v, want the zero fallbacks", cfg.Heartbeat, cfg.RunTimeout)
 	}
-	// Without the vault key the Finam job reports a configuration error and the
-	// public exchanges keep loading, so the key is optional for the container.
+	// Without the vault key the Finam job reports a configuration error.
 	if cfg.SecretsKey != "" {
 		t.Errorf("SecretsKey %q, want it optional", cfg.SecretsKey)
 	}

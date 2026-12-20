@@ -85,8 +85,6 @@ func TestPgLoaderResumesFromACrashedRunCheckpoint(t *testing.T) {
 	loader := quoteload.NewLoader(source, store).WithClock(fakeClock(clock)).WithBudget(0)
 	params := scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 3}
 
-	// The first attempt is killed after two stored pages, exactly as a container
-	// restart would: the run row keeps the cursor the loader published.
 	crashing := &fakeReporter{stopAfter: 2}
 	cursor, err := loader.Load(ctx, "BTCUSDT", params, nil, crashing)
 	if !errors.Is(err, quoteload.ErrCancelled) {
@@ -105,8 +103,6 @@ func TestPgLoaderResumesFromACrashedRunCheckpoint(t *testing.T) {
 		t.Fatalf("stored %d rows before the crash, want the two pages", afterCrash)
 	}
 
-	// The resumed run continues from the checkpoint and fills the rest without a
-	// gap or a duplicate.
 	source.requests = nil
 	if _, err := loader.Load(ctx, "BTCUSDT", params, cursor, &fakeReporter{}); err != nil {
 		t.Fatal(err)

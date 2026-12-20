@@ -62,8 +62,6 @@ func (l *fakeQuoteLoader) Load(_ context.Context, instrument string, _ scheduler
 		return &quoteload.Cursor{Timeframe: quoteload.Minute, To: 42}, nil
 	}
 	if resume != nil {
-		// A resumed instrument finishes without storing anything new: the
-		// cursor said the walk already reached its end.
 		return nil, nil
 	}
 	for page := 0; page < l.pages; page++ {

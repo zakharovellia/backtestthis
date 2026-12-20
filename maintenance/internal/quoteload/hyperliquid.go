@@ -156,8 +156,6 @@ func (h *Hyperliquid) Resolve(ctx context.Context, symbol string) (Instrument, e
 	}
 	coin, ok := findCoin(universe, requested)
 	if !ok {
-		// A coin listed after the cache was filled is still resolved: the miss
-		// refetches meta once.
 		universe, err = h.refreshUniverse(ctx)
 		if err != nil {
 			return Instrument{}, err
@@ -278,8 +276,7 @@ func (h *Hyperliquid) Candles(ctx context.Context, req CandlesRequest) ([]Candle
 		}
 		return nil, err
 	}
-	// Charge the returned rows against the weight budget before the next call
-	// is paced: the extra weight is what a big page costs.
+	// Charge the returned rows against the weight budget.
 	h.client.pace.charge(len(rows)/hyperliquidWeightUnit+1, hyperliquidWeightInterval)
 
 	candles := make([]Candle, 0, len(rows))

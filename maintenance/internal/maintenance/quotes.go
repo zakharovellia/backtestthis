@@ -73,9 +73,6 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 		instruments: instruments,
 		started:     time.Now(),
 	}
-	// Resolve the resume point by symbol, not by index: the catalog changes
-	// between runs, so a saved position would name a different instrument.
-	// An unknown symbol rewinds to the head, the safe direction.
 	if saved := decodeQuoteCursor(job.Checkpoint); saved.Symbol != "" {
 		if index := slices.Index(instruments, saved.Symbol); index >= 0 {
 			state.processed = index
@@ -99,8 +96,6 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 		switch {
 		case err == nil:
 		case errors.Is(err, context.Canceled), errors.Is(err, quoteload.ErrCancelled):
-			// The executor classifies a context error as an interrupted run and
-			// leaves the checkpoint in place, so the next attempt resumes here.
 			return nil, context.Canceled
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, quoteload.ErrNotConfigured):
 			return nil, fmt.Errorf("%s: %w", state.symbol, err)
@@ -113,8 +108,6 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 			continue
 		}
 		if next != nil {
-			// The loader handed the instrument back unfinished: the run ends
-			// here and the next one resumes from exactly this cursor.
 			state.bars = next
 			state.message = "продолжение загрузки " + state.symbol + " в следующем прогоне"
 			if !state.publish() {

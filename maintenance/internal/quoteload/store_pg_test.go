@@ -83,7 +83,6 @@ func TestPgStoreUpsertIsIdempotentAndRefreshesPrices(t *testing.T) {
 	if !bounds.Exists || !bounds.Oldest.Equal(at) || !bounds.Newest.Equal(at.Add(time.Minute)) {
 		t.Fatalf("bounds %+v, want the two stored minutes", bounds)
 	}
-	// One row per datetime, and the corrected price won.
 	rows, err := storeInstrumentRows(t, symbolID, quoteload.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -216,8 +215,6 @@ func TestPgStoreEndpointAndSecret(t *testing.T) {
 	if _, ok, err := store.Endpoint(ctx, "no-such-provider", "history"); err != nil || ok {
 		t.Errorf("an unset endpoint resolved: %v %v", ok, err)
 	}
-	// No platform connection at all: no error, just a missing value the caller
-	// reports as a configuration problem.
 	secret, ok, err := store.ServiceSecret(ctx, "finam", "token")
 	if err != nil || ok || secret != "" {
 		t.Fatalf("secret %q %v %v, want a missing connection", secret, ok, err)
@@ -274,9 +271,6 @@ func TestPgStoreServiceSecretOpensTheSealedToken(t *testing.T) {
 		connectionID, version, nonce, ciphertext); err != nil {
 		t.Fatal(err)
 	}
-	// Without the vault the store cannot open the secret and reports a run-wide
-	// configuration error, instead of returning an empty token that fails later
-	// as a confusing 401 on every instrument.
 	if _, _, err := store.ServiceSecret(ctx, "finam", "token"); !errors.Is(err, quoteload.ErrNotConfigured) {
 		t.Errorf("error %v, want the missing vault reported as configuration", err)
 	}

@@ -29,7 +29,6 @@ func TestBybitCandlesParsesTheKlineRows(t *testing.T) {
 			query.Get("limit") != "1000" || query.Get("category") != "linear" {
 			t.Errorf("query %v", query)
 		}
-		// The API answers newest first; one row is malformed and must be dropped.
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"retCode": 0, "retMsg": "OK",
 			"result": map[string]any{
@@ -189,7 +188,6 @@ func TestBybitGivesUpAfterRepeatedServerErrors(t *testing.T) {
 	if !errors.Is(err, quoteload.ErrStatus) {
 		t.Fatalf("error %v, want the exhausted retries", err)
 	}
-	// Six attempts: the client retries a 5xx until the attempt budget is spent.
 	if got := calls.Load(); got != 6 {
 		t.Errorf("calls %d, want the six attempts of the retry budget", got)
 	}
@@ -348,7 +346,6 @@ func TestFinamCandlesOpensASessionAndParsesBars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The snapshot bar of the forming minute is not history.
 	if len(candles) != 1 {
 		t.Fatalf("candles %d, want the one closed bar", len(candles))
 	}
@@ -359,7 +356,6 @@ func TestFinamCandlesOpensASessionAndParsesBars(t *testing.T) {
 		t.Errorf("sessions %d, want one per run", sessions.Load())
 	}
 
-	// A second call reuses the session: the API is charged once per run.
 	if _, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 		Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
 		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
@@ -556,10 +552,6 @@ func TestFinamWithoutASecretIsAConfigurationError(t *testing.T) {
 }
 
 func TestRetryAfterAcceptsBothHeaderForms(t *testing.T) {
-	// The client parses Retry-After as seconds or as an HTTP date. The delay is
-	// observable because the header pause (clipped to the 200 ms MaxDelay) must
-	// outlast the millisecond backoff a broken parser falls back to; the bybit
-	// pacer alone holds the retry only 60 ms, so 150 ms separates the two paths.
 	for name, value := range map[string]string{
 		"seconds": "1",
 		"date":    time.Now().UTC().Add(2 * time.Second).Format(http.TimeFormat),
@@ -793,9 +785,6 @@ func TestFinamScrubsTheSecretAndTheJWT(t *testing.T) {
 				w.WriteHeader(test.status)
 				_, _ = fmt.Fprintf(w, test.body, secret, r.Header.Get("Authorization"))
 			})
-			// The 503 case would otherwise spend the production backoff (eleven
-			// seconds of pauses); a two-attempt policy with tiny delays keeps the
-			// test about scrubbing, not about pacing.
 			client := quoteload.NewFinam(credsFor("finam", server.URL, secret), server.Client()).
 				WithRetry(quoteload.RetryPolicy{Attempts: 2, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
 			_, err := client.Candles(t.Context(), quoteload.CandlesRequest{

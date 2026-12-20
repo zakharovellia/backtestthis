@@ -68,8 +68,6 @@ func (f *fakeStore) run(id uuid.UUID) (scheduler.Run, bool) {
 	return scheduler.Run{}, false
 }
 
-// --- Store surface the executor uses -------------------------------------
-
 func (f *fakeStore) EnqueueDueRuns(_ context.Context, now time.Time) ([]scheduler.Job, error) {
 	return nil, nil
 }
@@ -202,8 +200,6 @@ func (f *fakeStore) jobByID(id uuid.UUID) scheduler.Job {
 	return scheduler.Job{}
 }
 
-// --- Wake-up subscriber ---------------------------------------------------
-
 // fakeSub is a hand-driven wake-up stream: Wait blocks like the Redis read
 // until the test calls signal, a scripted error is due, or the poll timeout
 // passes.
@@ -255,8 +251,6 @@ func (s *fakeSub) callsSeen() int {
 	defer s.mu.Unlock()
 	return s.calls
 }
-
-// --- Handlers used by the tests ------------------------------------------
 
 // recorderHandler is a Handler whose Run is scripted, so a test can make it
 // report progress, fail, block, or observe cancellation.
@@ -392,8 +386,6 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 	if result["provider"] != "bybit" {
 		t.Errorf("result provider %v", result["provider"])
 	}
-	// The pass finished, so the checkpoint is cleared: the next run starts from
-	// the head of the instrument list instead of skipping the whole queue.
 	var checkpoint map[string]any
 	if err := json.Unmarshal(got.Checkpoint, &checkpoint); err != nil {
 		t.Fatalf("checkpoint %s: %v", got.Checkpoint, err)
@@ -401,8 +393,6 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 	if len(checkpoint) != 0 {
 		t.Errorf("checkpoint %s, want a cleared cursor after a finished pass", got.Checkpoint)
 	}
-	// The fake loader stores one page per instrument, and the empty job params
-	// walk its whole two-instrument catalog.
 	if result["candles_loaded"] != float64(6) {
 		t.Errorf("result candles_loaded %v, want the six candles the loader stored", result["candles_loaded"])
 	}
@@ -551,8 +541,6 @@ func TestExecutorStopsHandlerWhenRunIsCancelled(t *testing.T) {
 	store.insertJob(quoteJob(scheduler.QuoteFinam))
 	run := store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
 		Trigger: scheduler.TriggerManual, Attempt: 1})
-	// The handler blocks until its report says the run is gone, which happens
-	// once the run row is cancelled underneath the executor.
 	handler := &recorderHandler{code: scheduler.QuoteFinam,
 		run: func(ctx context.Context, _ maintenance.JobContext, report maintenance.Reporter) (json.RawMessage, error) {
 			deadline := time.Now().Add(5 * time.Second)
@@ -587,7 +575,6 @@ func TestExecutorStopsHandlerWhenRunIsCancelled(t *testing.T) {
 		got, _ := store.run(run.ID)
 		return got.Status == scheduler.RunCancelled
 	})
-	// The executor must not overwrite the cancellation with a timeout.
 	time.Sleep(50 * time.Millisecond)
 	got, _ := store.run(run.ID)
 	if got.Status != scheduler.RunCancelled {
@@ -647,7 +634,6 @@ func TestExecutorStopsWhenLeaseIsStolen(t *testing.T) {
 		got, _ := store.run(run.ID)
 		return got.StartedAt != nil
 	})
-	// Give the executor time to observe the loss and stop the handler.
 	time.Sleep(200 * time.Millisecond)
 	got, _ := store.run(run.ID)
 	if got.FinishedAt != nil {
@@ -658,15 +644,11 @@ func TestExecutorStopsWhenLeaseIsStolen(t *testing.T) {
 func TestExecutorWakesOnSignalPromptly(t *testing.T) {
 	store := newFakeStore()
 	store.insertJob(quoteJob(scheduler.QuoteFinam))
-	// The run is inserted while the executor is already running, so only the
-	// wake-up can start it: the poll timeout is a minute.
 	sub := newFakeSub()
 	_, cancel := runExecutor(t, store, sub,
 		maintenance.NewRegistry(fakeQuoteLoaders()...),
 		maintenance.Config{Poll: time.Minute, Lease: 5 * time.Second, WorkerID: "waker"})
 	defer cancel()
-	// The executor is now blocked on a one-minute poll: only a wake-up can
-	// make it see the run inserted below.
 	<-sub.seen
 
 	run := store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
@@ -681,7 +663,6 @@ func TestExecutorWakesOnSignalPromptly(t *testing.T) {
 func TestExecutorRecoversStaleLeaseAndReruns(t *testing.T) {
 	store := newFakeStore()
 	store.insertJob(quoteJob(scheduler.QuoteBybit))
-	// A run left running by a container that died: its lease is in the past.
 	dead := time.Now().Add(-time.Minute)
 	worker := "dead-worker"
 	run := store.insertRun(scheduler.Run{
@@ -718,8 +699,6 @@ func TestExecutorRecoversStaleLeaseAndReruns(t *testing.T) {
 func TestExecutorExhaustsStaleRunAttempts(t *testing.T) {
 	store := newFakeStore()
 	store.insertJob(quoteJob(scheduler.QuoteBybit))
-	// A run whose container died on its last attempt: recovery must fail it
-	// instead of requeuing it forever.
 	dead := time.Now().Add(-time.Minute)
 	worker := "dead-worker"
 	run := store.insertRun(scheduler.Run{

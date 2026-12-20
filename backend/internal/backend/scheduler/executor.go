@@ -173,12 +173,8 @@ func (s *PgStore) EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, err
 			}, true)
 			switch {
 			case errors.Is(err, ErrActiveRun) && job.ScheduleKind == KindOnce:
-				// An active run holds the overlap slot; the once job keeps its
-				// slot and fires on a later sweep instead of being disabled away.
 				continue
 			case errors.Is(err, ErrActiveRun):
-				// The previous slot is still executing: this slot is dropped, and
-				// next_run_at still advances so the job does not spin on it.
 			case err != nil:
 				return nil, err
 			default:
