@@ -1,10 +1,12 @@
 # Деплой
 
-Деплой это SSH-шаг из GitHub Actions. Workflow `Build and deploy` собирает образы в
-GHCR, затем на сервере обновляет репозиторий до собранного коммита, тянет образы с
-новым тегом и поднимает `compose.yaml`. Оба workflow (`CI` и `Build and deploy`)
-запускаются только при пуше тега, в имени которого есть `release`; обычные пуши в
-`main` доработки копят и пайплайн не запускают. Сервис `migrate` внутри
+GitHub Actions только собирает и публикует образы в GHCR по релизному тегу (`ci.yml`
+и `deploy.yml` с job `build`). Деплой выполняет сам сервер: systemd-таймер
+`backtestthis-release-sync.timer` раз в минуту проверяет последние релизные теги
+`release-*` у `backtestthis` и `code418`, скачивает новые образы из GHCR, накатывает
+миграции, поднимает стек, ждёт healthcheck и откатывается на прошлый тег при ошибке.
+Скрипт и unit-файлы лежат в `deploy/release-sync.sh`, `deploy/backtestthis-release-sync.service`,
+`deploy/backtestthis-release-sync.timer`. Сервис `migrate` внутри
 compose накатывает `sql/backend/001_init.sql`: схему и стартовые данные (провайдеры,
 биржи, расписания). Отдельный шаг не нужен, секреты подключений остаются только
 в интерфейсе.

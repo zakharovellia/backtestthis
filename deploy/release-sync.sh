@@ -55,7 +55,6 @@ deploy_backtestthis() {
 
   if ! TAG="$tag" docker compose pull --quiet; then
     log "backtestthis image pull failed for $tag"
-    rollback_backtestthis "$prev"
     return 1
   fi
   TAG="$tag" docker compose run --rm migrate || {
@@ -83,7 +82,11 @@ rollback_backtestthis() {
   log "rolling back backtestthis to $prev"
   cd "$BACKTESTTHIS_DIR" || return 0
   git checkout --quiet --force --detach "refs/tags/$prev" || return 0
-  TAG="$prev" docker compose up -d --remove-orphans || true
+  if TAG="$prev" docker compose pull --quiet; then
+    TAG="$prev" docker compose up -d --remove-orphans || true
+  else
+    log "previous backtestthis images for $prev unavailable, leaving running containers"
+  fi
 }
 
 deploy_code418() {
@@ -98,7 +101,6 @@ deploy_code418() {
   fi
   if ! TAG="$tag" docker compose "${files[@]}" pull --quiet; then
     log "code418 image pull failed for $tag"
-    rollback_code418 "$prev"
     return 1
   fi
   if ! TAG="$tag" docker compose "${files[@]}" up -d --remove-orphans; then
@@ -125,7 +127,11 @@ rollback_code418() {
   if [ -f docker-compose.prod.yml ]; then
     files+=(-f docker-compose.prod.yml)
   fi
-  TAG="$prev" docker compose "${files[@]}" up -d --remove-orphans || true
+  if TAG="$prev" docker compose "${files[@]}" pull --quiet; then
+    TAG="$prev" docker compose "${files[@]}" up -d --remove-orphans || true
+  else
+    log "previous code418 images for $prev unavailable, leaving running containers"
+  fi
 }
 
 sync_backtestthis() {

@@ -12,8 +12,9 @@ git push origin release-20261220
 ```
 
 - Пуш релизного тега запускает оба workflow:
-  - `.github/workflows/ci.yml` — `gofmt`, `go vet` и тесты `backend`, `streamer`, `maintenance`, плюс сборка и тесты `dashboard`;
-  - `.github/workflows/deploy.yml` (`Build and deploy`) — собирает образы `backend`, `dashboard`, `streamer`, `maintenance` в GHCR с тегом `YYYYMMDD-<sha7>` и `latest`, затем по SSH заходит на сервер под `deploy`, в `/opt/backtestthis` сбрасывает репозиторий на коммит тега, проверяет `.env`, тянет образы (`docker compose pull`) и поднимает стек (`docker compose up -d --remove-orphans`), после чего ждёт `401` от `http://127.0.0.1:3000/api/AuthMe`.
+  - `.github/workflows/ci.yml` — `gofmt`, `go vet` и тесты `backend`, `streamer`, `maintenance`, `dashboard` и `runtime`;
+  - `.github/workflows/deploy.yml` (`Build images`) — только собирает и пушит образы `backend`, `dashboard`, `streamer`, `maintenance`, `runtime` в GHCR с тегом релиза и `latest`; никакого SSH-деплоя из GitHub нет.
+- Деплой на сервер делает systemd-таймер `backtestthis-release-sync.timer` (раз в минуту): сравнивает последние релизные теги `release-*` в GitHub у `backtestthis` и `code418`, тянет новые образы из GHCR, накатывает миграции и поднимает compose, проверяет healthcheck и откатывается на прошлый тег при ошибке. Скрипт и unit-файлы лежат в `deploy/release-sync.sh`, `deploy/backtestthis-release-sync.service`, `deploy/backtestthis-release-sync.timer`.
 - GitHub-секреты деплоя: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`. Приложение развёрнуто в `/opt/backtestthis`, домен `backtestthis.app` смотрит через nginx на `127.0.0.1:3000`. Секреты приложения лежат только в `/opt/backtestthis/.env`.
 - `compose.yaml` всегда тянет образы из GHCR; локальный `docker compose up -d` использует тег `latest`, сборки из исходников в compose нет.
 - Миграции: сервис `migrate` в compose накатывает `sql/backend/*.sql` через `apply.sh` при подъёме стека.
