@@ -284,8 +284,7 @@ export function GeneralSection() {
       <div className="group">
         <div className="row">
           <div className="t">
-            <b>{tr('set.gen.data')}</b>
-            <small>{tr('set.gen.resetHint')}</small>
+            <b>{tr('set.gen.resetHint')}</b>
           </div>
           <div className="ctl">
             <button type="button" className="btn is-danger" onClick={() => void resetLocalData()}>
@@ -332,18 +331,6 @@ export function GeneralSection() {
 
       <div className="g-title">{t('settings.section.data')}</div>
       <div className="group">
-        <SettingRow label={t('settings.timezone')}>
-          <Seg<TimezoneMode>
-            value={settings.timezone}
-            options={[
-              { value: 'msk', label: t('settings.timezone.msk') },
-              { value: 'utc', label: t('settings.timezone.utc') },
-              { value: 'local', label: t('settings.timezone.local') },
-            ]}
-            onChange={(value) => update('timezone', value)}
-            ariaLabel={t('settings.timezone')}
-          />
-        </SettingRow>
         <ToggleRow
           label={tr('settings.showInactive')}
           hint={tr('settings.showInactiveHint')}
@@ -395,9 +382,7 @@ export function GeneralSection() {
       <div className="g-title">{t('settings.section.density')}</div>
       <div className="group">
         <div className="row">
-          <div className="t">
-            <b>{t('settings.section.density')}</b>
-          </div>
+          <div className="grow" />
           <div className="ctl">
             <Seg<Density>
               value={settings.density}
@@ -412,10 +397,7 @@ export function GeneralSection() {
       <div className="g-title">{t('settings.section.language')}</div>
       <div className="group">
         <div className="row">
-          <div className="t">
-            <b>{t('settings.section.language')}</b>
-            <small>{localeNames[locale]}</small>
-          </div>
+          <div className="grow" />
           <div className="ctl">
             <Seg<Locale>
               value={locale}

@@ -57,8 +57,13 @@ test('translate resolves keys and interpolates variables', () => {
   assert.equal(translate('en', 'auth.provider.x'), 'Continue with X')
   assert.equal(translate('ru', 'auth.version', { version: '1.2.3' }), 'Версия 1.2.3')
   assert.equal(
+    translate('en', 'auth.signedInMessage', { name: 'Ada' }),
+    'Signed in as Ada.',
+  )
+  // The message takes a single name; a separate login variable is gone.
+  assert.equal(
     translate('en', 'auth.signedInMessage', { name: 'Ada', login: 'ada' }),
-    'Signed in as Ada (ada).',
+    'Signed in as Ada.',
   )
   assert.equal(translate('ru', 'missing.key'), 'missing.key')
 })

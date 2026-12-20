@@ -49,6 +49,13 @@
   display: block;
 }
 
+/* Inline status badges follow a label inside the same <b>; keep them off the
+   text and centred on the line instead of sitting on the baseline. */
+.settings .t b .badge {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
 .settings .row .t small {
   display: block;
   color: var(--label-3);

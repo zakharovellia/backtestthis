@@ -1640,12 +1640,28 @@
     padding: 10px 10px 12px;
   }
 
+  /* The toolbar cannot fit one line at phone widths: with the strip left as
+     `overflow-x: auto` the session date and the tools past it were scrolled
+     out of a 390px viewport. Wrap the controls into rows instead so every
+     control stays reachable and nothing is clipped. */
   .day-toolbar {
+    flex-wrap: wrap;
+    overflow: visible;
+    row-gap: 6px;
     padding: 6px 8px;
+  }
+
+  .day-toolbar .tb-sep {
+    display: none;
+  }
+
+  .day-toolbar .sess-nav {
+    min-width: 0;
   }
 
   .day-toolbar .sess-date {
     min-width: 0;
+    max-width: 100%;
     padding: 0 6px;
   }
 
@@ -1653,12 +1669,13 @@
     display: none;
   }
 
-  .day-toolbar .day-indicators-btn > span:not(.btn-badge) {
-    display: none;
+  .day-toolbar .quote-sum {
+    flex-wrap: wrap;
+    gap: 12px;
   }
 
-  .day-toolbar .quote-sum {
-    gap: 12px;
+  .day-toolbar .day-indicators-btn > span:not(.btn-badge) {
+    display: none;
   }
 
   .day-charts {

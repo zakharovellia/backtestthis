@@ -134,6 +134,9 @@ export function AuthCard() {
     const providerKey = user.provider
       ? (`auth.provider.${user.provider}` as TranslationKey)
       : 'auth.providerFallback'
+    // A user without a display name is shown by login; repeating the login
+    // under the name would print the same string twice.
+    const displayName = user.name || user.login
 
     return (
       <div className="auth-card glass" aria-live="polite">
@@ -142,13 +145,13 @@ export function AuthCard() {
         </div>
         <h2 className="auth-card-title">{t('auth.signedInTitle')}</h2>
         <p className="auth-card-subtitle">
-          {t('auth.signedInMessage', { name: user.name || user.login, login: user.login })}
+          {t('auth.signedInMessage', { name: displayName })}
         </p>
         <div className="auth-user-card">
           <Avatar user={user} size={48} />
           <div className="auth-user-text">
-            <b>{user.name || user.login}</b>
-            <span>{user.login}</span>
+            <b>{displayName}</b>
+            {user.name && user.name !== user.login ? <span>{user.login}</span> : null}
             <small>{t(providerKey)}</small>
           </div>
         </div>
