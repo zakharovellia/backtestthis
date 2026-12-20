@@ -26,9 +26,6 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Poll != 30*time.Second {
 		t.Errorf("Poll %v", cfg.Poll)
 	}
-	if cfg.Batch != 4 {
-		t.Errorf("Batch %d", cfg.Batch)
-	}
 	if cfg.LogLevel != "info" {
 		t.Errorf("LogLevel %q", cfg.LogLevel)
 	}
@@ -81,8 +78,6 @@ func TestLoadTunables(t *testing.T) {
 		"MAINTENANCE_LEASE_SECONDS":       "60",
 		"MAINTENANCE_HEARTBEAT_SECONDS":   "15",
 		"MAINTENANCE_POLL_SECONDS":        "5",
-		"MAINTENANCE_RECOVER_SECONDS":     "10",
-		"MAINTENANCE_BATCH":               "2",
 		"MAINTENANCE_RUN_TIMEOUT_SECONDS": "1800",
 		"LOG_LEVEL":                       "debug",
 	}))
@@ -95,11 +90,11 @@ func TestLoadTunables(t *testing.T) {
 	if cfg.Lease != time.Minute || cfg.Heartbeat != 15*time.Second {
 		t.Errorf("lease %v heartbeat %v", cfg.Lease, cfg.Heartbeat)
 	}
-	if cfg.Poll != 5*time.Second || cfg.Recover != 10*time.Second {
-		t.Errorf("poll %v recover %v", cfg.Poll, cfg.Recover)
+	if cfg.Poll != 5*time.Second {
+		t.Errorf("poll %v", cfg.Poll)
 	}
-	if cfg.Batch != 2 || cfg.RunTimeout != 30*time.Minute {
-		t.Errorf("batch %d timeout %v", cfg.Batch, cfg.RunTimeout)
+	if cfg.RunTimeout != 30*time.Minute {
+		t.Errorf("timeout %v", cfg.RunTimeout)
 	}
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel %q", cfg.LogLevel)
@@ -112,9 +107,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"zero lease":         {"MAINTENANCE_LEASE_SECONDS": "0"},
 		"negative lease":     {"MAINTENANCE_LEASE_SECONDS": "-1"},
 		"zero poll":          {"MAINTENANCE_POLL_SECONDS": "0"},
-		"zero batch":         {"MAINTENANCE_BATCH": "0"},
 		"unparsable poll":    {"MAINTENANCE_POLL_SECONDS": "soon"},
-		"negative recover":   {"MAINTENANCE_RECOVER_SECONDS": "-5"},
 		"negative heartbeat": {"MAINTENANCE_HEARTBEAT_SECONDS": "-1"},
 		"negative timeout":   {"MAINTENANCE_RUN_TIMEOUT_SECONDS": "-1"},
 	} {

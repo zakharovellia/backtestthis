@@ -22,8 +22,6 @@ type Config struct {
 	Lease       time.Duration
 	Heartbeat   time.Duration
 	Poll        time.Duration
-	Recover     time.Duration
-	Batch       int
 	RunTimeout  time.Duration
 	LogLevel    string
 	// SecretsKey is the base64 vault master key the encrypted provider secrets
@@ -82,24 +80,6 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("MAINTENANCE_POLL_SECONDS must be positive")
 	}
 	cfg.Poll = time.Duration(poll) * time.Second
-
-	recover, err := integer(getenv, "MAINTENANCE_RECOVER_SECONDS", 0)
-	if err != nil {
-		return Config{}, err
-	}
-	if recover < 0 {
-		return Config{}, errors.New("MAINTENANCE_RECOVER_SECONDS must not be negative")
-	}
-	cfg.Recover = time.Duration(recover) * time.Second
-
-	batch, err := integer(getenv, "MAINTENANCE_BATCH", 4)
-	if err != nil {
-		return Config{}, err
-	}
-	if batch <= 0 {
-		return Config{}, errors.New("MAINTENANCE_BATCH must be positive")
-	}
-	cfg.Batch = batch
 
 	runTimeout, err := integer(getenv, "MAINTENANCE_RUN_TIMEOUT_SECONDS", 0)
 	if err != nil {

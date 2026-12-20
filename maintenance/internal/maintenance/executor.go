@@ -9,7 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -125,11 +127,6 @@ type Config struct {
 	// the fallback that catches a signal Redis never delivered, so it also
 	// bounds how late a due job can start. Defaults to 30 seconds.
 	Poll time.Duration
-	// RecoverInterval is how often abandoned leases are recovered and due
-	// work is enqueued. Defaults to Poll.
-	RecoverInterval time.Duration
-	// Batch bounds how many runs one claim takes. Defaults to 4.
-	Batch int
 	// RunTimeout caps one run. Defaults to the job's own timeout_seconds,
 	// and this value caps it further when set.
 	RunTimeout time.Duration
@@ -149,14 +146,13 @@ func (c Config) withDefaults() Config {
 	if c.Poll <= 0 {
 		c.Poll = 30 * time.Second
 	}
-	if c.RecoverInterval <= 0 {
-		c.RecoverInterval = c.Poll
-	}
-	if c.Batch <= 0 {
-		c.Batch = 4
-	}
 	return c
 }
+
+// dbCallTimeout bounds one store call made after the run's own context may
+// already be gone: a lost lease must not leave a write hanging on a dead
+// connection.
+const dbCallTimeout = 5 * time.Second
 
 // Executor claims due runs, executes them through the handler registry, and
 // keeps their lease alive while they run.
@@ -234,10 +230,10 @@ func (e *Executor) reconcile(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if recovered, err := e.store.RecoverStaleRuns(ctx, e.cfg.Batch); err != nil {
+	if recovery, err := e.store.RecoverStaleRuns(ctx); err != nil {
 		slog.Warn("maintenance: stale run recovery failed", "error", err)
-	} else if len(recovered) > 0 {
-		slog.Info("maintenance: recovered runs with an expired lease", "runs", len(recovered))
+	} else if recovery.Requeued > 0 || recovery.Exhausted > 0 {
+		slog.Info("maintenance: stale runs recovered", "requeued", recovery.Requeued, "exhausted", recovery.Exhausted)
 	}
 	if fired, err := e.store.EnqueueDueRuns(ctx, time.Now().UTC()); err != nil {
 		slog.Warn("maintenance: due schedule sweep failed", "error", err)
@@ -245,20 +241,15 @@ func (e *Executor) reconcile(ctx context.Context) {
 		slog.Info("maintenance: scheduled runs enqueued", "jobs", len(fired))
 	}
 	for ctx.Err() == nil {
-		claimed, err := e.store.ClaimRuns(ctx, e.cfg.WorkerID, e.cfg.Batch, e.cfg.Lease)
+		claimed, ok, err := e.store.ClaimNextRun(ctx, e.cfg.WorkerID, e.cfg.Lease)
 		if err != nil {
 			slog.Error("maintenance: claim failed", "error", err)
 			return
 		}
-		if len(claimed) == 0 {
+		if !ok {
 			return
 		}
-		for _, claimedRun := range claimed {
-			if ctx.Err() != nil {
-				return
-			}
-			e.execute(ctx, claimedRun)
-		}
+		e.execute(ctx, claimed)
 	}
 }
 
@@ -300,7 +291,7 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 		reporter.keepAlive(jobCtx, e.cfg.Heartbeat)
 	}()
 
-	result, err := handler.Run(jobCtx, JobContext{
+	result, err := runHandler(jobCtx, handler, JobContext{
 		JobID:      job.ID,
 		RunID:      run.ID,
 		Name:       job.Name,
@@ -340,6 +331,12 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 		outcome.ErrorDetails = errorDetails(map[string]any{
 			"code": "interrupted", "job_type": job.JobType, "message": err.Error(),
 		})
+	case err != nil && errors.Is(err, errHandlerPanic):
+		outcome.Status = scheduler.RunError
+		outcome.Error = ptr(err.Error())
+		outcome.ErrorDetails = errorDetails(map[string]any{
+			"code": "handler_panic", "job_type": job.JobType, "message": err.Error(),
+		})
 	case err != nil:
 		outcome.Status = scheduler.RunError
 		outcome.Error = ptr(err.Error())
@@ -351,11 +348,27 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 	e.finish(ctx, run, outcome)
 }
 
+// errHandlerPanic marks a handler that panicked: the run fails, the executor
+// keeps its loop.
+var errHandlerPanic = errors.New("паника обработчика")
+
+// runHandler runs the handler with the panic isolated into an error, so one
+// broken job type cannot take the executor down with it.
+func runHandler(ctx context.Context, handler Handler, job JobContext, report Reporter) (result json.RawMessage, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("maintenance: handler panicked", "run", job.RunID, "type", job.JobType, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("%w: %v", errHandlerPanic, r)
+		}
+	}()
+	return handler.Run(ctx, job, report)
+}
+
 // finish writes the terminal state and logs it.
 func (e *Executor) finish(ctx context.Context, run scheduler.Run, outcome scheduler.RunOutcome) {
 	// The executor's own context may already be cancelled by shutdown; the
 	// outcome of a job that started still needs recording.
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbCallTimeout)
 	defer cancel()
 	written, err := e.store.FinishRun(writeCtx, run.ID, e.cfg.WorkerID, outcome)
 	switch {
@@ -407,7 +420,9 @@ func (r *leaseReporter) Report(progress Progress, checkpoint json.RawMessage) bo
 	r.mu.Lock()
 	r.last = progress
 	r.mu.Unlock()
-	ok, err := r.store.SaveProgress(context.WithoutCancel(r.ctx), r.runID, r.worker, scheduler.ProgressUpdate{
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), dbCallTimeout)
+	defer cancel()
+	ok, err := r.store.SaveProgress(writeCtx, r.runID, r.worker, r.lease, scheduler.ProgressUpdate{
 		Progress:   raw,
 		Checkpoint: checkpoint,
 	})
@@ -444,7 +459,9 @@ func (r *leaseReporter) keepAlive(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ok, err := r.store.Heartbeat(context.WithoutCancel(ctx), r.runID, r.worker, r.lease)
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbCallTimeout)
+			ok, err := r.store.Heartbeat(writeCtx, r.runID, r.worker, r.lease)
+			cancel()
 			if err != nil {
 				slog.Warn("maintenance: heartbeat failed", "run", r.runID, "error", err)
 				continue

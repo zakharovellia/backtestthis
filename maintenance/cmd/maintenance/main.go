@@ -98,13 +98,11 @@ func run() error {
 		scheduler.NewRedisSubscriber(rdb),
 		registry,
 		maintenance.Config{
-			WorkerID:        cfg.WorkerID,
-			Lease:           cfg.Lease,
-			Heartbeat:       cfg.Heartbeat,
-			Poll:            cfg.Poll,
-			RecoverInterval: cfg.Recover,
-			Batch:           cfg.Batch,
-			RunTimeout:      cfg.RunTimeout,
+			WorkerID:   cfg.WorkerID,
+			Lease:      cfg.Lease,
+			Heartbeat:  cfg.Heartbeat,
+			Poll:       cfg.Poll,
+			RunTimeout: cfg.RunTimeout,
 		},
 	)
 	slog.Info("maintenance: configured", "worker", executor.WorkerID(), "types", registry.Types())

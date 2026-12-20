@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,13 +74,24 @@ func (f *fakeStore) EnqueueDueRuns(_ context.Context, now time.Time) ([]schedule
 	return nil, nil
 }
 
-func (f *fakeStore) RecoverStaleRuns(_ context.Context, _ int) ([]scheduler.ClaimedRun, error) {
+func (f *fakeStore) RecoverStaleRuns(_ context.Context) (scheduler.Recovery, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	recovered := []scheduler.ClaimedRun{}
+	recovery := scheduler.Recovery{}
+	now := time.Now()
 	for i := range f.runs {
 		run := &f.runs[i]
-		if run.Status != scheduler.RunRunning || run.LeaseUntil == nil || run.LeaseUntil.After(time.Now()) {
+		if run.Status != scheduler.RunRunning || run.LeaseUntil == nil || run.LeaseUntil.After(now) {
+			continue
+		}
+		if run.Attempt >= f.jobByID(run.JobID).MaxAttempts {
+			message := "аренда прогона истекла, попытки исчерпаны"
+			run.Status = scheduler.RunError
+			run.Error = &message
+			run.ErrorDetails = json.RawMessage(`{"code":"attempts_exhausted"}`)
+			run.FinishedAt = &now
+			run.LeaseUntil = nil
+			recovery.Exhausted++
 			continue
 		}
 		run.Status = scheduler.RunPending
@@ -87,19 +99,18 @@ func (f *fakeStore) RecoverStaleRuns(_ context.Context, _ int) ([]scheduler.Clai
 		run.LeaseUntil = nil
 		run.HeartbeatAt = nil
 		run.Attempt++
-		recovered = append(recovered, scheduler.ClaimedRun{Run: *run, Job: f.jobByID(run.JobID)})
+		recovery.Requeued++
 	}
-	return recovered, nil
+	return recovery, nil
 }
 
-func (f *fakeStore) ClaimRuns(_ context.Context, workerID string, limit int, lease time.Duration) ([]scheduler.ClaimedRun, error) {
+func (f *fakeStore) ClaimNextRun(_ context.Context, workerID string, lease time.Duration) (scheduler.ClaimedRun, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	claimed := []scheduler.ClaimedRun{}
 	now := time.Now()
 	for i := range f.runs {
 		run := &f.runs[i]
-		if run.Status != scheduler.RunPending || len(claimed) >= limit {
+		if run.Status != scheduler.RunPending {
 			continue
 		}
 		run.Status = scheduler.RunRunning
@@ -108,9 +119,9 @@ func (f *fakeStore) ClaimRuns(_ context.Context, workerID string, limit int, lea
 		run.HeartbeatAt = &now
 		leaseUntil := now.Add(lease)
 		run.LeaseUntil = &leaseUntil
-		claimed = append(claimed, scheduler.ClaimedRun{Run: *run, Job: f.jobByID(run.JobID)})
+		return scheduler.ClaimedRun{Run: *run, Job: f.jobByID(run.JobID)}, true, nil
 	}
-	return claimed, nil
+	return scheduler.ClaimedRun{}, false, nil
 }
 
 func (f *fakeStore) Heartbeat(_ context.Context, runID uuid.UUID, workerID string, lease time.Duration) (bool, error) {
@@ -137,7 +148,7 @@ func (f *fakeStore) Heartbeat(_ context.Context, runID uuid.UUID, workerID strin
 	return false, nil
 }
 
-func (f *fakeStore) SaveProgress(_ context.Context, runID uuid.UUID, workerID string, update scheduler.ProgressUpdate) (bool, error) {
+func (f *fakeStore) SaveProgress(_ context.Context, runID uuid.UUID, workerID string, lease time.Duration, update scheduler.ProgressUpdate) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failProgress != nil {
@@ -148,6 +159,10 @@ func (f *fakeStore) SaveProgress(_ context.Context, runID uuid.UUID, workerID st
 		if run.ID != runID || run.Status != scheduler.RunRunning || run.WorkerID == nil || *run.WorkerID != workerID {
 			continue
 		}
+		now := time.Now()
+		leaseUntil := now.Add(lease)
+		run.HeartbeatAt = &now
+		run.LeaseUntil = &leaseUntil
 		run.Progress = update.Progress
 		if len(update.Checkpoint) > 0 {
 			run.Checkpoint = update.Checkpoint
@@ -185,36 +200,6 @@ func (f *fakeStore) jobByID(id uuid.UUID) scheduler.Job {
 		}
 	}
 	return scheduler.Job{}
-}
-
-// --- Store surface the API uses (unused here, present for the interface) --
-
-func (f *fakeStore) ListJobs(context.Context) ([]scheduler.Job, error) { return f.jobs, nil }
-func (f *fakeStore) GetJob(context.Context, uuid.UUID) (scheduler.Job, error) {
-	return scheduler.Job{}, scheduler.ErrNotFound
-}
-func (f *fakeStore) InsertJob(_ context.Context, job scheduler.Job) (scheduler.Job, error) {
-	return f.insertJob(job), nil
-}
-func (f *fakeStore) UpdateJob(context.Context, scheduler.Job, time.Time) (scheduler.Job, error) {
-	return scheduler.Job{}, scheduler.ErrNotFound
-}
-func (f *fakeStore) DeleteJob(context.Context, uuid.UUID) error { return nil }
-func (f *fakeStore) InsertRun(_ context.Context, run scheduler.Run, _ bool) (scheduler.Run, error) {
-	return f.insertRun(run), nil
-}
-func (f *fakeStore) ListRuns(context.Context, scheduler.RunsFilter) ([]scheduler.Run, int, error) {
-	return nil, 0, nil
-}
-func (f *fakeStore) GetRun(_ context.Context, id uuid.UUID) (scheduler.Run, error) {
-	run, ok := f.run(id)
-	if !ok {
-		return scheduler.Run{}, scheduler.ErrRunNotFound
-	}
-	return run, nil
-}
-func (f *fakeStore) CancelRun(_ context.Context, id uuid.UUID) (scheduler.Run, error) {
-	return scheduler.Run{}, scheduler.ErrRunNotFound
 }
 
 // --- Wake-up subscriber ---------------------------------------------------
@@ -461,6 +446,49 @@ func TestExecutorRecordsHandlerFailure(t *testing.T) {
 	}
 }
 
+func TestExecutorIsolatesHandlerPanicAndKeepsGoing(t *testing.T) {
+	store := newFakeStore()
+	store.insertJob(quoteJob(scheduler.QuoteBybit))
+	panicking := store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	next := store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	var calls atomic.Int32
+	handler := &recorderHandler{code: scheduler.QuoteBybit,
+		run: func(context.Context, maintenance.JobContext, maintenance.Reporter) (json.RawMessage, error) {
+			if calls.Add(1) == 1 {
+				panic("boom")
+			}
+			return json.RawMessage(`{"ok":true}`), nil
+		}}
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(handler),
+		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second})
+	defer cancel()
+
+	waitFor(t, "both queued runs to finish", func() bool {
+		first, _ := store.run(panicking.ID)
+		second, _ := store.run(next.ID)
+		return first.FinishedAt != nil && second.FinishedAt != nil
+	})
+	first, _ := store.run(panicking.ID)
+	if first.Status != scheduler.RunError {
+		t.Fatalf("panic status %q, want error", first.Status)
+	}
+	var details map[string]any
+	if err := json.Unmarshal(first.ErrorDetails, &details); err != nil {
+		t.Fatalf("error_details %s: %v", first.ErrorDetails, err)
+	}
+	if details["code"] != "handler_panic" {
+		t.Errorf("error_details %v, want the panic named", details)
+	}
+	second, _ := store.run(next.ID)
+	if second.Status != scheduler.RunSuccess {
+		t.Errorf("next run status %q, want the executor to keep going", second.Status)
+	}
+}
+
 func TestExecutorFailsRunWithNoHandler(t *testing.T) {
 	store := newFakeStore()
 	store.insertJob(quoteJob(scheduler.QuoteHyperliquid))
@@ -684,6 +712,43 @@ func TestExecutorRecoversStaleLeaseAndReruns(t *testing.T) {
 	}
 	if got.WorkerID == nil || *got.WorkerID != "recoverer" {
 		t.Errorf("worker_id %v, want the recovering worker", got.WorkerID)
+	}
+}
+
+func TestExecutorExhaustsStaleRunAttempts(t *testing.T) {
+	store := newFakeStore()
+	store.insertJob(quoteJob(scheduler.QuoteBybit))
+	// A run whose container died on its last attempt: recovery must fail it
+	// instead of requeuing it forever.
+	dead := time.Now().Add(-time.Minute)
+	worker := "dead-worker"
+	run := store.insertRun(scheduler.Run{
+		JobID: store.jobs[0].ID, Status: scheduler.RunRunning, Trigger: scheduler.TriggerSchedule,
+		Attempt: 3, StartedAt: &dead, WorkerID: &worker, LeaseUntil: &dead, HeartbeatAt: &dead,
+	})
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(),
+		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second, WorkerID: "recoverer"})
+	defer cancel()
+
+	waitFor(t, "the exhausted run to fail", func() bool {
+		got, _ := store.run(run.ID)
+		return got.Status == scheduler.RunError
+	})
+	got, _ := store.run(run.ID)
+	if got.FinishedAt == nil {
+		t.Error("an exhausted run has no finished_at")
+	}
+	if got.Attempt != 3 {
+		t.Errorf("attempt %d, want it spent", got.Attempt)
+	}
+	var details map[string]any
+	if err := json.Unmarshal(got.ErrorDetails, &details); err != nil {
+		t.Fatalf("error_details %s: %v", got.ErrorDetails, err)
+	}
+	if details["code"] != "attempts_exhausted" {
+		t.Errorf("error_details %v, want the exhausted attempt named", details)
 	}
 }
 

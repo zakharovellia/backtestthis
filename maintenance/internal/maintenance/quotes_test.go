@@ -112,7 +112,7 @@ func TestQuoteHandlerFailsTheRunWhenNothingLoaded(t *testing.T) {
 
 func TestQuoteHandlerStopsOnAFatalError(t *testing.T) {
 	loader := newFakeQuoteLoader("finam", "AAA", "BBB")
-	loader.fatalErr = folding("%w: нет секрета token", quoteload.ErrNotConfigured)
+	loader.fatalErr = fmt.Errorf("%w: нет секрета token", quoteload.ErrNotConfigured)
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteFinam, loader)
 	_, err := handler.Run(t.Context(),
 		quoteJobContext(t, scheduler.QuoteFinam, `{"symbols":[],"depth_mode":"days","depth_days":7}`),
@@ -132,8 +132,9 @@ func TestQuoteHandlerResumesFromTheCheckpoint(t *testing.T) {
 	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
 	reporter := &recordReporter{}
 	job := quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`)
-	// The checkpoint of a run that finished two instruments of three.
-	job.Checkpoint = json.RawMessage(`{"processed":2,"candles":6}`)
+	// The checkpoint of a run that finished two instruments of three: the
+	// cursor names the next instrument, not a position in a list.
+	job.Checkpoint = json.RawMessage(`{"symbol":"CCC"}`)
 
 	if _, err := handler.Run(t.Context(), job, reporter); err != nil {
 		t.Fatal(err)
@@ -142,11 +143,64 @@ func TestQuoteHandlerResumesFromTheCheckpoint(t *testing.T) {
 	if len(loaded) != 1 || loaded[0] != "CCC" {
 		t.Fatalf("loaded %v, want only the remaining instrument", loaded)
 	}
-	if got := reporter.progresses[0]; got.ProcessedInstruments != 2 || got.CandlesLoaded != 6 {
-		t.Errorf("first progress %+v, want the checkpoint counters", got)
+	if got := reporter.progresses[0]; got.ProcessedInstruments != 2 || got.CandlesLoaded != 0 || got.CurrentSymbol != "CCC" {
+		t.Errorf("first progress %+v, want the resolved position and this run's counters", got)
 	}
-	if got := reporter.lastProgress(); got.ProcessedInstruments != 3 || got.CandlesLoaded != 9 {
-		t.Errorf("last progress %+v, want the carried counters plus the new page", got)
+	if got := reporter.lastProgress(); got.ProcessedInstruments != 3 || got.CandlesLoaded != 3 {
+		t.Errorf("last progress %+v, want the carried position plus the new page", got)
+	}
+}
+
+func TestQuoteHandlerResumesBySymbolWhenTheCatalogShifts(t *testing.T) {
+	// "NEW" was listed after the checkpoint was written. An index into the
+	// old catalog would now name the wrong instrument, so the resume must
+	// find "BBB" by name.
+	loader := newFakeQuoteLoader("bybit", "AAA", "NEW", "BBB", "CCC")
+	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
+	reporter := &recordReporter{}
+	job := quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`)
+	job.Checkpoint = json.RawMessage(`{"symbol":"BBB","bars":{"tf":"1min","to":42}}`)
+
+	if _, err := handler.Run(t.Context(), job, reporter); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loader.loadedSymbols()
+	if len(loaded) != 2 || loaded[0] != "BBB" || loaded[1] != "CCC" {
+		t.Fatalf("loaded %v, want BBB resumed at its new position and CCC after it", loaded)
+	}
+	// The saved Bars cursor was handed to the loader, which finished BBB
+	// without relisting it, and only CCC stored candles in this run.
+	if got := reporter.progresses[0]; got.ProcessedInstruments != 2 || got.CurrentSymbol != "BBB" {
+		t.Errorf("first progress %+v, want BBB resolved by name at index 2", got)
+	}
+	if got := reporter.lastProgress(); got.CandlesLoaded != 3 {
+		t.Errorf("last progress %+v, want only the candles of CCC", got)
+	}
+}
+
+func TestQuoteHandlerRewindsWhenTheSavedSymbolIsDelisted(t *testing.T) {
+	loader := newFakeQuoteLoader("bybit", "AAA", "BBB")
+	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
+	reporter := &recordReporter{}
+	job := quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`)
+	// The saved symbol left the catalog. Its cursor must not go to another
+	// instrument: a reopened symbol is not the symbol that was being loaded.
+	job.Checkpoint = json.RawMessage(`{"symbol":"OLD","bars":{"tf":"1D","to":99}}`)
+
+	if _, err := handler.Run(t.Context(), job, reporter); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loader.loadedSymbols()
+	if len(loaded) != 2 || loaded[0] != "AAA" || loaded[1] != "BBB" {
+		t.Fatalf("loaded %v, want the whole list from the head", loaded)
+	}
+	if got := reporter.progresses[0]; got.ProcessedInstruments != 0 || got.CurrentSymbol != "AAA" {
+		t.Errorf("first progress %+v, want the rewind to the head", got)
+	}
+	// Both instruments loaded their pages: the foreign Daily cursor was not
+	// reused, which would have finished AAA without storing anything.
+	if got := reporter.lastProgress(); got.CandlesLoaded != 6 {
+		t.Errorf("last progress %+v, want every instrument loaded from the head", got)
 	}
 }
 
@@ -257,18 +311,3 @@ func TestQuoteHandlerClearsTheCheckpointAfterAPass(t *testing.T) {
 		t.Errorf("progress %+v, want the candles of the finished pass kept", got)
 	}
 }
-
-// folding builds an error that wraps the cause and reports the run as fatal, the
-// way an exchange loader reports a missing credential.
-func folding(format string, cause error) error {
-	return fatal{failure: fmt.Errorf(format, cause)}
-}
-
-// fatal is the test-side run-wide error, mirroring the quoteload marker.
-type fatal struct{ failure error }
-
-func (f fatal) Error() string { return f.failure.Error() }
-
-func (f fatal) Unwrap() error { return f.failure }
-
-func (f fatal) Fatal() bool { return true }

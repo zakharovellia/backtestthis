@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
@@ -70,53 +71,58 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 		params:      params,
 		report:      report,
 		instruments: instruments,
-		cursor:      decodeQuoteCursor(job.Checkpoint),
 		started:     time.Now(),
 	}
-	state.cursor.clamp(len(instruments))
+	// Resolve the resume point by symbol, not by index: the catalog changes
+	// between runs, so a saved position would name a different instrument.
+	// An unknown symbol rewinds to the head, the safe direction.
+	if saved := decodeQuoteCursor(job.Checkpoint); saved.Symbol != "" {
+		if index := slices.Index(instruments, saved.Symbol); index >= 0 {
+			state.processed = index
+			state.symbol = saved.Symbol
+			state.bars = saved.Bars
+		}
+	}
+	if state.symbol == "" && len(instruments) > 0 {
+		state.symbol = instruments[0]
+	}
 	if !state.publish() {
 		return nil, context.Canceled
 	}
 
-	for index := state.cursor.Processed; index < len(instruments); index++ {
+	for index := state.processed; index < len(instruments); index++ {
 		if report.Cancelled() {
 			return nil, context.Canceled
 		}
 		state.symbol = instruments[index]
-		state.cursor.Symbol = state.symbol
-		if !state.publish() {
-			return nil, context.Canceled
-		}
-		next, err := h.loader.Load(ctx, state.symbol, params,
-			quoteload.EncodeCursor(state.cursor.Bars), state)
+		next, err := h.loader.Load(ctx, state.symbol, params, quoteload.EncodeCursor(state.bars), state)
 		switch {
 		case err == nil:
 		case errors.Is(err, context.Canceled), errors.Is(err, quoteload.ErrCancelled):
 			// The executor classifies a context error as an interrupted run and
 			// leaves the checkpoint in place, so the next attempt resumes here.
 			return nil, context.Canceled
-		case errors.Is(err, context.DeadlineExceeded), isFatal(err):
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, quoteload.ErrNotConfigured):
 			return nil, fmt.Errorf("%s: %w", state.symbol, err)
 		default:
 			state.fail(state.symbol, err)
-			state.cursor.Processed = index + 1
-			state.cursor.Bars = nil
-			state.cursor.Symbol = ""
+			state.advance(index)
 			if !state.publish() {
 				return nil, context.Canceled
 			}
 			continue
 		}
-		state.cursor.Bars = next
 		if next != nil {
 			// The loader handed the instrument back unfinished: the run ends
 			// here and the next one resumes from exactly this cursor.
+			state.bars = next
 			state.message = "продолжение загрузки " + state.symbol + " в следующем прогоне"
-			state.publish()
+			if !state.publish() {
+				return nil, context.Canceled
+			}
 			return state.result(), nil
 		}
-		state.cursor.Processed = index + 1
-		state.cursor.Symbol = ""
+		state.advance(index)
 		if !state.publish() {
 			return nil, context.Canceled
 		}
@@ -124,14 +130,6 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 
 	if len(state.failed) == len(instruments) && len(instruments) > 0 {
 		return nil, fmt.Errorf("%w: ни один инструмент не загружен (%d)", ErrAllInstrumentsFailed, len(instruments))
-	}
-	// A completed pass rewinds the checkpoint: the next run starts from the head
-	// of the list, where the per-instrument stored bounds make the walk cheap
-	// and the instruments that failed here get another try. The final progress
-	// still reports what this run stored.
-	state.message = ""
-	if !state.report.Report(state.progress(), json.RawMessage(`{}`)) {
-		return nil, context.Canceled
 	}
 	return state.result(), nil
 }
@@ -141,37 +139,46 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 // see a failed run instead of a green one with zero candles.
 var ErrAllInstrumentsFailed = errors.New("ни один инструмент не загружен")
 
-// Report records one stored page and keeps the run alive.
-func (s *quoteRun) Report(candles int, symbol string, cursor *quoteload.Cursor) bool {
-	s.cursor.Candles += candles
-	if cursor != nil {
-		s.cursor.Bars = cursor
-	}
-	s.cursor.Symbol = symbol
+// Report records one stored page and keeps the run alive. It never touches
+// the current symbol: the walk owns it, so a loader cannot move the resume
+// point to a name the instrument list does not contain.
+func (s *quoteRun) Report(candles int, _ string, cursor *quoteload.Cursor) bool {
+	s.candles += candles
+	s.bars = cursor
 	return s.publish()
 }
 
 // Cancelled reports whether the run must stop.
 func (s *quoteRun) Cancelled() bool { return s.report.Cancelled() }
 
-// isFatal reports whether the error stops the whole run: a missing credential
-// or endpoint fails every remaining instrument the same way.
-func isFatal(err error) bool {
-	var runWide interface{ Fatal() bool }
-	return errors.As(err, &runWide) && runWide.Fatal()
-}
-
-// quoteRun is the handler's live state of one run.
+// quoteRun is the handler's live state of one run. The counters are
+// per-run: they describe what this attempt has done, not what the job has
+// stored in total.
 type quoteRun struct {
 	provider    string
 	params      scheduler.QuoteParams
 	report      Reporter
 	instruments []string
-	cursor      quoteCursor
+	processed   int
+	candles     int
 	symbol      string
+	bars        *quoteload.Cursor
 	message     string
 	started     time.Time
 	failed      []failedInstrument
+}
+
+// advance moves the run past the instrument at index: it is done either way,
+// and the checkpoint names the next instrument so a crash from here on
+// resumes at the right place.
+func (s *quoteRun) advance(index int) {
+	s.processed++
+	s.bars = nil
+	if index+1 < len(s.instruments) {
+		s.symbol = s.instruments[index+1]
+	} else {
+		s.symbol = ""
+	}
 }
 
 // fail records one instrument the run could not load.
@@ -182,16 +189,16 @@ func (s *quoteRun) fail(symbol string, err error) {
 // publish writes the live counters and the checkpoint to the run row. It
 // reports whether the handler may continue.
 func (s *quoteRun) publish() bool {
-	return s.report.Report(s.progress(), encodeQuoteCursor(s.cursor))
+	return s.report.Report(s.progress(), encodeQuoteCursor(quoteCursor{Symbol: s.symbol, Bars: s.bars}))
 }
 
 // progress renders the live counters.
 func (s *quoteRun) progress() Progress {
 	return Progress{
 		TotalInstruments:     len(s.instruments),
-		ProcessedInstruments: s.cursor.Processed,
-		CandlesLoaded:        s.cursor.Candles,
-		CurrentSymbol:        s.cursor.Symbol,
+		ProcessedInstruments: s.processed,
+		CandlesLoaded:        s.candles,
+		CurrentSymbol:        s.symbol,
 		Message:              s.message,
 	}
 }
@@ -201,7 +208,7 @@ func (s *quoteRun) result() json.RawMessage {
 	raw, err := json.Marshal(map[string]any{
 		"provider":           s.provider,
 		"instruments":        len(s.instruments),
-		"candles_loaded":     s.cursor.Candles,
+		"candles_loaded":     s.candles,
 		"failed_instruments": len(s.failed),
 		"failures":           s.failed,
 		"depth_mode":         s.params.DepthMode,
@@ -236,24 +243,14 @@ func NewQuoteHandlers(loaders ...NamedLoader) []Handler {
 	return handlers
 }
 
-// quoteCursor is the checkpoint shape a quote load resumes from: how many
-// instruments are done, the candles counted so far, the in-flight symbol, and
-// its loader cursor.
+// quoteCursor is the checkpoint a quote load resumes from: the instrument to
+// load next and the loader cursor inside it. Both fields are optional, so a
+// finished pass encodes {} and the next run starts from the head, where the
+// per-instrument stored bounds make the walk cheap and the instruments that
+// failed get another try.
 type quoteCursor struct {
-	Processed int               `json:"processed"`
-	Candles   int               `json:"candles"`
-	Symbol    string            `json:"symbol,omitempty"`
-	Bars      *quoteload.Cursor `json:"bars,omitempty"`
-}
-
-// clamp keeps the resume index inside the instrument list.
-func (c *quoteCursor) clamp(total int) {
-	if c.Processed < 0 {
-		c.Processed = 0
-	}
-	if c.Processed > total {
-		c.Processed = total
-	}
+	Symbol string            `json:"symbol,omitempty"`
+	Bars   *quoteload.Cursor `json:"bars,omitempty"`
 }
 
 // decodeQuoteCursor reads a checkpoint written by encodeQuoteCursor. An empty

@@ -234,13 +234,12 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	const deadWorker = "crashed-container"
-	claimed, err := store.ClaimRuns(ctx, deadWorker, 1, time.Minute)
-	if err != nil || len(claimed) != 1 {
-		t.Fatalf("claim as the crashed container: %v %v", claimed, err)
+	if _, ok, err := store.ClaimNextRun(ctx, deadWorker, time.Minute); err != nil || !ok {
+		t.Fatalf("claim as the crashed container: ok=%v err=%v", ok, err)
 	}
-	if ok, err := store.SaveProgress(ctx, run.ID, deadWorker, scheduler.ProgressUpdate{
+	if ok, err := store.SaveProgress(ctx, run.ID, deadWorker, time.Minute, scheduler.ProgressUpdate{
 		Progress:   json.RawMessage(`{"total_instruments":1,"processed_instruments":0}`),
-		Checkpoint: json.RawMessage(`{"processed":0,"candles":0}`),
+		Checkpoint: json.RawMessage(`{"symbol":"ETH","bars":{"tf":"1min","to":42}}`),
 	}); err != nil || !ok {
 		t.Fatalf("seed checkpoint ok=%v err=%v", ok, err)
 	}
@@ -268,6 +267,95 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 	}
 	if recovered.WorkerID == nil || *recovered.WorkerID != "healthy-worker" {
 		t.Errorf("worker_id %v, want the recovering container", recovered.WorkerID)
+	}
+}
+
+func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	svc := scheduler.NewService(store).WithNotifier(scheduler.NewRedisNotifier(env.rdb))
+	seconds := 3600
+	later := time.Now().UTC().Add(time.Hour)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "live inherit", JobType: scheduler.QuoteBybit, Enabled: true,
+		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+		Params:    json.RawMessage(`{"symbols":[],"depth_mode":"days","depth_days":7}`),
+		NextRunAt: &later,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The loader hands AAA back unfinished once, the way a run whose time
+	// budget ended stops mid-instrument.
+	loader := newFakeQuoteLoader("bybit", "AAA", "BBB")
+	loader.unfinished = 1
+	env.startExecutorWith(t, "inherit-worker", time.Minute,
+		maintenance.NewRegistry(maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)))
+
+	first, err := svc.RunNow(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForLive(t, "the first run to finish", func() bool {
+		got, err := store.GetRun(ctx, first.ID)
+		return err == nil && got.FinishedAt != nil
+	})
+	finished, err := store.GetRun(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Status != scheduler.RunSuccess {
+		t.Fatalf("first run status %q (error: %v)", finished.Status, finished.Error)
+	}
+	var cursor map[string]any
+	if err := json.Unmarshal(finished.Checkpoint, &cursor); err != nil {
+		t.Fatalf("first run checkpoint %s: %v", finished.Checkpoint, err)
+	}
+	bars, _ := cursor["bars"].(map[string]any)
+	if cursor["symbol"] != "AAA" || bars == nil || bars["to"] != float64(42) {
+		t.Fatalf("first run checkpoint %s, want the unfinished AAA cursor", finished.Checkpoint)
+	}
+
+	// The next run inherits that cursor through the same insert the API and
+	// the due sweep use, so it resumes inside AAA instead of from the head.
+	second, err := svc.RunNow(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor = nil
+	if err := json.Unmarshal(second.Checkpoint, &cursor); err != nil {
+		t.Fatalf("second run checkpoint %s: %v", second.Checkpoint, err)
+	}
+	if cursor["symbol"] != "AAA" || cursor["bars"] == nil {
+		t.Fatalf("second run checkpoint %s, want the inherited cursor", second.Checkpoint)
+	}
+	waitForLive(t, "the second run to finish", func() bool {
+		got, err := store.GetRun(ctx, second.ID)
+		return err == nil && got.FinishedAt != nil
+	})
+
+	loaded := loader.loadedSymbols()
+	// Run 1 opened AAA and stopped; run 2 resumed AAA off its cursor and
+	// walked on to BBB.
+	if len(loaded) != 3 || loaded[0] != "AAA" || loaded[1] != "AAA" || loaded[2] != "BBB" {
+		t.Fatalf("loaded %v, want the second run to resume at AAA and then load BBB", loaded)
+	}
+	replayed, err := store.GetRun(ctx, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.Status != scheduler.RunSuccess {
+		t.Fatalf("second run status %q (error: %v)", replayed.Status, replayed.Error)
+	}
+	cursor = nil
+	if err := json.Unmarshal(replayed.Checkpoint, &cursor); err != nil {
+		t.Fatalf("second run checkpoint %s: %v", replayed.Checkpoint, err)
+	}
+	if len(cursor) != 0 {
+		t.Errorf("second run checkpoint %s, want a cleared cursor after the pass", replayed.Checkpoint)
 	}
 }
 

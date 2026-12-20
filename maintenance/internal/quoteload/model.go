@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/timeframe"
 )
 
 // ErrNotConfigured marks a missing credential or endpoint: the run cannot work
@@ -53,27 +55,19 @@ func fatal(err error) error {
 	return fatalError{err: err}
 }
 
-// Timeframe is one interval the quotes table stores. The DB constraint of
-// backtestthis.quotes allows exactly these two values; every other interval
-// the API serves is aggregated from minute bars.
-type Timeframe string
+// Timeframe is one interval the quotes table stores. The backend's timeframe
+// package owns the values and the width of one candle, so the loader and the
+// store cannot disagree about which intervals exist.
+type Timeframe = timeframe.Timeframe
 
 // The stored timeframes, in load order.
 const (
-	Minute Timeframe = "1min"
-	Daily  Timeframe = "1D"
+	Minute = timeframe.Minute
+	Daily  = timeframe.Daily
 )
 
 // Timeframes lists the stored intervals in load order.
-var Timeframes = []Timeframe{Minute, Daily}
-
-// Step returns the width of one candle of the timeframe.
-func (t Timeframe) Step() time.Duration {
-	if t == Daily {
-		return 24 * time.Hour
-	}
-	return time.Minute
-}
+var Timeframes = timeframe.Stored
 
 // Candle is one closed OHLCV bar. Time is the bar's opening instant in UTC.
 type Candle struct {
