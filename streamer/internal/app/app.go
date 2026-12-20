@@ -148,13 +148,13 @@ func (a *App) syncStream(ctx context.Context, symbol string, current *running, n
 	case open && current.streamCancel == nil:
 		streamCtx, cancel := context.WithCancel(ctx)
 		current.streamCancel = cancel
-		stream := provider.NewStream(
-			current.adapter,
-			current.sub,
-			a.handler(symbol),
-			provider.DefaultDialer(),
-			a.options.Log.With("provider", current.sub.Provider, "symbol", symbol),
-		)
+		stream := provider.NewStream(provider.StreamConfig{
+			Adapter: current.adapter,
+			Sub:     current.sub,
+			Handler: a.handler(symbol),
+			Dialer:  provider.DefaultDialer(),
+			Log:     a.options.Log.With("provider", current.sub.Provider, "symbol", symbol),
+		})
 		go stream.Run(streamCtx)
 		a.options.Log.Info("подписка открыта",
 			"symbol", symbol, "provider", current.sub.Provider, "external", current.sub.ExternalSymbol)
@@ -174,7 +174,7 @@ func (a *App) stopAll() {
 
 // handler пишет минуты инструмента в Redis.
 func (a *App) handler(symbol string) provider.Handler {
-	return func(tick model.Tick) {
+	return func(_ context.Context, tick model.Tick) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := a.options.Pipeline.Push(ctx, symbol, tick); err != nil {
@@ -194,10 +194,6 @@ func sameSubscription(current, next providers.Subscription) bool {
 // backfill закрывает пропуск между последней известной минутой инструмента и
 // текущей: читает историю провайдера и кладёт минуты в окно live:bars.
 func (a *App) backfill(ctx context.Context, adapter provider.Adapter, sub providers.Subscription) {
-	historian, ok := adapter.(provider.Historian)
-	if !ok {
-		return
-	}
 	from, err := a.gapStart(ctx, sub)
 	if err != nil {
 		a.options.Log.Warn("догон: не удалось найти начало пропуска", "symbol", sub.Symbol, "error", err)
@@ -207,7 +203,7 @@ func (a *App) backfill(ctx context.Context, adapter provider.Adapter, sub provid
 	if !from.Before(to) {
 		return
 	}
-	bars, err := historian.History(ctx, sub, from, to)
+	bars, err := adapter.History(ctx, sub, from, to)
 	if err != nil {
 		a.options.Log.Warn("догон не удался", "symbol", sub.Symbol, "error", err)
 		return

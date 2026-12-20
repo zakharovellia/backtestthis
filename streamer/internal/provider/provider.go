@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,24 +20,29 @@ import (
 )
 
 // Handler — приём обновления свечи инструмента.
-type Handler func(tick model.Tick)
+type Handler func(ctx context.Context, tick model.Tick)
 
-// Adapter — протокол провайдера в одном соединении.
-type Adapter interface {
-	Name() string
-	// Connect готовит соединение (Finam открывает JWT-сессию) и отдаёт
-	// заголовки WebSocket-рукопожатия.
-	Connect(ctx context.Context, sub providers.Subscription) (http.Header, error)
-	// SubscribeFrame — кадр подписки на инструмент.
-	SubscribeFrame(sub providers.Subscription) []byte
-	// PingFrame — кадр keep-alive; nil, если провайдер его не требует.
-	PingFrame() []byte
-	// Read — разбор кадра в обновления свечи; nil — кадр служебный.
-	Read(frame []byte) []model.Tick
+// Codec — разбор кадров соединения в обновления свечей.
+type Codec interface {
+	Read(frame []byte, now time.Time) ([]model.Tick, error)
 }
 
-// Historian — REST-история минут для догона пропусков.
-type Historian interface {
+// Session — подготовленное провайдером соединение: заголовки рукопожатия,
+// кадр подписки и кодек кадров. Кодек хранит состояние кадра, поэтому он
+// собирается заново на каждое соединение.
+type Session struct {
+	Headers   http.Header
+	Subscribe []byte
+	Codec     Codec
+}
+
+// Adapter — протокол провайдера: WebSocket-поток и REST-история.
+type Adapter interface {
+	// Open готовит соединение (Finam открывает JWT-сессию) и отдаёт
+	// заголовки рукопожатия, кадр подписки и кодек кадров.
+	Open(ctx context.Context, sub providers.Subscription) (Session, error)
+	// Ping — кадр прикладного keep-alive; nil, если провайдер его не требует.
+	Ping() []byte
 	// History читает минутные свечи в полуоткрытом диапазоне [from, to).
 	History(ctx context.Context, sub providers.Subscription, from, to time.Time) ([]model.Bar, error)
 }
@@ -50,20 +57,115 @@ func DefaultDialer() Dialer {
 	return &websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 }
 
-// num — число из JSON, которое провайдеры отдают строкой или числом.
-type num float64
+// NewHTTPClient — штатный HTTP-клиент адаптеров.
+func NewHTTPClient() *http.Client {
+	return &http.Client{Timeout: 30 * time.Second}
+}
 
-func (n *num) UnmarshalJSON(data []byte) error {
-	raw := strings.Trim(string(data), `"`)
-	if raw == "" || raw == "null" {
+// decimal — строгое число JSON. Провайдеры отдают цену строкой, числом или
+// обёрткой Finam {"value":"12.3"}; пустое значение остаётся !ok, а битый
+// синтаксис, NaN, Inf или отрицательное число роняют разбор.
+type decimal struct {
+	value float64
+	ok    bool
+}
+
+func (d *decimal) UnmarshalJSON(data []byte) error {
+	raw := bytes.TrimSpace(data)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	switch raw[0] {
+	case '{':
+		var wrapper struct {
+			Value json.RawMessage `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &wrapper); err != nil {
+			return fmt.Errorf("decimal: %w", err)
+		}
+		if len(wrapper.Value) == 0 {
+			return nil
+		}
+		return d.UnmarshalJSON(wrapper.Value)
+	case '"':
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return fmt.Errorf("decimal: %w", err)
+		}
+		return d.set(text)
+	default:
+		return d.set(string(raw))
+	}
+}
+
+func (d *decimal) set(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return nil
 	}
 	value, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return fmt.Errorf("num: %w", err)
+		return fmt.Errorf("decimal: %w", err)
 	}
-	*n = num(value)
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return fmt.Errorf("decimal: не конечное число %q", raw)
+	}
+	if value < 0 {
+		return fmt.Errorf("decimal: отрицательное число %q", raw)
+	}
+	d.value = value
+	d.ok = true
 	return nil
+}
+
+// price — цена свечи; отсутствующая или нулевая цена не превращается в 0.0.
+func (d decimal) price() (float64, bool) {
+	if !d.ok || d.value <= 0 {
+		return 0, false
+	}
+	return d.value, true
+}
+
+// volume — объём свечи; отсутствующее значение даёт 0.
+func (d decimal) volume() float64 {
+	if !d.ok {
+		return 0
+	}
+	return d.value
+}
+
+// parsePositiveFloat читает цену из строки REST-ответа.
+func parsePositiveFloat(raw string) (float64, bool) {
+	value, ok := parseNonNegativeFloat(raw)
+	if !ok || value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// parseNonNegativeFloat читает неотрицательное число из строки.
+func parseNonNegativeFloat(raw string) (float64, bool) {
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// filterAndSortBars оставляет свечи в полуоткрытом диапазоне [from, to) и
+// сортирует их по возрастанию времени.
+func filterAndSortBars(bars []model.Bar, from, to time.Time) []model.Bar {
+	filtered := make([]model.Bar, 0, len(bars))
+	for _, bar := range bars {
+		if bar.Datetime.Time().Before(from) || !bar.Datetime.Time().Before(to) {
+			continue
+		}
+		filtered = append(filtered, bar)
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].Datetime.Time().Before(filtered[j].Datetime.Time())
+	})
+	return filtered
 }
 
 // msToTime — миллисекунды unix в UTC.
@@ -80,7 +182,35 @@ func marshalNoEscape(value any) []byte {
 	return bytes.TrimRight(buf.Bytes(), "\n")
 }
 
-// httpJSON выполняет HTTP-запрос и разбирает JSON-ответ.
+// statusError — ответ с не-2xx кодом; тело сохраняется, чтобы вызывающий мог
+// узнать документированный отказ, а лог получил контекст.
+type statusError struct {
+	Code int
+	Body string
+}
+
+func (e *statusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("статус %d", e.Code)
+	}
+	return fmt.Sprintf("статус %d: %s", e.Code, e.Body)
+}
+
+// statusBodyLimit — сколько рун тела ошибки оставляем в сообщении.
+const statusBodyLimit = 256
+
+// clipBody обрезает тело ответа, чтобы сообщение об ошибке осталось читаемым.
+func clipBody(payload []byte) string {
+	text := strings.TrimSpace(string(payload))
+	runes := []rune(text)
+	if len(runes) > statusBodyLimit {
+		return string(runes[:statusBodyLimit]) + "…"
+	}
+	return text
+}
+
+// httpJSON выполняет HTTP-запрос и разбирает JSON-ответ. Не-2xx отдаётся
+// *statusError, чтобы вызывающий мог отличить протухшую сессию от отказа.
 func httpJSON(ctx context.Context, client *http.Client, method, address string, body []byte, headers map[string]string, dst any) error {
 	var reader io.Reader
 	if body != nil {
@@ -106,7 +236,7 @@ func httpJSON(ctx context.Context, client *http.Client, method, address string, 
 		return err
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("статус %d", response.StatusCode)
+		return &statusError{Code: response.StatusCode, Body: clipBody(payload)}
 	}
 	return json.Unmarshal(payload, dst)
 }

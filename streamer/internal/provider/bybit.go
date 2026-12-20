@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,69 +23,92 @@ type Bybit struct {
 // NewBybit собирает адаптер; nil-клиент заменяется штатным.
 func NewBybit(client *http.Client) *Bybit {
 	if client == nil {
-		client = http.DefaultClient
+		client = NewHTTPClient()
 	}
 	return &Bybit{client: client}
 }
 
-// Name — код провайдера.
-func (*Bybit) Name() string { return "bybit" }
-
-// Connect — публичный канал, подготовка не нужна.
-func (*Bybit) Connect(context.Context, providers.Subscription) (http.Header, error) {
-	return nil, nil
+// Open — публичный канал, подготовка не нужна.
+func (*Bybit) Open(_ context.Context, sub providers.Subscription) (Session, error) {
+	return Session{
+		Subscribe: marshalNoEscape(map[string]any{
+			"op":   "subscribe",
+			"args": []string{"kline.1." + sub.ExternalSymbol},
+		}),
+		Codec: bybitCodec{},
+	}, nil
 }
 
-// SubscribeFrame подписывается на минутные свечи инструмента.
-func (*Bybit) SubscribeFrame(sub providers.Subscription) []byte {
-	return marshalNoEscape(map[string]any{
-		"op":   "subscribe",
-		"args": []string{"kline.1." + sub.ExternalSymbol},
-	})
-}
-
-// PingFrame — прикладной ping V5 (сервер отвечает pong).
-func (*Bybit) PingFrame() []byte { return []byte(`{"op":"ping"}`) }
+// Ping — прикладной ping V5 (сервер отвечает pong).
+func (*Bybit) Ping() []byte { return []byte(`{"op":"ping"}`) }
 
 type bybitFrame struct {
-	Topic string       `json:"topic"`
-	Data  []bybitKline `json:"data"`
+	Topic   string       `json:"topic"`
+	Success *bool        `json:"success"`
+	RetMsg  string       `json:"ret_msg"`
+	Data    []bybitKline `json:"data"`
 }
 
 type bybitKline struct {
-	Start   int64 `json:"start"`
-	Open    num   `json:"open"`
-	High    num   `json:"high"`
-	Low     num   `json:"low"`
-	Close   num   `json:"close"`
-	Volume  num   `json:"volume"`
-	Confirm bool  `json:"confirm"`
+	Start   int64   `json:"start"`
+	Open    decimal `json:"open"`
+	High    decimal `json:"high"`
+	Low     decimal `json:"low"`
+	Close   decimal `json:"close"`
+	Volume  decimal `json:"volume"`
+	Confirm bool    `json:"confirm"`
 }
 
-// Read разбирает кадр kline; confirm означает закрытую свечу.
-func (*Bybit) Read(frame []byte) []model.Tick {
+type bybitCodec struct{}
+
+// Read разбирает кадр kline; confirm означает закрытую свечу. Отказ подписки
+// отдаётся ошибкой, чтобы поток переподключился, а не молчал.
+func (bybitCodec) Read(frame []byte, _ time.Time) ([]model.Tick, error) {
 	var parsed bybitFrame
 	if err := json.Unmarshal(frame, &parsed); err != nil {
-		return nil
+		return nil, fmt.Errorf("bybit: кадр: %w", err)
+	}
+	if parsed.Success != nil && !*parsed.Success {
+		message := strings.TrimSpace(parsed.RetMsg)
+		if message == "" {
+			message = "подписка отклонена"
+		}
+		return nil, fmt.Errorf("bybit: %s", message)
 	}
 	if !strings.HasPrefix(parsed.Topic, "kline.") {
-		return nil
+		return nil, nil
 	}
 	ticks := make([]model.Tick, 0, len(parsed.Data))
 	for _, kline := range parsed.Data {
+		open, ok := kline.Open.price()
+		if !ok {
+			continue
+		}
+		high, ok := kline.High.price()
+		if !ok {
+			continue
+		}
+		low, ok := kline.Low.price()
+		if !ok {
+			continue
+		}
+		closePrice, ok := kline.Close.price()
+		if !ok {
+			continue
+		}
 		ticks = append(ticks, model.Tick{
 			Bar: model.Bar{
 				Datetime: model.NewStamp(msToTime(kline.Start)),
-				Open:     float64(kline.Open),
-				High:     float64(kline.High),
-				Low:      float64(kline.Low),
-				Close:    float64(kline.Close),
-				Volume:   float64(kline.Volume),
+				Open:     open,
+				High:     high,
+				Low:      low,
+				Close:    closePrice,
+				Volume:   kline.Volume.volume(),
 			},
 			Closed: kline.Confirm,
 		})
 	}
-	return ticks
+	return ticks, nil
 }
 
 type bybitHistory struct {
@@ -130,9 +152,6 @@ func (b *Bybit) History(ctx context.Context, sub providers.Subscription, from, t
 			if bar.Datetime.Time().Before(oldest) {
 				oldest = bar.Datetime.Time()
 			}
-			if bar.Datetime.Time().Before(from) || !bar.Datetime.Time().Before(to) {
-				continue
-			}
 			bars = append(bars, bar)
 		}
 		if len(response.Result.List) < 1000 || !oldest.Before(cursor) {
@@ -140,10 +159,7 @@ func (b *Bybit) History(ctx context.Context, sub providers.Subscription, from, t
 		}
 		cursor = oldest
 	}
-	sort.Slice(bars, func(i, j int) bool {
-		return bars[i].Datetime.Time().Before(bars[j].Datetime.Time())
-	})
-	return bars, nil
+	return filterAndSortBars(bars, from, to), nil
 }
 
 // bybitRow — строка kline: [start, open, high, low, close, volume, turnover].
@@ -155,20 +171,32 @@ func bybitRow(row []string) (model.Bar, bool) {
 	if err != nil {
 		return model.Bar{}, false
 	}
-	values := make([]float64, 0, 4)
-	for _, raw := range row[1:6] {
-		value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-		if err != nil {
-			return model.Bar{}, false
-		}
-		values = append(values, value)
+	open, ok := parsePositiveFloat(row[1])
+	if !ok {
+		return model.Bar{}, false
+	}
+	high, ok := parsePositiveFloat(row[2])
+	if !ok {
+		return model.Bar{}, false
+	}
+	low, ok := parsePositiveFloat(row[3])
+	if !ok {
+		return model.Bar{}, false
+	}
+	closePrice, ok := parsePositiveFloat(row[4])
+	if !ok {
+		return model.Bar{}, false
+	}
+	volume, ok := parseNonNegativeFloat(row[5])
+	if !ok {
+		return model.Bar{}, false
 	}
 	return model.Bar{
 		Datetime: model.NewStamp(msToTime(start)),
-		Open:     values[0],
-		High:     values[1],
-		Low:      values[2],
-		Close:    values[3],
-		Volume:   values[4],
+		Open:     open,
+		High:     high,
+		Low:      low,
+		Close:    closePrice,
+		Volume:   volume,
 	}, true
 }

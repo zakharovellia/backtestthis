@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,6 +111,36 @@ func TestBybitHistory(t *testing.T) {
 	}
 }
 
+func TestBybitHistoryDropsBadRows(t *testing.T) {
+	from := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	to := from.Add(3 * time.Minute)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rows := [][]string{
+			{fmt.Sprint(from.UnixMilli()), "1", "1", "1", "1", "1", "0"},
+			{fmt.Sprint(from.Add(time.Minute).UnixMilli()), "NaN", "1", "1", "1", "1", "0"},
+			{fmt.Sprint(from.Add(2 * time.Minute).UnixMilli()), "-1", "1", "1", "1", "1", "0"},
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0,
+			"retMsg":  "OK",
+			"result":  map[string]any{"list": rows},
+		})
+	}))
+	defer server.Close()
+
+	sub := providers.Subscription{
+		ExternalSymbol: "BTCUSDT",
+		Route:          providers.QuoteRoute{HistoryURL: server.URL},
+	}
+	bars, err := NewBybit(server.Client()).History(context.Background(), sub, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bars) != 1 || bars[0].Close != 1 {
+		t.Fatalf("свечи: %+v", bars)
+	}
+}
+
 func TestBybitHistoryPaginates(t *testing.T) {
 	to := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
 	from := to.Add(-2000 * time.Minute)
@@ -179,23 +210,17 @@ func TestFinamHistory(t *testing.T) {
 				t.Errorf("query: %s", r.URL.RawQuery)
 			}
 			_, _ = fmt.Fprint(w, `{"bars":[
-				{"timestamp":"2026-12-03T10:02:00Z","open":"3","high":"3","low":"3","close":"3","volume":"3"},
-				{"timestamp":"2026-12-03T10:00:00Z","open":"2","high":"2","low":"2","close":"2","volume":"2"},
-				{"timestamp":"2026-12-03T09:59:00Z","open":"1","high":"1","low":"1","close":"1","volume":"1"}]}`)
+				{"timestamp":"2026-12-03T10:02:00Z","open":{"value":"3"},"high":"3","low":"3","close":"3","volume":"3"},
+				{"timestamp":"2026-12-03T10:00:00Z","open":{"value":"2"},"high":"2","low":"2","close":"2","volume":"2"},
+				{"timestamp":"2026-12-03T10:01:00Z","open":{"value":"9"},"high":"9","low":"9","close":"9","volume":"9","is_data_snapshot":true},
+				{"timestamp":"2026-12-03T09:59:00Z","open":{"value":"1"},"high":"1","low":"1","close":"1","volume":"1"}]}`)
 		default:
 			t.Errorf("запрос: %s %s", r.Method, r.URL.Path)
 		}
 	}))
 	defer server.Close()
 
-	sub := providers.Subscription{
-		ExternalSymbol: "SBER",
-		ExternalMarket: "MISX",
-		Route: providers.QuoteRoute{
-			HistoryURL: server.URL,
-			Connection: &providers.Connection{Secrets: map[string]string{"token": "tok-123"}},
-		},
-	}
+	sub := finamSub(server.URL, "tok-123")
 	bars, err := NewFinam(server.Client()).History(context.Background(), sub, from, to)
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +234,74 @@ func TestFinamHistory(t *testing.T) {
 	if !bars[1].Datetime.Time().Equal(from.Add(2*time.Minute)) || bars[1].Close != 3 {
 		t.Fatalf("вторая свеча: %+v", bars[1])
 	}
-	if !strings.Contains(fmt.Sprint(sub.ExternalSymbol, sub.ExternalMarket), "SBERMISX") {
-		t.Fatal("фикстура сломана")
+}
+
+// TestFinamHistoryRefreshesExpiredSession proves a 401 drops the cached JWT,
+// mints a new one, and repeats the request once.
+func TestFinamHistoryRefreshesExpiredSession(t *testing.T) {
+	from := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	to := from.Add(2 * time.Minute)
+	var posts, gets int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions":
+			_, _ = fmt.Fprintf(w, `{"token":"jwt-%d"}`, atomic.AddInt32(&posts, 1))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/bars"):
+			atomic.AddInt32(&gets, 1)
+			if r.Header.Get("Authorization") == "Bearer jwt-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer jwt-2" {
+				t.Errorf("авторизация: %s", r.Header.Get("Authorization"))
+			}
+			_, _ = fmt.Fprint(w, `{"bars":[{"timestamp":"2026-12-03T10:00:00Z","open":"1","high":"1","low":"1","close":"1","volume":"1"}]}`)
+		default:
+			t.Errorf("запрос: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	bars, err := NewFinam(server.Client()).History(context.Background(), finamSub(server.URL, "tok"), from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bars) != 1 {
+		t.Fatalf("свечи: %+v", bars)
+	}
+	if got := atomic.LoadInt32(&posts); got != 2 {
+		t.Fatalf("сессий открыто: %d", got)
+	}
+	if got := atomic.LoadInt32(&gets); got != 2 {
+		t.Fatalf("запросов истории: %d", got)
+	}
+}
+
+// TestFinamHistoryScrubsSecretAndJWT proves a reflected secret or token never
+// escapes in a History error.
+func TestFinamHistoryScrubsSecretAndJWT(t *testing.T) {
+	const secret = "conn-secret-xyz"
+	const jwt = "jwt-secret-abc"
+	from := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	to := from.Add(2 * time.Minute)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions":
+			_, _ = fmt.Fprintf(w, `{"token":"%s"}`, jwt)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/bars"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprintf(w, "leak jwt=%s secret=%s", r.Header.Get("Authorization"), secret)
+		default:
+			t.Errorf("запрос: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	_, err := NewFinam(server.Client()).History(context.Background(), finamSub(server.URL, secret), from, to)
+	if err == nil {
+		t.Fatal("ожидалась ошибка истории")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), jwt) {
+		t.Fatalf("секрет утёк: %v", err)
 	}
 }

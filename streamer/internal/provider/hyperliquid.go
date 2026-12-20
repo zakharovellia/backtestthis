@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"strings"
 	"time"
 
 	"github.com/zakharovellia/backtestthis/streamer/internal/model"
@@ -21,73 +21,125 @@ type Hyperliquid struct {
 // NewHyperliquid собирает адаптер; nil-клиент заменяется штатным.
 func NewHyperliquid(client *http.Client) *Hyperliquid {
 	if client == nil {
-		client = http.DefaultClient
+		client = NewHTTPClient()
 	}
 	return &Hyperliquid{client: client}
 }
 
-// Name — код провайдера.
-func (*Hyperliquid) Name() string { return "hyperliquid" }
-
-// Connect — публичный канал, подготовка не нужна.
-func (*Hyperliquid) Connect(context.Context, providers.Subscription) (http.Header, error) {
-	return nil, nil
+// Open — публичный канал; кодек хранит состояние переката минуты, поэтому
+// собирается заново на каждое соединение.
+func (*Hyperliquid) Open(_ context.Context, sub providers.Subscription) (Session, error) {
+	return Session{
+		Subscribe: marshalNoEscape(map[string]any{
+			"method": "subscribe",
+			"subscription": map[string]string{
+				"type":     "candle",
+				"coin":     sub.ExternalSymbol,
+				"interval": "1m",
+			},
+		}),
+		Codec: &hyperliquidCodec{},
+	}, nil
 }
 
-// SubscribeFrame подписывается на свечи 1m.
-func (*Hyperliquid) SubscribeFrame(sub providers.Subscription) []byte {
-	return marshalNoEscape(map[string]any{
-		"method": "subscribe",
-		"subscription": map[string]string{
-			"type":     "candle",
-			"coin":     sub.ExternalSymbol,
-			"interval": "1m",
-		},
-	})
-}
+// Ping — Hyperliquid сам шлёт ping, gorilla отвечает pong.
+func (*Hyperliquid) Ping() []byte { return nil }
 
-// PingFrame — Hyperliquid сам шлёт ping, gorilla отвечает pong.
-func (*Hyperliquid) PingFrame() []byte { return nil }
-
+// hyperliquidFrame — кадр канала; data у ошибки строка, у свечи объект.
 type hyperliquidFrame struct {
-	Channel string             `json:"channel"`
-	Data    *hyperliquidCandle `json:"data"`
+	Channel string          `json:"channel"`
+	Data    json.RawMessage `json:"data"`
 }
 
 type hyperliquidCandle struct {
-	Start  int64 `json:"t"`
-	End    int64 `json:"T"`
-	Open   num   `json:"o"`
-	High   num   `json:"h"`
-	Low    num   `json:"l"`
-	Close  num   `json:"c"`
-	Volume num   `json:"v"`
+	Start  int64   `json:"t"`
+	End    int64   `json:"T"`
+	Open   decimal `json:"o"`
+	High   decimal `json:"h"`
+	Low    decimal `json:"l"`
+	Close  decimal `json:"c"`
+	Volume decimal `json:"v"`
 }
 
-func (c hyperliquidCandle) bar() model.Bar {
+func (c hyperliquidCandle) bar() (model.Bar, bool) {
+	open, ok := c.Open.price()
+	if !ok {
+		return model.Bar{}, false
+	}
+	high, ok := c.High.price()
+	if !ok {
+		return model.Bar{}, false
+	}
+	low, ok := c.Low.price()
+	if !ok {
+		return model.Bar{}, false
+	}
+	closePrice, ok := c.Close.price()
+	if !ok {
+		return model.Bar{}, false
+	}
 	return model.Bar{
 		Datetime: model.NewStamp(msToTime(c.Start)),
-		Open:     float64(c.Open),
-		High:     float64(c.High),
-		Low:      float64(c.Low),
-		Close:    float64(c.Close),
-		Volume:   float64(c.Volume),
-	}
+		Open:     open,
+		High:     high,
+		Low:      low,
+		Close:    closePrice,
+		Volume:   c.Volume.volume(),
+	}, true
+}
+
+// hyperliquidCodec следит за перекатом минуты: когда приходит кадр новой
+// минуты, предыдущая досылается закрытой, если её ещё не закрыли.
+type hyperliquidCodec struct {
+	prev       model.Bar
+	has        bool
+	prevClosed bool
 }
 
 // Read разбирает кадр свечи; закрытие определяется по метке конца свечи.
-func (*Hyperliquid) Read(frame []byte) []model.Tick {
+func (c *hyperliquidCodec) Read(frame []byte, now time.Time) ([]model.Tick, error) {
 	var parsed hyperliquidFrame
 	if err := json.Unmarshal(frame, &parsed); err != nil {
-		return nil
+		return nil, fmt.Errorf("hyperliquid: кадр: %w", err)
 	}
-	if parsed.Channel != "candle" || parsed.Data == nil {
-		return nil
+	switch parsed.Channel {
+	case "error":
+		var message string
+		if err := json.Unmarshal(parsed.Data, &message); err != nil || strings.TrimSpace(message) == "" {
+			message = "подписка отклонена"
+		}
+		return nil, fmt.Errorf("hyperliquid: %s", strings.TrimSpace(message))
+	case "candle":
+	default:
+		return nil, nil
 	}
-	return []model.Tick{{
-		Bar:    parsed.Data.bar(),
-		Closed: parsed.Data.End <= time.Now().UnixMilli(),
-	}}
+	var candle hyperliquidCandle
+	if err := json.Unmarshal(parsed.Data, &candle); err != nil {
+		return nil, fmt.Errorf("hyperliquid: свеча: %w", err)
+	}
+	bar, ok := candle.bar()
+	if !ok {
+		return nil, nil
+	}
+
+	var ticks []model.Tick
+	if c.has {
+		switch {
+		case bar.Datetime.Time().Before(c.prev.Datetime.Time()):
+			return nil, nil
+		case bar.Datetime.Time().After(c.prev.Datetime.Time()):
+			if !c.prevClosed {
+				ticks = append(ticks, model.Tick{Bar: c.prev, Closed: true})
+			}
+			c.prevClosed = false
+		}
+	}
+	closed := candle.End <= now.UnixMilli()
+	c.prev = bar
+	c.has = true
+	c.prevClosed = c.prevClosed || closed
+	ticks = append(ticks, model.Tick{Bar: bar, Closed: closed})
+	return ticks, nil
 }
 
 // History читает минуты через candleSnapshot.
@@ -111,14 +163,11 @@ func (h *Hyperliquid) History(ctx context.Context, sub providers.Subscription, f
 	}
 	bars := make([]model.Bar, 0, len(candles))
 	for _, candle := range candles {
-		bar := candle.bar()
-		if bar.Datetime.Time().Before(from) || !bar.Datetime.Time().Before(to) {
+		bar, ok := candle.bar()
+		if !ok {
 			continue
 		}
 		bars = append(bars, bar)
 	}
-	sort.Slice(bars, func(i, j int) bool {
-		return bars[i].Datetime.Time().Before(bars[j].Datetime.Time())
-	})
-	return bars, nil
+	return filterAndSortBars(bars, from, to), nil
 }
