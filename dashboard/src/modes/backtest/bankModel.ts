@@ -20,7 +20,11 @@ export function bankScope(
   if (tab === 'mine') {
     return login ? strategies.filter((strategy) => strategy.owner === login) : []
   }
-  return strategies.filter((strategy) => strategy.is_public)
+  return strategies.filter(
+    (strategy) =>
+      strategy.is_public ||
+      (login !== null && strategy.owner === login && Boolean(strategy.generation_status)),
+  )
 }
 
 export function bankOwners(
