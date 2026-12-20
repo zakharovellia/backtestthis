@@ -103,7 +103,10 @@ type hyperliquidMeta struct {
 // fetchHyperliquidInstruments lists the perpetual universe; every live
 // coin lands on the HYPERLIQUID exchange with no external market
 // qualifier. Delisted coins are skipped: the exchange keeps them in the
-// universe for settlement only.
+// universe for settlement only. The catalog symbol is the upper-cased
+// coin, the one canonical form the instrument sync and the quote loader
+// agree on; the exchange's own casing (kPEPE) rides along as the provider
+// name, because candleSnapshot and the candle stream only answer it.
 func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base string, spec Spec) ([]FetchedInstrument, error) {
 	body, err := json.Marshal(map[string]string{"type": "meta"})
 	if err != nil {
@@ -128,8 +131,9 @@ func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base 
 			continue
 		}
 		instruments = append(instruments, FetchedInstrument{
-			Symbol:   coin.Name,
-			Exchange: spec.InstrumentExchanges[0],
+			Symbol:         strings.ToUpper(coin.Name),
+			ExternalSymbol: coin.Name,
+			Exchange:       spec.InstrumentExchanges[0],
 		})
 	}
 	return instruments, nil

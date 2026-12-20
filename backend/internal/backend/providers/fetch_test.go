@@ -313,3 +313,37 @@ func TestFinamInstrumentsRejectsALoopingCursor(t *testing.T) {
 		t.Fatalf("err = %v, want ErrRefused", err)
 	}
 }
+
+// hyperliquidMetaMixedCase mirrors the live meta answer where the exchange
+// spells a coin in mixed case (kPEPE) and another in the plain upper case.
+const hyperliquidMetaMixedCase = `{"universe":[
+ {"name":"kPEPE","szDecimals":0},
+ {"name":"BTC","szDecimals":5},
+ {"name":"MATIC","szDecimals":1,"isDelisted":true}
+]}`
+
+// TestHyperliquidInstrumentsUseTheCanonicalSymbol pins the catalog side of
+// the Hyperliquid casing contract: the symbol the sync writes is the upper-
+// cased coin, while external_symbol keeps the casing candleSnapshot and the
+// candle stream require.
+func TestHyperliquidInstrumentsUseTheCanonicalSymbol(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(hyperliquidMetaMixedCase))
+	}))
+	defer server.Close()
+
+	instruments, err := fetchHyperliquidInstruments(context.Background(), server.Client(), server.URL, mustSpec(t, "hyperliquid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instruments) != 2 {
+		t.Fatalf("instruments = %v, want the two live coins", bybitSymbols(instruments))
+	}
+	pepe := instruments[0]
+	if pepe.Symbol != "KPEPE" || pepe.providerName() != "kPEPE" {
+		t.Errorf("kPEPE landed as symbol %q external %q, want KPEPE/kPEPE", pepe.Symbol, pepe.providerName())
+	}
+	if btc := instruments[1]; btc.Symbol != "BTC" || btc.providerName() != "BTC" {
+		t.Errorf("BTC landed as symbol %q external %q", btc.Symbol, btc.providerName())
+	}
+}

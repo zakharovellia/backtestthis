@@ -37,12 +37,27 @@ type Viewer struct {
 }
 
 // FetchedInstrument is one instrument a provider reports for sync.
+// Symbol is the canonical catalog name (upper-cased); ExternalSymbol is
+// the provider's own name for the instrument and rides into the mapping,
+// so a coin the exchange spells kPEPE keeps that casing at the exchange
+// while the catalog keeps one KPEPE row.
 type FetchedInstrument struct {
-	Symbol   string
-	Exchange string
-	Type     *string
-	Country  *string
-	Market   *string
+	Symbol         string
+	ExternalSymbol string
+	Exchange       string
+	Type           *string
+	Country        *string
+	Market         *string
+}
+
+// providerName is the name the exchange knows the instrument by: the
+// explicit external symbol when the fetch reported one, the catalog symbol
+// otherwise.
+func (i FetchedInstrument) providerName() string {
+	if i.ExternalSymbol != "" {
+		return i.ExternalSymbol
+	}
+	return i.Symbol
 }
 
 // LimitsUpdate carries the full new risk-limit state of one account.
@@ -644,7 +659,9 @@ func samePtr(a, b *string) bool {
 }
 
 // upsertMapping activates the mapping of one instrument, updating its
-// external market and reopening the validity window.
+// external market and reopening the validity window. The mapping holds
+// the provider's own instrument name, so a coin the exchange spells kPEPE
+// keeps that casing at the exchange while the catalog keeps one KPEPE row.
 func upsertMapping(ctx context.Context, tx pgx.Tx, symbolID uuid.UUID, providerCode string, instrument FetchedInstrument) error {
 	_, err := tx.Exec(ctx,
 		`INSERT INTO backtestthis.symbol_provider_mappings
@@ -652,7 +669,7 @@ func upsertMapping(ctx context.Context, tx pgx.Tx, symbolID uuid.UUID, providerC
 		VALUES ($1, $2, $3, $4, true, CURRENT_DATE)
 		ON CONFLICT (symbol_id, provider_code, external_symbol) DO UPDATE SET
 			external_market = EXCLUDED.external_market, is_active = true, valid_to = NULL`,
-		symbolID, providerCode, instrument.Symbol, instrument.Market)
+		symbolID, providerCode, instrument.providerName(), instrument.Market)
 	return err
 }
 

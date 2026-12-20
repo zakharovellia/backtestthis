@@ -433,7 +433,10 @@ func TestGetLastQuote(t *testing.T) {
 	store := newFakeStore()
 	seedMarketWorld(store)
 	hot := newFakeHot()
-	hot.last["SBER"] = marketBar{Datetime: time.Date(2026, 12, 4, 7, 11, 0, 0, time.UTC), Open: 10.5, High: 12, Low: 10, Close: 11.5, Volume: 4}
+	// The streamer's live:bars window holds the same closed minute its
+	// newest member reports, so both reads agree.
+	hot.bars["SBER"] = []marketBar{{Datetime: time.Date(2026, 12, 4, 7, 11, 0, 0, time.UTC), Open: 10.5, High: 12, Low: 10, Close: 11.5, Volume: 4}}
+	hot.last["SBER"] = hot.bars["SBER"][0]
 	handler := newMarketServer(store, hot)
 
 	rec := doRequest(t, handler, "/api/GetLastQuote?symbol=SBER&exchange=MOEX", withCookie(researcherCookieToken))
@@ -499,9 +502,11 @@ func TestGetLastQuote(t *testing.T) {
 	if payload["quote"].(map[string]any)["datetime"] != "2026-12-04T00:00:00Z" {
 		t.Errorf("daily last quote %v", payload)
 	}
+	// The derived 5min bucket follows the newest minute across both
+	// stores: the hot 07:11 minute opens the bucket 07:10.
 	rec = doRequest(t, handler, "/api/GetLastQuote?symbol=SBER&exchange=MOEX&interval=5min", withCookie(researcherCookieToken))
 	payload = parseJSON(t, rec.Body.String())
-	if payload["quote"].(map[string]any)["datetime"] != "2026-12-04T07:05:00Z" {
+	if payload["quote"].(map[string]any)["datetime"] != "2026-12-04T07:10:00Z" {
 		t.Errorf("5min last quote %v", payload)
 	}
 	rec = doRequest(t, handler, "/api/GetLastQuote?symbol=SBER&exchange=MOEX&interval=7min", withCookie(researcherCookieToken))

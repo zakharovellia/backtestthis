@@ -188,6 +188,9 @@ type QuoteSeries struct {
 // Quotes answers the bars of one interval between the inclusive bounds.
 // Minute bars merge the stored history with the hot layer, stored rows
 // winning on a datetime conflict; the hot layer never fails the read.
+// Derived intervals aggregate the same merged minute series, so a bucket
+// spanning stored and hot minutes keeps one open, one close, the true
+// extremes, and every minute's volume exactly once.
 func (s *Service) Quotes(ctx context.Context, symbol, exchange string, from, to time.Time, interval string) (QuoteSeries, error) {
 	row, exchangeCode, err := s.resolve(ctx, symbol, exchange)
 	if err != nil {
@@ -196,11 +199,10 @@ func (s *Service) Quotes(ctx context.Context, symbol, exchange string, from, to 
 	series := QuoteSeries{Symbol: row.Symbol, Exchange: exchangeCode, Interval: interval, Bars: []Bar{}}
 	switch interval {
 	case "1min":
-		stored, err := s.store.OneMinute(ctx, row.ID, from, to)
+		series.Bars, err = s.minuteSeries(ctx, row, from, to)
 		if err != nil {
 			return QuoteSeries{}, err
 		}
-		series.Bars = s.mergeHot(ctx, row.Symbol, from, to, stored)
 	case "1D":
 		series.Bars, err = s.store.Daily(ctx, row.ID, from, to)
 		if err != nil {
@@ -211,11 +213,11 @@ func (s *Service) Quotes(ctx context.Context, symbol, exchange string, from, to 
 		if !ok {
 			return QuoteSeries{}, ErrUnknownInterval
 		}
-		stored, err := s.store.OneMinute(ctx, row.ID, from, to)
+		merged, err := s.minuteSeries(ctx, row, from, to)
 		if err != nil {
 			return QuoteSeries{}, err
 		}
-		series.Bars = Aggregate(stored, step)
+		series.Bars = Aggregate(merged, step)
 	}
 	return series, nil
 }
@@ -252,6 +254,16 @@ func (s *Service) mergeHot(ctx context.Context, symbol string, from, to time.Tim
 	return bars
 }
 
+// minuteSeries is the stored history of a window merged with the hot
+// layer, the minute series every interval aggregates.
+func (s *Service) minuteSeries(ctx context.Context, row Symbol, from, to time.Time) ([]Bar, error) {
+	stored, err := s.store.OneMinute(ctx, row.ID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	return s.mergeHot(ctx, row.Symbol, from, to, stored), nil
+}
+
 // LastQuote is the newest bar of one interval and whether it is still
 // forming.
 type LastQuote struct {
@@ -262,7 +274,9 @@ type LastQuote struct {
 
 // LastQuote answers the newest of the stored bar and the hot bar. A
 // newer live:open snapshot becomes the forming bar, but only for the
-// minute interval of an active symbol.
+// minute interval of an active symbol. A derived interval aggregates the
+// same merged minute series Quotes reads, so its newest bucket reflects
+// the fresh Redis tail instead of stopping at the stored history.
 func (s *Service) LastQuote(ctx context.Context, symbol, exchange, interval string, includeForming bool) (LastQuote, error) {
 	row, _, err := s.resolve(ctx, symbol, exchange)
 	if err != nil {
@@ -297,20 +311,44 @@ func (s *Service) LastQuote(ctx context.Context, symbol, exchange, interval stri
 		if !ok {
 			return LastQuote{}, ErrUnknownInterval
 		}
-		lastMinute, ok, err := s.store.LastBar(ctx, row.ID, "1min")
+		newest, ok, err := s.newestMinute(ctx, row)
 		if err != nil {
 			return LastQuote{}, err
 		}
-		if ok {
-			bars, err := s.store.OneMinute(ctx, row.ID, bucketOf(lastMinute.Datetime, step), lastMinute.Datetime)
-			if err != nil {
-				return LastQuote{}, err
-			}
-			aggregated := Aggregate(bars, step)
-			if len(aggregated) > 0 {
-				result.Bar, result.Found = aggregated[len(aggregated)-1], true
-			}
+		if !ok {
+			return result, nil
+		}
+		bucket := bucketOf(newest.Datetime, step)
+		merged, err := s.minuteSeries(ctx, row, bucket, newest.Datetime)
+		if err != nil {
+			return LastQuote{}, err
+		}
+		if aggregated := Aggregate(merged, step); len(aggregated) > 0 {
+			result.Bar, result.Found = aggregated[len(aggregated)-1], true
 		}
 	}
 	return result, nil
+}
+
+// newestMinute is the head of the minute series: the newest stored minute,
+// the newest closed live:bars member, and a closed live:open snapshot, the
+// same three sources Quotes merges. A failing hot layer degrades to the
+// stored row.
+func (s *Service) newestMinute(ctx context.Context, row Symbol) (Bar, bool, error) {
+	newest, found, err := s.store.LastBar(ctx, row.ID, "1min")
+	if err != nil {
+		return Bar{}, false, err
+	}
+	newer := func(bar Bar, ok bool) {
+		if ok && (!found || bar.Datetime.After(newest.Datetime)) {
+			newest, found = bar, true
+		}
+	}
+	if hot, ok, err := s.hot.LastHotBar(ctx, row.Symbol); err == nil {
+		newer(hot, ok)
+	}
+	if snapshot, ok, _ := s.hot.OpenSnapshot(ctx, row.Symbol); ok && snapshot.Closed {
+		newer(snapshot.Bar, true)
+	}
+	return newest, found, nil
 }
