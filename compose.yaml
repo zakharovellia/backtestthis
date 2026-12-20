@@ -1,7 +1,7 @@
-# Один файл для локального запуска и сервера.
-#   Локально: docker compose up -d (первый запуск собирает образы; --build после правок Dockerfile).
-#   Сервер:   TAG=<тег> docker compose pull && TAG=<тег> docker compose up -d — образы из GHCR.
-# На сервере всегда pull перед up: иначе compose может собрать образ из исходников вместо скачивания.
+# Единый compose для локального запуска и сервера: образы всегда тянутся из GHCR.
+#   Локально: docker compose up -d. TAG по умолчанию latest; docker compose pull обновляет
+#             уже скачанный образ.
+#   Сервер:   TAG=<тег> docker compose pull && TAG=<тег> docker compose up -d (тег задаёт деплой).
 # PROVIDER_SECRETS_KEY по умолчанию — разработческий: на сервере задайте боевой в .env (deploy/README.md).
 name: backtestthis
 
@@ -48,10 +48,7 @@ services:
     restart: "no"
 
   backend:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backend:${TAG:-local}
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backend:${TAG:-latest}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -76,10 +73,7 @@ services:
   # берёт должные прогоны из PostgreSQL. Отдельный от backend контейнер,
   # поэтому тяжёлая загрузка котировок не занимает его ресурсы.
   maintenance:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/maintenance:${TAG:-local}
-    build:
-      context: .
-      dockerfile: maintenance/cmd/maintenance/Dockerfile
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/maintenance:${TAG:-latest}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -97,12 +91,7 @@ services:
     restart: unless-stopped
 
   dashboard:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:-local}
-    build:
-      context: .
-      dockerfile: dashboard/Dockerfile
-      args:
-        APP_VERSION: ${APP_VERSION:-compose}
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:-latest}
     depends_on:
       backend:
         condition: service_started
@@ -112,10 +101,7 @@ services:
     restart: unless-stopped
 
   streamer:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/streamer:${TAG:-local}
-    build:
-      context: .
-      dockerfile: streamer/cmd/streamer/Dockerfile
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/streamer:${TAG:-latest}
     depends_on:
       migrate:
         condition: service_completed_successfully

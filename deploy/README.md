@@ -19,8 +19,10 @@ compose накатывает `sql/backend/001_init.sql`: схему и стар�
 docker compose up -d
 ```
 
-При первом запуске образы собираются из исходников, `TAG` по умолчанию `local`. После
-правок Dockerfile запускайте `docker compose up -d --build`. Dashboard слушает
+При первом запуске образы скачиваются из GHCR, `TAG` по умолчанию `latest`;
+`docker compose pull` обновляет уже скачанный образ. Сборка из исходников в compose не
+описана: новый образ появляется в GHCR после прогона `Build and deploy`. Если пакеты
+GHCR приватные, выполните `docker login ghcr.io`. Dashboard слушает
 `http://localhost:3000`; postgres, redis, backend и streamer доступны только на
 loopback.
 
@@ -100,8 +102,5 @@ GitHub не хранятся вообще.
 
 ```bash
 cd /opt/backtestthis
-TAG=<прежний тег> docker compose pull
 TAG=<прежний тег> docker compose up -d --remove-orphans
 ```
-
-`pull` обязателен: без него compose может собрать образ из исходников checkout вместо скачивания.
