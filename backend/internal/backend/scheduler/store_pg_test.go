@@ -244,8 +244,10 @@ func TestPgListJobsSortAndLastRun(t *testing.T) {
 		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
 		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
 		TimeoutSeconds: 300, MaxAttempts: 3, Params: []byte(`{}`)}
-	if err := store.SeedSystemJobs(ctx, []scheduler.Job{sysB, sysA}); err != nil {
-		t.Fatal(err)
+	for _, job := range []scheduler.Job{sysB, sysA} {
+		if _, err := store.InsertJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_, err := store.InsertJob(ctx, intervalJob("zeta"))
 	if err != nil {
@@ -343,42 +345,5 @@ func TestPgListRunsFilterPaginationTotal(t *testing.T) {
 	}
 	if total != 3 || len(runs) != 0 {
 		t.Errorf("offset past the end total %d len %d, want 3/0", total, len(runs))
-	}
-}
-
-func TestPgSeedSystemJobsIdempotent(t *testing.T) {
-	store, pool := newPgStore(t)
-	ctx := context.Background()
-	svc := scheduler.NewService(store)
-	if err := svc.SeedSystemJobs(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.SeedSystemJobs(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM scheduled_jobs`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 8 {
-		t.Fatalf("seeded jobs %d, want 8", count)
-	}
-	var cronExpr, tz *string
-	var seconds *int
-	if err := pool.QueryRow(ctx,
-		`SELECT cron_expr, timezone, interval_seconds FROM scheduled_jobs WHERE name = 'quotes.backfill'`).
-		Scan(&cronExpr, &tz, &seconds); err != nil {
-		t.Fatal(err)
-	}
-	if cronExpr == nil || *cronExpr != "0 0 3 * * *" || tz == nil || *tz != "Europe/Moscow" || seconds != nil {
-		t.Errorf("backfill seed cron=%v tz=%v seconds=%v", cronExpr, tz, seconds)
-	}
-	var nextRun *time.Time
-	if err := pool.QueryRow(ctx,
-		`SELECT next_run_at FROM scheduled_jobs WHERE name = 'quotes.freshness.crypto'`).Scan(&nextRun); err != nil {
-		t.Fatal(err)
-	}
-	if nextRun == nil {
-		t.Error("crypto seed has no next_run_at")
 	}
 }

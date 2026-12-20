@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -109,9 +108,6 @@ func run() error {
 	// fallback poll picks up a lost signal.
 	schedulerSvc := scheduler.NewService(scheduler.NewPgStore(pool)).
 		WithNotifier(scheduler.NewRedisNotifier(rdb))
-	if err := schedulerSvc.SeedSystemJobs(ctx); err != nil {
-		return fmt.Errorf("seed system jobs: %w", err)
-	}
 	marketStore := market.NewPgStore(pool)
 	marketHot := market.NewHot(rdb)
 	marketSvc := market.NewService(marketStore, marketHot)

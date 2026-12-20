@@ -234,38 +234,6 @@ func (s *Service) Runs(ctx context.Context, filter RunsFilter) ([]Run, int, erro
 	return s.store.ListRuns(ctx, filter)
 }
 
-// SeedSystemJobs inserts the pinned system job of every registered type
-// once, leaving existing names untouched.
-func (s *Service) SeedSystemJobs(ctx context.Context) error {
-	now := time.Now().UTC()
-	jobs := make([]Job, 0, len(JobTypes()))
-	for _, t := range JobTypes() {
-		job := Job{
-			Name:          t.Code,
-			JobType:       t.Code,
-			Enabled:       true,
-			IsSystem:      true,
-			ScheduleKind:  t.systemSchedule.Kind,
-			OverlapPolicy: PolicyForbid,
-			MisfirePolicy: t.DefaultMisfirePolicy,
-			Params:        t.DefaultParams,
-		}
-		switch t.systemSchedule.Kind {
-		case KindCron:
-			expr, tz := t.systemSchedule.CronExpr, t.systemSchedule.Timezone
-			job.CronExpr, job.Timezone = &expr, &tz
-		case KindInterval:
-			seconds := t.systemSchedule.IntervalSeconds
-			job.IntervalSeconds = &seconds
-		}
-		if err := job.validateAndCompute(now, true); err != nil {
-			return fmt.Errorf("seed %s: %w", t.Code, err)
-		}
-		jobs = append(jobs, job)
-	}
-	return s.store.SeedSystemJobs(ctx, jobs)
-}
-
 // validateAndCompute checks the job against its registry type, fills the
 // type-pinned limits, and computes next_run_at. The once schedule demands a
 // future run_at only when setRunAt says a run_at is being set: the spec pins

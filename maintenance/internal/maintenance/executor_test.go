@@ -216,7 +216,6 @@ func (f *fakeStore) GetRun(_ context.Context, id uuid.UUID) (scheduler.Run, erro
 func (f *fakeStore) CancelRun(_ context.Context, id uuid.UUID) (scheduler.Run, error) {
 	return scheduler.Run{}, scheduler.ErrRunNotFound
 }
-func (f *fakeStore) SeedSystemJobs(context.Context, []scheduler.Job) error { return nil }
 
 // --- Wake-up subscriber ---------------------------------------------------
 

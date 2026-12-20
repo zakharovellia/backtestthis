@@ -8,7 +8,7 @@
 
 | Компонент | Путь | Роль |
 |---|---|---|
-| Реестр типов и расписание | `backend/internal/backend/scheduler/registry.go` | какие типы заданий существуют, их лимиты и системные расписания |
+| Реестр типов и расписание | `backend/internal/backend/scheduler/registry.go` | какие типы заданий существуют, их лимиты и параметры |
 | Математика расписания | `backend/internal/backend/scheduler/schedule.go` | `ComputeNextRun` для cron, interval, once |
 | Store API | `backend/internal/backend/scheduler/store.go` | CRUD заданий и прогонов для HTTP-слоя |
 | Store исполнителя | `backend/internal/backend/scheduler/executor.go` | постановка должных прогонов, захват, аренда, прогресс, восстановление |
@@ -58,16 +58,16 @@ interval, `next_run_at`, политики пересечения и пропус
 
 ## Типы заданий
 
-| Код | Maintenance | Timeout | Min interval | Системное расписание |
-|---|---|---|---|---|
-| `quotes.finam` | да | 3600 с | 60 с | cron `0 20 0 * * *` Europe/Moscow |
-| `quotes.bybit` | да | 3600 с | 60 с | interval 3600 с |
-| `quotes.hyperliquid` | да | 3600 с | 60 с | interval 3600 с |
-| `quotes.freshness.*`, `quotes.backfill`, `quotes.reconcile` | нет | — | — | как было в `001_init.sql` |
+| Код | Maintenance | Timeout | Min interval |
+|---|---|---|---|
+| `quotes.finam` | да | 3600 с | 60 с |
+| `quotes.bybit` | да | 3600 с | 60 с |
+| `quotes.hyperliquid` | да | 3600 с | 60 с |
+| `quotes.freshness.*`, `quotes.backfill`, `quotes.reconcile` | нет | — | — |
 
 `IsMaintenanceJobType(code)` отвечает, исполняет ли тип контейнер
-`maintenance`. `SeedSystemJobs` вставляет по одному системному заданию на тип;
-повторный вызов ничего не меняет, ручные правки расписания переживают деплой.
+`maintenance`. Фоновые задания создаёт только администратор через API
+расписаний; автоматического сида заданий нет.
 
 ### Параметры заданий котировок
 

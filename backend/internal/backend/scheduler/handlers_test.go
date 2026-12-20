@@ -312,9 +312,15 @@ func TestFetchJobsEmptyArrays(t *testing.T) {
 
 func TestFetchJobsSortedSystemFirstLowerName(t *testing.T) {
 	store := newFakeStore()
-	if err := scheduler.NewService(store).SeedSystemJobs(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	next := store.now().Add(time.Minute)
+	finam := intervalJob("quotes.finam")
+	finam.IsSystem = true
+	finam.NextRunAt = &next
+	backfill := intervalJob("quotes.backfill")
+	backfill.IsSystem = true
+	backfill.NextRunAt = &next
+	seedJob(store, finam)
+	seedJob(store, backfill)
 	seedJob(store, intervalJob("zeta"))
 	seedJob(store, intervalJob("Alpha"))
 	seedJob(store, intervalJob("beta"))
@@ -340,9 +346,7 @@ func TestFetchJobsSortedSystemFirstLowerName(t *testing.T) {
 			t.Errorf("jobs[%d] marked system", i)
 		}
 	}
-	wantSystem := []string{
-		"quotes.backfill", "quotes.bybit", "quotes.finam", "quotes.freshness.crypto",
-		"quotes.freshness.moex", "quotes.freshness.moex-night", "quotes.hyperliquid", "quotes.reconcile"}
+	wantSystem := []string{"quotes.backfill", "quotes.finam"}
 	if len(body.SystemJobs) != len(wantSystem) {
 		t.Fatalf("system jobs %d, want %d", len(body.SystemJobs), len(wantSystem))
 	}
@@ -780,15 +784,9 @@ func TestUpdateJobTypeChangeConflicts(t *testing.T) {
 
 func TestUpdateJobSystemGate(t *testing.T) {
 	store := newFakeStore()
-	if err := scheduler.NewService(store).SeedSystemJobs(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var system scheduler.Job
-	for _, j := range store.jobs {
-		if j.Name == "quotes.freshness.crypto" {
-			system = j
-		}
-	}
+	system := intervalJob("quotes.freshness.crypto")
+	system.IsSystem = true
+	system = seedJob(store, system)
 	handler := newSchedulerServer(store)
 
 	rec := doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",

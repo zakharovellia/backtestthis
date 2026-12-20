@@ -23,7 +23,6 @@ type Store interface {
 	ListRuns(ctx context.Context, filter RunsFilter) ([]Run, int, error)
 	GetRun(ctx context.Context, id uuid.UUID) (Run, error)
 	CancelRun(ctx context.Context, id uuid.UUID) (Run, error)
-	SeedSystemJobs(ctx context.Context, jobs []Job) error
 }
 
 // ExecutorStore is the store surface the maintenance executor needs beyond
@@ -313,25 +312,6 @@ func (s *PgStore) ListRuns(ctx context.Context, filter RunsFilter) ([]Run, int, 
 		return nil, 0, err
 	}
 	return runs, total, nil
-}
-
-// SeedSystemJobs inserts the pinned system jobs, skipping names that a live
-// job already holds.
-func (s *PgStore) SeedSystemJobs(ctx context.Context, jobs []Job) error {
-	for _, job := range jobs {
-		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO scheduled_jobs
-				(name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone, interval_seconds,
-				run_at, overlap_policy, misfire_policy, timeout_seconds, max_attempts, params, next_run_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-			ON CONFLICT DO NOTHING`,
-			job.Name, job.Description, job.JobType, job.Enabled, job.IsSystem, job.ScheduleKind, job.CronExpr,
-			job.Timezone, job.IntervalSeconds, job.RunAt, job.OverlapPolicy, job.MisfirePolicy,
-			job.TimeoutSeconds, job.MaxAttempts, job.Params, job.NextRunAt); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func scanJob(row pgx.Row) (Job, error) {

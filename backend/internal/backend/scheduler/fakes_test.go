@@ -181,19 +181,6 @@ func (f *fakeStore) CancelRun(_ context.Context, id uuid.UUID) (scheduler.Run, e
 	return scheduler.Run{}, scheduler.ErrRunNotFound
 }
 
-func (f *fakeStore) SeedSystemJobs(_ context.Context, jobs []scheduler.Job) error {
-	for _, job := range jobs {
-		if f.nameTaken(job.Name, "") {
-			continue
-		}
-		job.ID = uuid.New()
-		job.CreatedAt = f.now()
-		job.UpdatedAt = job.CreatedAt
-		f.jobs = append(f.jobs, job)
-	}
-	return nil
-}
-
 func (f *fakeStore) hasActiveRun(jobID uuid.UUID) bool {
 	for _, r := range f.runs {
 		if r.JobID == jobID && (r.Status == scheduler.RunPending || r.Status == scheduler.RunRunning) {

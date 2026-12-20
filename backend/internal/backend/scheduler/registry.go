@@ -33,16 +33,6 @@ type JobType struct {
 	// than by any HTTP-side worker. The API still schedules it; only the
 	// executor claims its runs.
 	Maintenance bool
-
-	systemSchedule ScheduleSpec
-}
-
-// ScheduleSpec pins the schedule of the system job seeded for a type.
-type ScheduleSpec struct {
-	Kind            string
-	CronExpr        string
-	Timezone        string
-	IntervalSeconds int
 }
 
 // jobTypes is the registry, sorted by code for stable listings.
@@ -57,7 +47,6 @@ var jobTypes = []JobType{
 		MaxAttempts:          3,
 		DefaultMisfirePolicy: MisfireSkip,
 		ValidateParams:       validateEmptyParams,
-		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 300},
 	},
 	{
 		Code:                 "quotes.freshness.moex",
@@ -69,7 +58,6 @@ var jobTypes = []JobType{
 		MaxAttempts:          3,
 		DefaultMisfirePolicy: MisfireSkip,
 		ValidateParams:       validateEmptyParams,
-		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 300},
 	},
 	{
 		Code:                 "quotes.freshness.moex-night",
@@ -81,7 +69,6 @@ var jobTypes = []JobType{
 		MaxAttempts:          3,
 		DefaultMisfirePolicy: MisfireSkip,
 		ValidateParams:       validateEmptyParams,
-		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 300},
 	},
 	{
 		Code:                 "quotes.backfill",
@@ -93,7 +80,6 @@ var jobTypes = []JobType{
 		MaxAttempts:          3,
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateEmptyParams,
-		systemSchedule:       ScheduleSpec{Kind: KindCron, CronExpr: "0 0 3 * * *", Timezone: "Europe/Moscow"},
 	},
 	{
 		Code:                 "quotes.reconcile",
@@ -105,7 +91,6 @@ var jobTypes = []JobType{
 		MaxAttempts:          3,
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateEmptyParams,
-		systemSchedule:       ScheduleSpec{Kind: KindCron, CronExpr: "0 30 3 * * *", Timezone: "Europe/Moscow"},
 	},
 	{
 		Code:                 QuoteFinam,
@@ -119,7 +104,6 @@ var jobTypes = []JobType{
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateQuoteParams,
 		Maintenance:          true,
-		systemSchedule:       ScheduleSpec{Kind: KindCron, CronExpr: "0 20 0 * * *", Timezone: "Europe/Moscow"},
 	},
 	{
 		Code:                 QuoteBybit,
@@ -133,7 +117,6 @@ var jobTypes = []JobType{
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateQuoteParams,
 		Maintenance:          true,
-		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 3600},
 	},
 	{
 		Code:                 QuoteHyperliquid,
@@ -147,7 +130,6 @@ var jobTypes = []JobType{
 		DefaultMisfirePolicy: MisfireRunOnce,
 		ValidateParams:       validateQuoteParams,
 		Maintenance:          true,
-		systemSchedule:       ScheduleSpec{Kind: KindInterval, IntervalSeconds: 3600},
 	},
 }
 
