@@ -1,0 +1,1313 @@
+use crate::artifacts::ArtifactResolver;
+use crate::db::{append_live_redis_bars, load_quotes};
+use crate::lua_engine::{defaults_from_schema, Program, RootSpec};
+use crate::model::{aggregate_bars, annotate_bars, bucket_ts, timeframe_step_secs, Bar};
+use chrono::{DateTime, Datelike, Duration, Utc};
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::runtime::Handle;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BacktestRequest {
+    pub version_hash: String,
+    pub symbol: String,
+    #[serde(default)]
+    pub exchange: Option<String>,
+    pub timeframe: String,
+    pub date_from: DateTime<Utc>,
+    pub date_to: DateTime<Utc>,
+    pub initial_capital: f64,
+    pub position_size_pct: f64,
+    #[serde(default)]
+    pub commission_pct: f64,
+    #[serde(default)]
+    pub slippage_pct: f64,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TradeRow {
+    pub ordinal: i32,
+    pub side: String,
+    pub qty: f64,
+    pub entry_time: DateTime<Utc>,
+    pub entry_price: f64,
+    pub entry_reason: String,
+    pub exit_time: DateTime<Utc>,
+    pub exit_price: f64,
+    pub exit_reason: String,
+    pub pnl_abs: f64,
+    pub pnl_pct: f64,
+    pub bars: i32,
+    pub mae_pct: Option<f64>,
+    pub mfe_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventRow {
+    pub ordinal: i32,
+    pub time: DateTime<Utc>,
+    pub kind: String,
+    pub is_marker: bool,
+    pub side: String,
+    pub trade_ordinal: Option<i32>,
+    pub price: Option<f64>,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
+    pub qty: Option<f64>,
+    pub message: String,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct BacktestOutcome {
+    pub kpis: Value,
+    pub equity: Value,
+    pub monthly_returns: Value,
+    pub pnl_histogram: Value,
+    pub markers: Value,
+    pub trades: Vec<TradeRow>,
+    pub events: Vec<EventRow>,
+    pub trade_count: usize,
+    pub net_profit_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub sharpe: f64,
+    pub warmup_bars: usize,
+    pub resolved_deps: Value,
+}
+
+#[derive(Clone)]
+struct OpenPosition {
+    ordinal: i32,
+    side: String,
+    qty: f64,
+    entry_time: DateTime<Utc>,
+    entry_price: f64,
+    entry_reason: String,
+    stop_loss: Option<f64>,
+    take_profit: Option<f64>,
+    entry_notional: f64,
+    bars: i32,
+    mae_pct: f64,
+    mfe_pct: f64,
+    entry_ts: i64,
+}
+
+fn fnum(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(|x| x.as_f64())
+}
+fn sval(v: &Value, key: &str, default: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn side_sign(side: &str) -> f64 {
+    if side == "short" {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn apply_exit(
+    pos: &mut OpenPosition,
+    price: f64,
+    time: DateTime<Utc>,
+    reason: &str,
+    commission_pct: f64,
+    slippage_pct: f64,
+    cash: &mut f64,
+    trades: &mut Vec<TradeRow>,
+    events: &mut Vec<EventRow>,
+) {
+    let slip = slippage_pct / 100.0;
+    let exit_price = if pos.side == "long" {
+        price * (1.0 - slip)
+    } else {
+        price * (1.0 + slip)
+    };
+    let gross = (exit_price - pos.entry_price) * pos.qty * side_sign(&pos.side);
+    let exit_notional = exit_price * pos.qty;
+    let fee = exit_notional * commission_pct / 100.0;
+    *cash += gross - fee;
+    let pnl_abs = (exit_price - pos.entry_price) * pos.qty * side_sign(&pos.side)
+        - (pos.entry_notional + exit_notional) * commission_pct / 100.0;
+    let pnl_pct = if pos.entry_notional > 0.0 {
+        pnl_abs / pos.entry_notional * 100.0
+    } else {
+        0.0
+    };
+    trades.push(TradeRow {
+        ordinal: pos.ordinal,
+        side: pos.side.clone(),
+        qty: pos.qty,
+        entry_time: pos.entry_time,
+        entry_price: pos.entry_price,
+        entry_reason: pos.entry_reason.clone(),
+        exit_time: time,
+        exit_price,
+        exit_reason: reason.to_string(),
+        pnl_abs,
+        pnl_pct,
+        bars: pos.bars,
+        mae_pct: Some(pos.mae_pct),
+        mfe_pct: Some(pos.mfe_pct),
+    });
+    let kind = match reason {
+        "STOP_LOSS" => "exit_sl",
+        "TAKE_PROFIT" => "exit_tp",
+        "SESSION_END" => "exit_timeout",
+        _ => "exit_timeout",
+    };
+    if events.len() < 20_000 {
+        events.push(EventRow {
+            ordinal: events.len() as i32 + 1,
+            time,
+            kind: kind.to_string(),
+            is_marker: true,
+            side: pos.side.clone(),
+            trade_ordinal: Some(pos.ordinal),
+            price: Some(exit_price),
+            stop_loss: pos.stop_loss,
+            take_profit: pos.take_profit,
+            qty: Some(pos.qty),
+            message: reason.to_string(),
+            payload: serde_json::json!({"pnl_pct": pnl_pct, "pnl_abs": pnl_abs}),
+        });
+    }
+}
+
+fn open_position(
+    side: &str,
+    price: f64,
+    time: DateTime<Utc>,
+    reason: &str,
+    stop_loss: Option<f64>,
+    take_profit: Option<f64>,
+    equity: f64,
+    position_size_pct: f64,
+    commission_pct: f64,
+    slippage_pct: f64,
+    cash: &mut f64,
+    ordinal: i32,
+    events: &mut Vec<EventRow>,
+    kind: &str,
+) -> OpenPosition {
+    let slip = slippage_pct / 100.0;
+    let fill = if side == "long" {
+        price * (1.0 + slip)
+    } else {
+        price * (1.0 - slip)
+    };
+    let notional = (equity * position_size_pct / 100.0).max(0.0);
+    let qty = if fill > 0.0 { notional / fill } else { 0.0 };
+    let fee = notional * commission_pct / 100.0;
+    *cash -= fee;
+    if events.len() < 20_000 {
+        events.push(EventRow {
+            ordinal: events.len() as i32 + 1,
+            time,
+            kind: kind.to_string(),
+            is_marker: true,
+            side: side.to_string(),
+            trade_ordinal: Some(ordinal),
+            price: Some(fill),
+            stop_loss,
+            take_profit,
+            qty: Some(qty),
+            message: reason.to_string(),
+            payload: Value::Object(Map::new()),
+        });
+    }
+    OpenPosition {
+        ordinal,
+        side: side.to_string(),
+        qty,
+        entry_time: time,
+        entry_price: fill,
+        entry_reason: reason.to_string(),
+        stop_loss,
+        take_profit,
+        entry_notional: notional,
+        bars: 0,
+        mae_pct: 0.0,
+        mfe_pct: 0.0,
+        entry_ts: time.timestamp(),
+    }
+}
+
+fn check_stops(
+    pos: &mut OpenPosition,
+    bar: &Bar,
+    commission_pct: f64,
+    slippage_pct: f64,
+    cash: &mut f64,
+    trades: &mut Vec<TradeRow>,
+    events: &mut Vec<EventRow>,
+) -> bool {
+    if pos.qty <= 0.0 {
+        return false;
+    }
+    let (high_move, low_move) = if pos.side == "long" {
+        (
+            (bar.high - pos.entry_price) / pos.entry_price * 100.0,
+            (bar.low - pos.entry_price) / pos.entry_price * 100.0,
+        )
+    } else {
+        (
+            (pos.entry_price - bar.low) / pos.entry_price * 100.0,
+            (pos.entry_price - bar.high) / pos.entry_price * 100.0,
+        )
+    };
+    pos.mfe_pct = pos.mfe_pct.max(high_move);
+    pos.mae_pct = pos.mae_pct.min(low_move);
+
+    let sl_hit = pos
+        .stop_loss
+        .map(|sl| {
+            if pos.side == "long" {
+                bar.low <= sl
+            } else {
+                bar.high >= sl
+            }
+        })
+        .unwrap_or(false);
+    let tp_hit = pos
+        .take_profit
+        .map(|tp| {
+            if pos.side == "long" {
+                bar.high >= tp
+            } else {
+                bar.low <= tp
+            }
+        })
+        .unwrap_or(false);
+    if !sl_hit && !tp_hit {
+        return false;
+    }
+    let exit_price;
+    let reason;
+    if sl_hit && tp_hit {
+        let gap_tp = match pos.take_profit {
+            Some(tp) => {
+                if pos.side == "long" {
+                    bar.open >= tp
+                } else {
+                    bar.open <= tp
+                }
+            }
+            None => false,
+        };
+        if gap_tp {
+            exit_price = pos.take_profit.unwrap();
+            reason = "TAKE_PROFIT";
+        } else {
+            exit_price = pos.stop_loss.unwrap();
+            reason = "STOP_LOSS";
+        }
+    } else if sl_hit {
+        let sl = pos.stop_loss.unwrap();
+        let gap = if pos.side == "long" {
+            bar.open <= sl
+        } else {
+            bar.open >= sl
+        };
+        exit_price = if gap { bar.open } else { sl };
+        reason = "STOP_LOSS";
+    } else {
+        let tp = pos.take_profit.unwrap();
+        let gap = if pos.side == "long" {
+            bar.open >= tp
+        } else {
+            bar.open <= tp
+        };
+        exit_price = if gap { bar.open } else { tp };
+        reason = "TAKE_PROFIT";
+    }
+    apply_exit(
+        pos,
+        exit_price,
+        bar.datetime,
+        reason,
+        commission_pct,
+        slippage_pct,
+        cash,
+        trades,
+        events,
+    );
+    true
+}
+
+fn publish_progress(
+    handle: &Handle,
+    conn: &mut Option<redis::aio::MultiplexedConnection>,
+    run_id: Option<Uuid>,
+    completed: usize,
+    total: usize,
+    stage: &str,
+) {
+    let Some(id) = run_id else { return };
+    if conn.is_none() {
+        if let Ok(client) = redis::Client::open(std::env::var("REDIS_URL").unwrap_or_default()) {
+            if let Ok(c) = handle.block_on(client.get_multiplexed_tokio_connection()) {
+                *conn = Some(c);
+            }
+        }
+    }
+    if let Some(c) = conn.as_mut() {
+        let key = format!("backtestthis:bt:progress:{id}");
+        let _ = handle.block_on(async {
+            let _: redis::RedisResult<()> = c
+                .hset_multiple(
+                    &key,
+                    &[
+                        ("completed", completed.to_string()),
+                        ("total", total.to_string()),
+                        ("stage", stage.to_string()),
+                    ],
+                )
+                .await;
+            let _: redis::RedisResult<bool> = c.expire(&key, 3600).await;
+        });
+    }
+}
+
+fn check_cancel(handle: &Handle, redis_url: &str, run_id: Option<Uuid>) -> bool {
+    let Some(id) = run_id else { return false };
+    if redis_url.is_empty() {
+        return false;
+    }
+    handle.block_on(async {
+        if let Ok(client) = redis::Client::open(redis_url) {
+            if let Ok(mut conn) = client.get_multiplexed_tokio_connection().await {
+                let key = format!("backtestthis:bt:cancel:{id}");
+                let exists: redis::RedisResult<bool> = conn.exists(&key).await;
+                return exists.unwrap_or(false);
+            }
+        }
+        false
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_backtest_blocking(
+    handle: &Handle,
+    pool: &PgPool,
+    redis_url: &str,
+    run_id: Option<Uuid>,
+    resolver: ArtifactResolver,
+    req: &BacktestRequest,
+    source: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<BacktestOutcome, String> {
+    let deadline = crate::lua_engine::Deadline::new(50, 60_000);
+    let program_deadline = deadline.clone();
+    let _ = program_deadline;
+    let mut program = Program::build_strategy(
+        resolver,
+        &req.timeframe,
+        source,
+        req.params.clone(),
+        0,
+        50,
+        60_000,
+    )?;
+    let warmup = program.warmup_bars;
+    let step = timeframe_step_secs(&req.timeframe)?;
+    let (symbol_id, _exchange) = handle.block_on(crate::db::resolve_symbol(
+        pool,
+        &req.symbol,
+        req.exchange.as_deref(),
+    ))?;
+    let from = req.date_from - Duration::seconds((warmup as i64 + 2) * step);
+    let to = req.date_to + Duration::seconds(step);
+    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &req.timeframe, from, to))?;
+    if bars.is_empty() {
+        return Err(format!("нет котировок {} {}", req.symbol, req.timeframe));
+    }
+    annotate_bars(&mut bars, step);
+    program.prepare_htf(&bars);
+
+    let total_bars = bars.len().max(1);
+    let sample_stride = (total_bars / 1500).max(1);
+    let mut progress_conn = None;
+    publish_progress(handle, &mut progress_conn, run_id, 0, total_bars, "running");
+
+    let mut cash = req.initial_capital;
+    let mut position: Option<OpenPosition> = None;
+    let mut pending_actions: Vec<Value> = Vec::new();
+    let mut trades: Vec<TradeRow> = Vec::new();
+    let mut events: Vec<EventRow> = Vec::new();
+    let mut trade_ordinal = 0i32;
+    let mut equity_points: Vec<Value> = Vec::new();
+    let mut peak_equity = req.initial_capital;
+    let mut max_dd_pct = 0.0f64;
+    let mut max_dd_money = 0.0f64;
+    let mut max_dd_days = 0.0f64;
+    let mut peak_time = req.date_from;
+    let first_close = bars
+        .iter()
+        .find(|b| b.datetime >= req.date_from && b.datetime <= req.date_to)
+        .map(|b| b.close)
+        .unwrap_or(1.0);
+    let mut first_equity_ts: Option<DateTime<Utc>> = None;
+    let mut last_equity_ts: Option<DateTime<Utc>> = None;
+    let mut prev_equity = req.initial_capital;
+    let mut ret_sum = 0.0;
+    let mut ret_sq_sum = 0.0;
+    let mut downside_sq_sum = 0.0;
+    let mut ret_count = 0usize;
+    let mut monthly: std::collections::BTreeMap<String, (f64, f64)> =
+        std::collections::BTreeMap::new();
+    let mut exposure_bars = 0usize;
+    let mut traded_bars = 0usize;
+
+    for (idx, bar) in bars.iter().enumerate() {
+        if idx % 500 == 0 {
+            if cancel.load(Ordering::SeqCst) || check_cancel(handle, redis_url, run_id) {
+                return Err("cancelled".to_string());
+            }
+            publish_progress(
+                handle,
+                &mut progress_conn,
+                run_id,
+                idx,
+                total_bars,
+                "running",
+            );
+        }
+        let in_window = bar.datetime >= req.date_from && bar.datetime <= req.date_to;
+
+        // 1. Execute pending orders from previous bar on this bar.
+        let actions = std::mem::take(&mut pending_actions);
+        for action in actions {
+            let kind = sval(&action, "action", "");
+            match kind.as_str() {
+                "cancel_orders" => {
+                    pending_actions.clear();
+                }
+                "move_sl_be" => {
+                    if let Some(pos) = position.as_mut() {
+                        let buffer = fnum(&action, "buffer_pct").unwrap_or(0.0) / 100.0;
+                        pos.stop_loss = Some(if pos.side == "long" {
+                            pos.entry_price * (1.0 + buffer)
+                        } else {
+                            pos.entry_price * (1.0 - buffer)
+                        });
+                    }
+                }
+                "modify_sl_tp" => {
+                    if let Some(pos) = position.as_mut() {
+                        if let Some(sl) = fnum(&action, "stop_loss") {
+                            pos.stop_loss = Some(sl);
+                        }
+                        if let Some(tp) = fnum(&action, "take_profit") {
+                            pos.take_profit = Some(tp);
+                        }
+                    }
+                }
+                "exit" => {
+                    if let Some(mut pos) = position.take() {
+                        let price = fnum(&action, "price").unwrap_or(bar.open);
+                        let reason = sval(&action, "reason", "EXIT");
+                        apply_exit(
+                            &mut pos,
+                            price,
+                            bar.datetime,
+                            &reason,
+                            req.commission_pct,
+                            req.slippage_pct,
+                            &mut cash,
+                            &mut trades,
+                            &mut events,
+                        );
+                    }
+                }
+                "enter" => {
+                    if position.is_none() {
+                        let side = sval(&action, "side", "long");
+                        let order_type = sval(&action, "order_type", "market");
+                        let trigger = fnum(&action, "price");
+                        let mut fill: Option<f64> = None;
+                        let mut fill_kind = "entry_trace";
+                        match order_type.as_str() {
+                            "market" => {
+                                fill = Some(trigger.unwrap_or(bar.open));
+                                fill_kind = "entry_market";
+                            }
+                            "stop" => {
+                                if let Some(t) = trigger {
+                                    if side == "long" && bar.high >= t {
+                                        fill = Some(bar.open.max(t));
+                                        fill_kind = "entry_break";
+                                    } else if side == "short" && bar.low <= t {
+                                        fill = Some(bar.open.min(t));
+                                        fill_kind = "entry_break";
+                                    }
+                                }
+                            }
+                            "limit" => {
+                                if let Some(t) = trigger {
+                                    if side == "long" && bar.low <= t {
+                                        fill = Some(bar.open.min(t));
+                                        fill_kind = "entry_touch";
+                                    } else if side == "short" && bar.high >= t {
+                                        fill = Some(bar.open.max(t));
+                                        fill_kind = "entry_touch";
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Some(price) = fill {
+                            trade_ordinal += 1;
+                            let equity_now = equity_at(&position, bar.close, cash);
+                            let pos = open_position(
+                                &side,
+                                price,
+                                bar.datetime,
+                                &sval(&action, "reason", "ENTRY"),
+                                fnum(&action, "stop_loss"),
+                                fnum(&action, "take_profit"),
+                                equity_now,
+                                req.position_size_pct,
+                                req.commission_pct,
+                                req.slippage_pct,
+                                &mut cash,
+                                trade_ordinal,
+                                &mut events,
+                                fill_kind,
+                            );
+                            if pos.qty > 0.0 {
+                                position = Some(pos);
+                            } else {
+                                trade_ordinal -= 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Stops and take-profits on this bar.
+        let mut closed_by_stop = false;
+        if let Some(pos) = position.as_mut() {
+            closed_by_stop = check_stops(
+                pos,
+                bar,
+                req.commission_pct,
+                req.slippage_pct,
+                &mut cash,
+                &mut trades,
+                &mut events,
+            );
+        }
+        if closed_by_stop {
+            position = None;
+        }
+        if let Some(pos) = position.as_mut() {
+            if in_window && pos.entry_ts < bar.ts() {
+                pos.bars += 1;
+            }
+        }
+
+        // 3. Update indicators.
+        program.deadline.reset_bar();
+        program.update_indicators(bar)?;
+
+        // 4. Strategy on_bar for bars in the trading window after warmup.
+        if in_window && idx >= warmup {
+            let pos_json = position.as_ref().map(|p| {
+                serde_json::json!({
+                    "side": p.side,
+                    "qty": p.qty,
+                    "entry_price": p.entry_price,
+                    "stop_loss": p.stop_loss,
+                    "take_profit": p.take_profit,
+                    "bars": p.bars,
+                })
+            });
+            program.deadline.reset_bar();
+            let out = program.call_on_bar(bar, pos_json)?;
+            pending_actions = out;
+            traded_bars += 1;
+            if position.is_some() {
+                exposure_bars += 1;
+            }
+        }
+
+        // 5. Mark-to-market and metrics.
+        if in_window {
+            let equity = equity_at(&position, bar.close, cash);
+            if first_equity_ts.is_none() {
+                first_equity_ts = Some(bar.datetime);
+            }
+            last_equity_ts = Some(bar.datetime);
+            if equity > peak_equity {
+                peak_equity = equity;
+                peak_time = bar.datetime;
+            }
+            let dd_money = peak_equity - equity;
+            let dd_pct = if peak_equity > 0.0 {
+                dd_money / peak_equity * 100.0
+            } else {
+                0.0
+            };
+            if dd_pct > max_dd_pct {
+                max_dd_pct = dd_pct;
+            }
+            if dd_money > max_dd_money {
+                max_dd_money = dd_money;
+            }
+            let dd_days = (bar.datetime - peak_time).num_seconds() as f64 / 86400.0;
+            if dd_days > max_dd_days {
+                max_dd_days = dd_days;
+            }
+            if prev_equity > 0.0 {
+                let r = equity / prev_equity - 1.0;
+                ret_sum += r;
+                ret_sq_sum += r * r;
+                if r < 0.0 {
+                    downside_sq_sum += r * r;
+                }
+                ret_count += 1;
+            }
+            prev_equity = equity;
+            let month = format!("{:04}-{:02}", bar.datetime.year(), bar.datetime.month());
+            let entry = monthly.entry(month).or_insert((equity, equity));
+            entry.1 = equity;
+            let buy_hold = if first_close > 0.0 {
+                req.initial_capital * bar.close / first_close
+            } else {
+                req.initial_capital
+            };
+            if idx % sample_stride == 0 || idx + 1 == bars.len() {
+                equity_points.push(serde_json::json!({
+                    "datetime": bar.datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "equity": equity,
+                    "buy_hold_equity": buy_hold,
+                    "drawdown_pct": if dd_pct > 0.0 { Some(-dd_pct) } else { Some(0.0) },
+                }));
+            }
+        }
+    }
+
+    // Close any open position at the last bar close.
+    if let Some(mut pos) = position.take() {
+        if let Some(last) = bars.last() {
+            apply_exit(
+                &mut pos,
+                last.close,
+                last.datetime,
+                "END_OF_TEST",
+                req.commission_pct,
+                req.slippage_pct,
+                &mut cash,
+                &mut trades,
+                &mut events,
+            );
+        }
+    }
+    let final_equity = cash;
+    let net_profit = final_equity - req.initial_capital;
+    let net_profit_pct = if req.initial_capital > 0.0 {
+        net_profit / req.initial_capital * 100.0
+    } else {
+        0.0
+    };
+    let total_return = net_profit_pct / 100.0;
+    let years = match (first_equity_ts, last_equity_ts) {
+        (Some(a), Some(b)) => ((b - a).num_seconds() as f64 / (365.25 * 86400.0)).max(1.0 / 365.25),
+        _ => 1.0 / 365.25,
+    };
+    let cagr = if total_return > -1.0 {
+        (1.0 + total_return).powf(1.0 / years) - 1.0
+    } else {
+        -1.0
+    };
+    let mean_ret = if ret_count > 0 {
+        ret_sum / ret_count as f64
+    } else {
+        0.0
+    };
+    let var = if ret_count > 1 {
+        (ret_sq_sum / ret_count as f64) - mean_ret * mean_ret
+    } else {
+        0.0
+    };
+    let std = var.max(0.0).sqrt();
+    let bars_per_year = 365.25 * 86400.0 / step as f64;
+    let sharpe = if std > 0.0 {
+        mean_ret / std * bars_per_year.sqrt()
+    } else {
+        0.0
+    };
+    let down_std = if ret_count > 0 {
+        (downside_sq_sum / ret_count as f64).sqrt()
+    } else {
+        0.0
+    };
+    let sortino = if down_std > 0.0 {
+        mean_ret / down_std * bars_per_year.sqrt()
+    } else {
+        0.0
+    };
+    let wins: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs > 0.0).collect();
+    let losses: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs < 0.0).collect();
+    let gross_profit: f64 = wins.iter().map(|t| t.pnl_abs).sum();
+    let gross_loss: f64 = losses.iter().map(|t| t.pnl_abs.abs()).sum();
+    let profit_factor = if gross_loss > 0.0 {
+        gross_profit / gross_loss
+    } else if gross_profit > 0.0 {
+        99.0
+    } else {
+        0.0
+    };
+    let payoff = if losses.is_empty() && wins.is_empty() {
+        0.0
+    } else if losses.is_empty() {
+        99.0
+    } else if wins.is_empty() {
+        0.0
+    } else {
+        (gross_profit / wins.len() as f64) / (gross_loss / losses.len() as f64)
+    };
+    let win_rate = if trades.is_empty() {
+        0.0
+    } else {
+        wins.len() as f64 / trades.len() as f64 * 100.0
+    };
+    let long_count = trades.iter().filter(|t| t.side == "long").count();
+    let short_count = trades.iter().filter(|t| t.side == "short").count();
+    let avg_trade_pct = if trades.is_empty() {
+        0.0
+    } else {
+        trades.iter().map(|t| t.pnl_pct).sum::<f64>() / trades.len() as f64
+    };
+    let avg_bars = if trades.is_empty() {
+        0.0
+    } else {
+        trades.iter().map(|t| t.bars as f64).sum::<f64>() / trades.len() as f64
+    };
+    let exposure_pct = if traded_bars > 0 {
+        exposure_bars as f64 / traded_bars as f64 * 100.0
+    } else {
+        0.0
+    };
+    let max_dd_money = max_dd_money;
+    let calmar = if max_dd_pct > 0.0 {
+        cagr * 100.0 / max_dd_pct
+    } else {
+        0.0
+    };
+    let kpis = serde_json::json!({
+        "NET_PROFIT": net_profit,
+        "RETURN_PCT": net_profit_pct,
+        "BUY_HOLD_RETURN_PCT": if first_close > 0.0 { (bars.last().map(|b| b.close).unwrap_or(first_close) / first_close - 1.0) * 100.0 } else { 0.0 },
+        "CAGR": cagr * 100.0,
+        "CALMAR": calmar,
+        "MAX_DRAWDOWN_PCT": max_dd_pct,
+        "MAX_DRAWDOWN_MONEY": max_dd_money,
+        "MAX_DRAWDOWN_DAYS": max_dd_days,
+        "SHARPE": sharpe,
+        "SORTINO": sortino,
+        "PROFIT_FACTOR": profit_factor,
+        "PAYOFF": payoff,
+        "WIN_RATE": win_rate,
+        "TRADE_COUNT": trades.len(),
+        "LONG_COUNT": long_count,
+        "SHORT_COUNT": short_count,
+        "AVG_TRADE_PCT": avg_trade_pct,
+        "AVG_BARS": avg_bars,
+        "EXPOSURE_PCT": exposure_pct,
+    });
+
+    let monthly_returns: Vec<Value> = monthly
+        .iter()
+        .map(|(month, (start, end))| {
+            let pct = if *start > 0.0 {
+                (end / start - 1.0) * 100.0
+            } else {
+                0.0
+            };
+            serde_json::json!({"month": month, "return_pct": pct})
+        })
+        .collect();
+
+    let bins: [(f64, f64); 9] = [
+        (f64::NEG_INFINITY, -5.0),
+        (-5.0, -2.0),
+        (-2.0, -1.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (1.0, 2.0),
+        (2.0, 5.0),
+        (5.0, 10.0),
+        (10.0, f64::INFINITY),
+    ];
+    let pnl_histogram: Vec<Value> = bins
+        .iter()
+        .map(|(from, to)| {
+            let count = trades.iter().filter(|t| t.pnl_pct >= *from && t.pnl_pct < *to).count();
+            serde_json::json!({"from_pct": if from.is_finite() { *from } else { -100.0 }, "to_pct": if to.is_finite() { *to } else { 100.0 }, "count": count})
+        })
+        .collect();
+
+    let markers: Vec<Value> = events
+        .iter()
+        .filter(|e| e.is_marker)
+        .take(2000)
+        .map(|e| {
+            serde_json::json!({
+                "ordinal": e.ordinal,
+                "time": e.time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "kind": e.kind,
+                "side": e.side,
+                "trade_ordinal": e.trade_ordinal,
+                "price": e.price,
+                "stop_loss": e.stop_loss,
+                "take_profit": e.take_profit,
+                "qty": e.qty,
+                "message": e.message,
+            })
+        })
+        .collect();
+
+    publish_progress(
+        handle,
+        &mut progress_conn,
+        run_id,
+        total_bars,
+        total_bars,
+        "done",
+    );
+
+    Ok(BacktestOutcome {
+        kpis,
+        equity: Value::Array(equity_points),
+        monthly_returns: Value::Array(monthly_returns),
+        pnl_histogram: Value::Array(pnl_histogram),
+        markers: Value::Array(markers),
+        trade_count: trades.len(),
+        net_profit_pct,
+        max_drawdown_pct: max_dd_pct,
+        sharpe,
+        trades,
+        events,
+        warmup_bars: warmup,
+        resolved_deps: Value::Object(program.resolved_deps.clone()),
+    })
+}
+
+fn equity_at(position: &Option<OpenPosition>, price: f64, cash: f64) -> f64 {
+    match position {
+        Some(p) if p.qty > 0.0 => cash + (price - p.entry_price) * p.qty * side_sign(&p.side),
+        _ => cash,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SmokeRequest {
+    pub source: String,
+    #[serde(default)]
+    pub drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub exchange: Option<String>,
+    #[serde(default)]
+    pub timeframe: Option<String>,
+    #[serde(default)]
+    pub bars: Option<usize>,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    #[serde(default)]
+    pub date_to: Option<DateTime<Utc>>,
+}
+
+pub fn run_smoke_blocking(
+    handle: &Handle,
+    pool: &PgPool,
+    resolver: ArtifactResolver,
+    req: &SmokeRequest,
+) -> Value {
+    let timeframe = req.timeframe.clone().unwrap_or_else(|| "5min".to_string());
+    let limit_bars = req.bars.unwrap_or(500).clamp(50, 5000);
+    let run = || -> Result<Value, String> {
+        let mut program = Program::build_strategy(
+            resolver.clone(),
+            &timeframe,
+            &req.source,
+            req.params.clone(),
+            0,
+            50,
+            5000,
+        )?;
+        let warmup = program.warmup_bars;
+        let step = timeframe_step_secs(&timeframe)?;
+        let needed = warmup + limit_bars + 2;
+        let symbol = req.symbol.clone().unwrap_or_else(|| "BTCUSDT".to_string());
+        let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
+            pool,
+            &symbol,
+            req.exchange.as_deref(),
+        ))?;
+        let date_to = req.date_to.unwrap_or_else(Utc::now);
+        let from = date_to - Duration::seconds((needed as i64 + 5) * step);
+        let mut bars = handle.block_on(load_quotes(
+            pool,
+            symbol_id,
+            &timeframe,
+            from,
+            date_to + Duration::seconds(step),
+        ))?;
+        if bars.len() > needed {
+            bars = bars.split_off(bars.len() - needed);
+        }
+        if bars.is_empty() {
+            return Err(format!("нет котировок для {symbol} {timeframe}"));
+        }
+        annotate_bars(&mut bars, step);
+        program.prepare_htf(&bars);
+        let mut trade_actions = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        let mut bars_processed = 0usize;
+        let mut last_actions = Vec::new();
+        for (idx, bar) in bars.iter().enumerate() {
+            program.deadline.reset_bar();
+            program.update_indicators(bar)?;
+            if idx >= warmup.min(bars.len().saturating_sub(10)) {
+                let pos = if trade_actions > 0 {
+                    Some(
+                        serde_json::json!({"side": "long", "qty": 1.0, "entry_price": bar.open, "bars": 1}),
+                    )
+                } else {
+                    None
+                };
+                let out = program.call_on_bar(bar, pos)?;
+                if !out.is_empty() {
+                    trade_actions += out.len();
+                    last_actions = out;
+                }
+                bars_processed += 1;
+            }
+        }
+        if bars_processed == 0 {
+            errors.push("недостаточно баров для прогрева индикаторов".to_string());
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "warmup_bars": warmup,
+            "bars_loaded": bars.len(),
+            "bars_processed": bars_processed,
+            "signal_actions": trade_actions,
+            "trades_count": 0,
+            "last_actions": last_actions,
+            "indicators": program.manifest,
+            "resolved_deps": program.resolved_deps,
+            "last_values": program.last_values(),
+            "warnings": errors,
+        }))
+    };
+    match run() {
+        Ok(v) => v,
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "error": e,
+            "warnings": [],
+        }),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LiveRequest {
+    pub version_hash: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub symbol: String,
+    #[serde(default)]
+    pub exchange: Option<String>,
+    #[serde(default)]
+    pub timeframe: Option<String>,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    #[serde(default)]
+    pub position: Option<Value>,
+    #[serde(default)]
+    pub bar_time: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub now: Option<DateTime<Utc>>,
+}
+
+pub fn evaluate_live_blocking(
+    handle: &Handle,
+    pool: &PgPool,
+    redis_url: &str,
+    resolver: ArtifactResolver,
+    source: &str,
+    req: &LiveRequest,
+) -> Result<Value, String> {
+    let timeframe = req.timeframe.clone().unwrap_or_else(|| "5min".to_string());
+    let step = timeframe_step_secs(&timeframe)?;
+    let mut program = Program::build_strategy(
+        resolver,
+        &timeframe,
+        source,
+        req.params.clone(),
+        0,
+        50,
+        5000,
+    )?;
+    let warmup = program.warmup_bars;
+    let now = req.now.unwrap_or_else(Utc::now);
+    let target_start = match req.bar_time {
+        Some(t) => bucket_ts(t.timestamp(), step),
+        None => bucket_ts(now.timestamp(), step) - step,
+    };
+    let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
+        pool,
+        &req.symbol,
+        req.exchange.as_deref(),
+    ))?;
+    let from = DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now)
+        - Duration::seconds((warmup as i64 + 8) * step);
+    let to =
+        DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now) + Duration::seconds(step);
+    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &timeframe, from, to))?;
+    if timeframe == "1min" && !redis_url.is_empty() {
+        let _ = handle.block_on(async {
+            let r = append_live_redis_bars(redis_url, &req.symbol, &mut bars, "1min").await;
+            r
+        });
+    }
+    let target_end = target_start + step;
+    bars.retain(|b| b.ts() < target_end);
+    if bars.is_empty() {
+        return Err(format!("нет котировок для {} {}", req.symbol, timeframe));
+    }
+    annotate_bars(&mut bars, step);
+    program.prepare_htf(&bars);
+    let last_idx = bars.len() - 1;
+    let mut actions = Vec::new();
+    for (idx, bar) in bars.iter().enumerate() {
+        program.deadline.reset_bar();
+        program.update_indicators(bar)?;
+        let is_last = idx == last_idx;
+        if idx >= warmup || is_last {
+            let pos_arg = if is_last { req.position.clone() } else { None };
+            let out = program.call_on_bar(bar, pos_arg)?;
+            if is_last {
+                actions = out;
+            }
+        }
+    }
+    let last_bar = bars.last().cloned().unwrap_or_else(|| Bar {
+        datetime: DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now),
+        open: 0.0,
+        high: 0.0,
+        low: 0.0,
+        close: 0.0,
+        volume: 0.0,
+        index: 0,
+        is_session_start: false,
+        is_session_end: false,
+        seconds_to_session_end: 0,
+        trading_date: String::new(),
+    });
+    Ok(serde_json::json!({
+        "ok": true,
+        "bar": {
+            "datetime": last_bar.datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "open": last_bar.open, "high": last_bar.high, "low": last_bar.low,
+            "close": last_bar.close, "volume": last_bar.volume,
+        },
+        "actions": actions,
+        "warmup_bars": warmup,
+        "indicators": program.manifest,
+        "resolved_deps": program.resolved_deps,
+        "last_values": program.last_values(),
+    }))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeriesIndicatorRequest {
+    pub instance_id: String,
+    pub code: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeriesRequest {
+    pub symbol: String,
+    #[serde(default)]
+    pub exchange: Option<String>,
+    pub interval: String,
+    pub date_from: DateTime<Utc>,
+    pub date_to: DateTime<Utc>,
+    pub indicators: Vec<SeriesIndicatorRequest>,
+}
+
+pub fn compute_series_blocking(
+    handle: &Handle,
+    pool: &PgPool,
+    redis_url: &str,
+    resolver: ArtifactResolver,
+    req: &SeriesRequest,
+) -> Result<Value, String> {
+    if req.indicators.is_empty() {
+        return Err("нужен хотя бы один индикатор".to_string());
+    }
+    if req.indicators.len() > 20 {
+        return Err("не больше 20 индикаторов за запрос".to_string());
+    }
+    let step = timeframe_step_secs(&req.interval)?;
+    let cache_key = {
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "symbol": req.symbol, "exchange": req.exchange, "interval": req.interval,
+            "from": req.date_from, "to": req.date_to, "items": req.indicators,
+        }))
+        .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        format!("backtestthis:ind:cache:{}", hex::encode(hasher.finalize()))
+    };
+    if !redis_url.is_empty() {
+        let cached: Option<String> = handle.block_on(async {
+            if let Ok(client) = redis::Client::open(redis_url) {
+                if let Ok(mut conn) = client.get_multiplexed_tokio_connection().await {
+                    return conn.get(&cache_key).await.ok();
+                }
+            }
+            None
+        });
+        if let Some(s) = cached {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&s) {
+                map.insert("cached".to_string(), Value::Bool(true));
+                return Ok(Value::Object(map));
+            }
+        }
+    }
+    let mut roots_spec = Vec::new();
+    let mut metadata = Vec::new();
+    for item in &req.indicators {
+        let art = resolver.resolve(&item.code)?;
+        roots_spec.push(RootSpec {
+            reference: item.code.clone(),
+            params: item.params.clone(),
+            timeframe: None,
+        });
+        metadata.push((item, art));
+    }
+    let mut program = Program::build_indicators(resolver, &req.interval, roots_spec, 50, 5000)?;
+    let warmup = program.warmup_bars.max(1);
+    let from = req.date_from - Duration::seconds((warmup as i64 + 2) * step);
+    let to = req.date_to + Duration::seconds(step);
+    let (symbol_id, exchange) = handle.block_on(crate::db::resolve_symbol(
+        pool,
+        &req.symbol,
+        req.exchange.as_deref(),
+    ))?;
+    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &req.interval, from, to))?;
+    if bars.is_empty() {
+        return Err("нет котировок за выбранный период".to_string());
+    }
+    annotate_bars(&mut bars, step);
+    program.prepare_htf(&bars);
+    let root_indices = program.roots.clone();
+    let mut points: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
+    let out_keys: Vec<Vec<String>> = root_indices
+        .iter()
+        .map(|idx| program.node_output_keys(*idx))
+        .collect();
+    for bar in &bars {
+        program.deadline.reset_bar();
+        program.update_indicators(bar)?;
+        if bar.datetime < req.date_from || bar.datetime > req.date_to {
+            continue;
+        }
+        let dt = bar
+            .datetime
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for (ri, node_idx) in root_indices.iter().enumerate() {
+            let raw = program.node_last_value(*node_idx);
+            let mut values = Map::new();
+            let keys = &out_keys[ri];
+            if let Value::Object(m) = &raw {
+                for key in keys {
+                    values.insert(key.clone(), m.get(key).cloned().unwrap_or(Value::Null));
+                }
+            } else {
+                let key = keys.first().cloned().unwrap_or_else(|| "value".to_string());
+                values.insert(key, raw);
+            }
+            points[ri].push(serde_json::json!({"datetime": dt, "values": Value::Object(values)}));
+        }
+    }
+    let indicators: Vec<Value> = metadata
+        .iter()
+        .enumerate()
+        .map(|(ri, (item, art))| {
+            let keys = out_keys
+                .get(ri)
+                .cloned()
+                .unwrap_or_else(|| vec!["value".to_string()]);
+            serde_json::json!({
+                "instance_id": item.instance_id,
+                "code": item.code,
+                "kind": if art.is_native { "system" } else { "user" },
+                "output_type": art.output_type,
+                "scale": art.scale,
+                "outputs": keys,
+                "params": item.params,
+                "points": points.get(ri).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let response = serde_json::json!({
+        "symbol": req.symbol,
+        "exchange": req.exchange.clone().unwrap_or(exchange),
+        "interval": req.interval,
+        "indicators": indicators,
+        "warnings": [],
+        "cached": false,
+        "computed_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if !redis_url.is_empty() {
+        let payload = response.to_string();
+        let _ = handle.block_on(async {
+            if let Ok(client) = redis::Client::open(redis_url) {
+                if let Ok(mut conn) = client.get_multiplexed_tokio_connection().await {
+                    let _: redis::RedisResult<()> = conn.set_ex(&cache_key, payload, 3600).await;
+                }
+            }
+        });
+    }
+    Ok(response)
+}
+
+pub fn default_params(schema: &Value) -> Map<String, Value> {
+    defaults_from_schema(schema)
+}
+
+pub fn indicator_series_metadata(
+    resolver: &ArtifactResolver,
+    code: &str,
+) -> Result<crate::artifacts::ResolvedArtifact, String> {
+    resolver.resolve(code)
+}
+
+pub fn aggregate_custom_bars(bars: &[Bar], step: i64) -> Vec<Bar> {
+    aggregate_bars(bars, step)
+}

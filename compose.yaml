@@ -33,6 +33,36 @@ services:
       retries: 30
     restart: unless-stopped
 
+  # Пул соединений PostgreSQL: все runtime-воркеры и API ходят в базу через
+  # pgbouncer в transaction-режиме, чтобы 50+ воркеров не упирались в
+  # max_connections=100 самого PostgreSQL.
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+      DB_NAME: postgres
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "50"
+      MAX_PREPARED_STATEMENTS: "256"
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,search_path
+      LISTEN_PORT: "6432"
+    ports:
+      - "127.0.0.1:6432:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6432 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   migrate:
     image: postgres:16-alpine
     depends_on:
@@ -54,8 +84,10 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres
       REDIS_URL: redis://redis:6379/0
       DB_SCHEMA: backtestthis
       PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
@@ -79,14 +111,65 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres
       REDIS_URL: redis://redis:6379/0
       DB_SCHEMA: backtestthis
       # Ключ vault: им расшифровывается токен служебного подключения Finam.
       # Bybit и Hyperliquid — публичные API, им ключ не нужен.
       PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
       MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
+  # Внутренний API расчёта: индикаторы для графиков, smoke-проверки для code418
+  # и шаги onBar для Live-стратегий. Наружу не публикуется, доступен только
+  # сервисам Docker-сети по http://runtime:8095.
+  runtime:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      RUNTIME_ROLE: api
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      RUNTIME_LISTEN_ADDR: 0.0.0.0:8095
+      RUNTIME_DB_MAX_CONNECTIONS: ${RUNTIME_DB_MAX_CONNECTIONS:-16}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    expose:
+      - "8095"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8095/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Фоновые воркеры бектестов: без открытых портов, поэтому масштабируются
+  # командой `docker compose up -d --scale runtime-worker=N`; для внешнего
+  # сервера используется отдельный compose.worker.yaml.
+  runtime-worker:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      RUNTIME_ROLE: worker
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONCURRENCY: ${RUNTIME_WORKER_CONCURRENCY:-8}
+      RUNTIME_DB_MAX_CONNECTIONS: ${RUNTIME_DB_MAX_CONNECTIONS:-8}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 

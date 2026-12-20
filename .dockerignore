@@ -5,3 +5,5 @@ todo.md
 **/node_modules
 dashboard/dist
 backend/bin
+runtime/target
+**/__pycache__

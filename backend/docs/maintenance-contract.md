@@ -21,13 +21,13 @@
 | Загрузчики бирж | `maintenance/internal/quoteload/` | клиенты Finam, Bybit, Hyperliquid, нарезка окон, пейсинг, upsert свечей |
 | Точка входа | `maintenance/cmd/maintenance/main.go` | контейнер |
 | Конфиг контейнера | `maintenance/internal/maintenanceconfig/` | переменные окружения |
-| Миграция | `sql/backend/003_maintenance.sql` | колонки исполнителя и индексы |
+| Миграция | `sql/backend/001_init.sql` | схема `scheduled_jobs`, `job_runs` и индексы исполнителя |
 
 ## Схема
 
-`scheduled_jobs` из `001_init.sql` не менялась: вид расписания, cron, timezone,
-interval, `next_run_at`, политики пересечения и пропуска, `params jsonb`.
-`003_maintenance.sql` расширяет `job_runs`:
+`scheduled_jobs` и `job_runs` создаются в `001_init.sql`: вид расписания, cron,
+timezone, interval, `next_run_at`, политики пересечения и пропуска, `params jsonb`.
+Колонки исполнителя в `job_runs`:
 
 | Колонка | Тип | Смысл |
 |---|---|---|

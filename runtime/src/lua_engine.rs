@@ -1,0 +1,1256 @@
+use crate::artifacts::ArtifactResolver;
+use crate::indicators::NativeIndicator;
+use crate::model::{aggregate_bars, timeframe_step_secs, Bar};
+use mlua::{
+    ChunkMode, Error as LuaError, Function, Lua, LuaOptions, RegistryKey, Result as LuaResult,
+    StdLib, Table, UserData, UserDataMethods, Value as LuaValue, VmState,
+};
+use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const LUAU_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Deadline {
+    inner: Arc<DeadlineInner>,
+}
+
+struct DeadlineInner {
+    soft_ms: u64,
+    hard_until: Instant,
+    soft_until: Mutex<Instant>,
+    tripped: AtomicBool,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    pub fn new(soft_ms: u64, total_ms: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            inner: Arc::new(DeadlineInner {
+                soft_ms,
+                hard_until: now + Duration::from_millis(total_ms),
+                soft_until: Mutex::new(now + Duration::from_secs(3600)),
+                tripped: AtomicBool::new(false),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }),
+        }
+    }
+
+    pub fn reset_bar(&self) {
+        if let Ok(mut until) = self.inner.soft_until.lock() {
+            *until = Instant::now() + Duration::from_millis(self.inner.soft_ms);
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn exhausted(&self) -> bool {
+        if self.inner.tripped.load(Ordering::SeqCst) || self.is_cancelled() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= self.inner.hard_until {
+            self.inner.tripped.store(true, Ordering::SeqCst);
+            return true;
+        }
+        if let Ok(soft) = self.inner.soft_until.lock() {
+            if now >= *soft {
+                self.inner.tripped.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn sandboxed_lua(deadline: Deadline) -> Result<Lua, String> {
+    let lua = Lua::new_with(
+        StdLib::MATH | StdLib::TABLE | StdLib::STRING | StdLib::UTF8,
+        LuaOptions::default(),
+    )
+    .map_err(|e| format!("lua init: {e}"))?;
+    {
+        let globals = lua.globals();
+        for name in [
+            "require",
+            "loadstring",
+            "load",
+            "collectgarbage",
+            "getfenv",
+            "setfenv",
+            "dofile",
+            "loadfile",
+        ] {
+            let _ = globals.set(name, LuaValue::Nil);
+        }
+    }
+    let _ = lua.sandbox(true);
+    let _ = lua.set_memory_limit(LUAU_MEMORY_LIMIT);
+    let globals = lua.globals();
+    let _ = globals.set_readonly(true);
+    let watchdog = deadline.clone();
+    lua.set_interrupt(move |_| {
+        if watchdog.exhausted() {
+            return Err(LuaError::RuntimeError("deadline_exceeded".to_string()));
+        }
+        Ok(VmState::Continue)
+    });
+    Ok(lua)
+}
+
+fn load_text(lua: &Lua, name: &str, source: &str) -> Result<Function, String> {
+    lua.load(source)
+        .set_name(name)
+        .set_mode(ChunkMode::Text)
+        .into_function()
+        .map_err(|e| format!("ошибка компиляции {name}: {e}"))
+}
+
+pub fn json_to_lua(lua: &Lua, value: &Value) -> LuaResult<LuaValue> {
+    Ok(match value {
+        Value::Null => LuaValue::Nil,
+        Value::Bool(b) => LuaValue::Boolean(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+                    LuaValue::Integer(i as i32)
+                } else {
+                    LuaValue::Number(n.as_f64().unwrap_or(0.0))
+                }
+            } else {
+                LuaValue::Number(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => LuaValue::String(lua.create_string(s)?),
+        Value::Array(items) => {
+            let t = lua.create_table()?;
+            for (i, item) in items.iter().enumerate() {
+                t.set(i + 1, json_to_lua(lua, item)?)?;
+            }
+            LuaValue::Table(t)
+        }
+        Value::Object(map) => {
+            let t = lua.create_table()?;
+            for (k, v) in map {
+                if !v.is_null() {
+                    t.set(k.as_str(), json_to_lua(lua, v)?)?;
+                }
+            }
+            LuaValue::Table(t)
+        }
+    })
+}
+
+pub fn lua_to_json(value: LuaValue) -> Value {
+    match value {
+        LuaValue::Nil => Value::Null,
+        LuaValue::Boolean(b) => Value::Bool(b),
+        LuaValue::Integer(i) => Value::Number(serde_json::Number::from(i as i64)),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        LuaValue::String(s) => Value::String(s.to_str().map(|x| x.to_string()).unwrap_or_default()),
+        LuaValue::Table(table) => {
+            let mut entries: Vec<(LuaValue, LuaValue)> = Vec::new();
+            for pair in table.pairs::<LuaValue, LuaValue>() {
+                if let Ok((k, v)) = pair {
+                    entries.push((k, v));
+                }
+            }
+            let mut int_count = 0usize;
+            let mut max_int = 0i64;
+            let mut all_int = true;
+            for (k, _) in &entries {
+                match k {
+                    LuaValue::Integer(i) if *i >= 1 => {
+                        int_count += 1;
+                        if *i as i64 > max_int {
+                            max_int = *i as i64;
+                        }
+                    }
+                    LuaValue::Number(n) if n.fract() == 0.0 && *n >= 1.0 => {
+                        int_count += 1;
+                        if (*n as i64) > max_int {
+                            max_int = *n as i64;
+                        }
+                    }
+                    _ => {
+                        all_int = false;
+                        break;
+                    }
+                }
+            }
+            if all_int && !entries.is_empty() && int_count as i64 == max_int {
+                let mut arr = vec![Value::Null; max_int as usize];
+                for (k, v) in entries {
+                    let idx = match k {
+                        LuaValue::Integer(i) => i as usize - 1,
+                        LuaValue::Number(n) => n as usize - 1,
+                        _ => continue,
+                    };
+                    if idx < arr.len() {
+                        arr[idx] = lua_to_json(v);
+                    }
+                }
+                Value::Array(arr)
+            } else {
+                let mut map = Map::new();
+                for (k, v) in entries {
+                    let key = match &k {
+                        LuaValue::String(s) => {
+                            s.to_str().map(|x| x.to_string()).unwrap_or_default()
+                        }
+                        LuaValue::Integer(i) => i.to_string(),
+                        LuaValue::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    map.insert(key, lua_to_json(v));
+                }
+                Value::Object(map)
+            }
+        }
+        LuaValue::UserData(_) => Value::Null,
+        other => Value::String(format!("{other:?}")),
+    }
+}
+
+fn canonicalize(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                out.insert(k.clone(), canonicalize(&m[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonicalize).collect()),
+        _ => v.clone(),
+    }
+}
+
+pub struct DagStore {
+    pub nodes: Vec<VecDeque<Value>>,
+    pub schemas: Vec<Vec<String>>,
+    pub capacity: usize,
+}
+
+impl DagStore {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            schemas: Vec::new(),
+            capacity: 4096,
+        }
+    }
+    fn register(&mut self, schema: Vec<String>) {
+        self.schemas.push(schema);
+        self.nodes.push(VecDeque::new());
+    }
+    fn push(&mut self, idx: usize, value: Value) {
+        if let Some(ring) = self.nodes.get_mut(idx) {
+            ring.push_back(value);
+            while ring.len() > self.capacity {
+                ring.pop_front();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct IndicatorHandle {
+    node: usize,
+    store: Rc<RefCell<DagStore>>,
+}
+
+impl UserData for IndicatorHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method(
+            "at",
+            |lua, this, (offset, field): (i64, Option<String>)| -> LuaResult<LuaValue> {
+                let store = this.store.borrow();
+                let ring = store
+                    .nodes
+                    .get(this.node)
+                    .ok_or_else(|| LuaError::RuntimeError("indicator not ready".into()))?;
+                let idx = ring.len() as i64 - 1 - offset;
+                if idx < 0 {
+                    return Ok(LuaValue::Nil);
+                }
+                let value = &ring[idx as usize];
+                match field {
+                    None => {
+                        if value.is_null() {
+                            Ok(LuaValue::Nil)
+                        } else {
+                            json_to_lua(lua, value)
+                        }
+                    }
+                    Some(field) => {
+                        let schema = store.schemas.get(this.node).cloned().unwrap_or_default();
+                        if !schema.is_empty() && !schema.contains(&field) {
+                            return Err(LuaError::RuntimeError(format!(
+                                "у индикатора нет поля {field}, доступные поля: {}",
+                                schema.join(", ")
+                            )));
+                        }
+                        match value {
+                            Value::Object(map) => match map.get(&field) {
+                                None | Some(Value::Null) => Ok(LuaValue::Nil),
+                                Some(v) => json_to_lua(lua, v),
+                            },
+                            Value::Number(_) => Err(LuaError::RuntimeError(format!(
+                                "индикатор возвращает одно число, поле {field} недоступно"
+                            ))),
+                            _ => Ok(LuaValue::Nil),
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn make_setup_ctx(
+    lua: &Lua,
+    builder: Rc<RefCell<BuilderState>>,
+    store: Rc<RefCell<DagStore>>,
+    params: Map<String, Value>,
+    base_tf: String,
+) -> LuaResult<Table> {
+    let ctx = lua.create_table()?;
+    let params_param = params.clone();
+    ctx.set(
+        "param",
+        lua.create_function(move |lua, name: String| match params_param.get(&name) {
+            Some(v) => json_to_lua(lua, v),
+            None => Ok(LuaValue::Nil),
+        })?,
+    )?;
+    let builder_ind = builder.clone();
+    let store_ind = store.clone();
+    let base_tf_ind = base_tf.clone();
+    ctx.set(
+        "indicator",
+        lua.create_function(
+            move |lua,
+                  (reference, params, opts): (String, Option<Table>, Option<Table>)|
+                  -> LuaResult<LuaValue> {
+                let params_json = params
+                    .map(|t| lua_to_json(LuaValue::Table(t)))
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let params_map = match params_json {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                let mut requested_tf: Option<String> = None;
+                if let Some(o) = opts {
+                    if let Ok(LuaValue::String(s)) = o.get::<LuaValue>("timeframe") {
+                        requested_tf = s.to_str().ok().map(|x| x.to_string());
+                    }
+                }
+                let idx = resolve_indicator(
+                    lua,
+                    &builder_ind,
+                    &store_ind,
+                    &reference,
+                    params_map,
+                    requested_tf.as_deref(),
+                    &base_tf_ind,
+                )
+                .map_err(LuaError::RuntimeError)?;
+                if let Some(frame) = builder_ind.borrow_mut().dep_stack.last_mut() {
+                    frame.push(idx);
+                }
+                let handle = IndicatorHandle {
+                    node: idx,
+                    store: store_ind.clone(),
+                };
+                Ok(LuaValue::UserData(lua.create_userdata(handle)?))
+            },
+        )?,
+    )?;
+    Ok(ctx)
+}
+
+fn table_to_map(value: LuaValue) -> Value {
+    match value {
+        LuaValue::Table(_) => lua_to_json(value),
+        _ => Value::Null,
+    }
+}
+
+fn push_action(actions: &Rc<RefCell<Vec<Value>>>, action: Value) {
+    actions.borrow_mut().push(action);
+}
+
+fn make_trade_ctx(
+    lua: &Lua,
+    params: Map<String, Value>,
+    position: Option<Value>,
+    actions: Rc<RefCell<Vec<Value>>>,
+) -> LuaResult<Table> {
+    let ctx = lua.create_table()?;
+    let params_param = params;
+    ctx.set(
+        "param",
+        lua.create_function(move |lua, name: String| match params_param.get(&name) {
+            Some(v) => json_to_lua(lua, v),
+            None => Ok(LuaValue::Nil),
+        })?,
+    )?;
+    let position_c = position;
+    ctx.set(
+        "position",
+        lua.create_function(move |lua, ()| match &position_c {
+            Some(v) => json_to_lua(lua, v),
+            None => Ok(LuaValue::Nil),
+        })?,
+    )?;
+    let enter_actions = actions.clone();
+    let enter_fn = lua.create_function(
+        move |_lua, (opts, order_type): (Option<Table>, Option<String>)| -> LuaResult<()> {
+            let map = opts
+                .map(|t| table_to_map(LuaValue::Table(t)))
+                .unwrap_or(Value::Null);
+            let mut action = Map::new();
+            action.insert("action".into(), Value::String("enter".into()));
+            action.insert(
+                "order_type".into(),
+                Value::String(order_type.unwrap_or_else(|| "market".to_string())),
+            );
+            action.insert(
+                "side".into(),
+                Value::String(
+                    map.get("side")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("long")
+                        .to_string(),
+                ),
+            );
+            let price = map
+                .get("price")
+                .or_else(|| map.get("trigger_price"))
+                .or_else(|| map.get("limit_price"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if !price.is_null() {
+                action.insert("price".into(), price);
+            }
+            for key in ["stop_loss", "take_profit", "reason"] {
+                if let Some(v) = map.get(key) {
+                    action.insert(key.to_string(), v.clone());
+                }
+            }
+            push_action(&enter_actions, Value::Object(action));
+            Ok(())
+        },
+    )?;
+    let enter_market_actions = actions.clone();
+    let enter_market = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("enter".into()));
+        action.insert("order_type".into(), Value::String("market".into()));
+        action.insert(
+            "side".into(),
+            Value::String(
+                map.get("side")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("long")
+                    .to_string(),
+            ),
+        );
+        for key in ["stop_loss", "take_profit", "reason", "price"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&enter_market_actions, Value::Object(action));
+        Ok(())
+    })?;
+    let order_stop_actions = actions.clone();
+    let order_stop = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("enter".into()));
+        action.insert("order_type".into(), Value::String("stop".into()));
+        action.insert(
+            "side".into(),
+            Value::String(
+                map.get("side")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("long")
+                    .to_string(),
+            ),
+        );
+        let price = map
+            .get("price")
+            .or_else(|| map.get("trigger_price"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        action.insert("price".into(), price);
+        for key in ["stop_loss", "take_profit", "reason"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&order_stop_actions, Value::Object(action));
+        Ok(())
+    })?;
+    let order_limit_actions = actions.clone();
+    let order_limit = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("enter".into()));
+        action.insert("order_type".into(), Value::String("limit".into()));
+        action.insert(
+            "side".into(),
+            Value::String(
+                map.get("side")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("long")
+                    .to_string(),
+            ),
+        );
+        let price = map
+            .get("price")
+            .or_else(|| map.get("limit_price"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        action.insert("price".into(), price);
+        for key in ["stop_loss", "take_profit", "reason"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&order_limit_actions, Value::Object(action));
+        Ok(())
+    })?;
+    let exit_actions = actions.clone();
+    let exit_market = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("exit".into()));
+        action.insert("order_type".into(), Value::String("market".into()));
+        for key in ["reason", "price"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&exit_actions, Value::Object(action));
+        Ok(())
+    })?;
+    let cancel_actions = actions.clone();
+    let cancel_orders = lua.create_function(move |_lua, ()| -> LuaResult<()> {
+        push_action(
+            &cancel_actions,
+            serde_json::json!({"action": "cancel_orders"}),
+        );
+        Ok(())
+    })?;
+    let be_actions = actions.clone();
+    let move_sl_be = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("move_sl_be".into()));
+        for key in ["reason", "buffer_pct"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&be_actions, Value::Object(action));
+        Ok(())
+    })?;
+    let stop_actions = actions;
+    let move_stop = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
+        let map = opts
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        let mut action = Map::new();
+        action.insert("action".into(), Value::String("modify_sl_tp".into()));
+        for key in ["stop_loss", "take_profit", "reason"] {
+            if let Some(v) = map.get(key) {
+                action.insert(key.to_string(), v.clone());
+            }
+        }
+        push_action(&stop_actions, Value::Object(action));
+        Ok(())
+    })?;
+    ctx.set("enter", enter_fn.clone())?;
+    ctx.set("enter_market", enter_market)?;
+    ctx.set("order_stop", order_stop)?;
+    ctx.set("order_limit", order_limit)?;
+    ctx.set("exit", exit_market.clone())?;
+    ctx.set("exit_market", exit_market)?;
+    ctx.set("cancel_orders", cancel_orders)?;
+    ctx.set("move_sl_be", move_sl_be)?;
+    ctx.set("move_stop", move_stop)?;
+    let _ = enter_fn;
+    Ok(ctx)
+}
+
+struct CustomNode {
+    update: RegistryKey,
+    state: RegistryKey,
+}
+
+struct NodeRuntime {
+    code: String,
+    tf_secs: i64,
+    native: Option<NativeIndicator>,
+    custom: Option<CustomNode>,
+    deps: Vec<usize>,
+    min_bars: usize,
+    output_keys: Vec<String>,
+}
+
+struct BuilderState {
+    resolver: ArtifactResolver,
+    nodes: Vec<NodeRuntime>,
+    cache: HashMap<String, usize>,
+    active_stack: Vec<String>,
+    deadline: Deadline,
+    base_step_secs: i64,
+    resolved_deps: Map<String, Value>,
+    dep_stack: Vec<Vec<usize>>,
+}
+
+fn resolve_indicator(
+    lua: &Lua,
+    builder_rc: &Rc<RefCell<BuilderState>>,
+    store_rc: &Rc<RefCell<DagStore>>,
+    reference: &str,
+    params: Map<String, Value>,
+    requested_tf: Option<&str>,
+    base_tf: &str,
+) -> Result<usize, String> {
+    let artifact = {
+        let b = builder_rc.borrow();
+        b.resolver.resolve(reference)?
+    };
+    let tf = requested_tf.unwrap_or(base_tf).to_string();
+    let tf_secs = timeframe_step_secs(&tf)?;
+    let base_step = { builder_rc.borrow().base_step_secs };
+    if tf_secs < base_step {
+        return Err(format!("таймфрейм {tf} ниже базового таймфрейма {base_tf}"));
+    }
+    let canonical_params = canonicalize(&Value::Object(params.clone()));
+    let params_str = serde_json::to_string(&canonical_params).unwrap_or_default();
+    let code = artifact.code.clone();
+
+    if artifact.is_native {
+        let key = format!("native:{code}:{tf}:{params_str}");
+        if let Some(idx) = builder_rc.borrow().cache.get(&key).copied() {
+            return Ok(idx);
+        }
+        let native = NativeIndicator::build(&code, &params)?;
+        let output_keys: Vec<String> = native.output_keys().iter().map(|s| s.to_string()).collect();
+        let min_bars = native.min_bars();
+        let idx = builder_rc.borrow().nodes.len();
+        store_rc.borrow_mut().register(output_keys.clone());
+        let mut b = builder_rc.borrow_mut();
+        b.nodes.push(NodeRuntime {
+            code: code.clone(),
+            tf_secs,
+            native: Some(native),
+            custom: None,
+            deps: Vec::new(),
+            min_bars,
+            output_keys: output_keys.clone(),
+        });
+        b.cache.insert(key, idx);
+        b.resolved_deps.insert(code, Value::Null);
+        return Ok(idx);
+    }
+
+    let source = artifact
+        .source
+        .clone()
+        .ok_or_else(|| format!("у индикатора {code} нет исходника"))?;
+    let version_hash = artifact
+        .version_hash
+        .clone()
+        .unwrap_or_else(|| "draft".to_string());
+    let key = format!("luau:{code}@{version_hash}:{tf}:{params_str}");
+    if let Some(idx) = builder_rc.borrow().cache.get(&key).copied() {
+        return Ok(idx);
+    }
+    if builder_rc.borrow().active_stack.contains(&key) {
+        return Err(format!("цикл в зависимостях индикаторов: {code}"));
+    }
+    builder_rc.borrow_mut().active_stack.push(key.clone());
+
+    let result: Result<usize, String> = (|| {
+        let func = load_text(lua, &code, &source)?;
+        let module: Table = func
+            .call(())
+            .map_err(|e| format!("ошибка модуля индикатора {code}: {e}"))?;
+        let mut output_keys = artifact.outputs.clone();
+        let mut declared_min_bars = artifact.min_bars;
+        if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
+            if let Ok(LuaValue::Table(outputs)) = meta.get::<LuaValue>("outputs") {
+                let mut parsed = Vec::new();
+                for item in outputs.sequence_values::<LuaValue>() {
+                    match item {
+                        Ok(LuaValue::String(s)) => {
+                            if let Ok(t) = s.to_str() {
+                                parsed.push(t.to_string());
+                            }
+                        }
+                        Ok(LuaValue::Table(t)) => {
+                            if let Ok(LuaValue::String(k)) = t.get::<LuaValue>("key") {
+                                if let Ok(ks) = k.to_str() {
+                                    parsed.push(ks.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !parsed.is_empty() {
+                    output_keys = parsed;
+                }
+            }
+            if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("min_bars") {
+                declared_min_bars = declared_min_bars.max(n.max(0) as usize);
+            }
+        }
+        if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("min_bars") {
+            declared_min_bars = declared_min_bars.max(n.max(0) as usize);
+        }
+        if output_keys.is_empty() {
+            output_keys.push("value".to_string());
+        }
+        let update: Function = module
+            .get("update")
+            .map_err(|_| format!("у индикатора {code} нет функции update"))?;
+        let init: Option<Function> = module.get("init").ok();
+        builder_rc.borrow_mut().dep_stack.push(Vec::new());
+        let ctx = make_setup_ctx(
+            lua,
+            builder_rc.clone(),
+            store_rc.clone(),
+            params.clone(),
+            base_tf.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        let params_lua =
+            json_to_lua(lua, &Value::Object(params.clone())).map_err(|e| e.to_string())?;
+        let state_val: LuaValue = match init {
+            Some(f) => f
+                .call((ctx, params_lua))
+                .map_err(|e| format!("ошибка init индикатора {code}: {e}"))?,
+            None => LuaValue::Nil,
+        };
+        let state_key = lua
+            .create_registry_value(state_val)
+            .map_err(|e| e.to_string())?;
+        let update_key = lua
+            .create_registry_value(update)
+            .map_err(|e| e.to_string())?;
+        let deps: Vec<usize> = builder_rc.borrow_mut().dep_stack.pop().unwrap_or_default();
+        let idx = builder_rc.borrow().nodes.len();
+        store_rc.borrow_mut().register(output_keys.clone());
+        let mut b = builder_rc.borrow_mut();
+        b.nodes.push(NodeRuntime {
+            code: code.clone(),
+            tf_secs,
+            native: None,
+            custom: Some(CustomNode {
+                update: update_key,
+                state: state_key,
+            }),
+            deps,
+            min_bars: declared_min_bars,
+            output_keys: output_keys.clone(),
+        });
+        b.cache.insert(key.clone(), idx);
+        b.resolved_deps.insert(
+            format!("{code}@{version_hash}"),
+            Value::String(version_hash.clone()),
+        );
+        Ok(idx)
+    })();
+    builder_rc.borrow_mut().active_stack.pop();
+    result
+}
+
+pub struct RootSpec {
+    pub reference: String,
+    pub params: Map<String, Value>,
+    pub timeframe: Option<String>,
+}
+
+pub struct Program {
+    pub lua: Lua,
+    pub nodes: Vec<NodeRuntime>,
+    pub store: Rc<RefCell<DagStore>>,
+    on_bar: Option<RegistryKey>,
+    state_key: Option<RegistryKey>,
+    pub params: Map<String, Value>,
+    pub warmup_bars: usize,
+    pub base_step_secs: i64,
+    pub base_tf: String,
+    pub deadline: Deadline,
+    pub manifest: Vec<Value>,
+    pub resolved_deps: Map<String, Value>,
+    pub roots: Vec<usize>,
+    htf_bars: HashMap<i64, Vec<Bar>>,
+    htf_pos: Vec<usize>,
+}
+
+impl Program {
+    pub fn build_strategy(
+        resolver: ArtifactResolver,
+        base_tf: &str,
+        source: &str,
+        params: Map<String, Value>,
+        declared_warmup: usize,
+        soft_ms: u64,
+        total_ms: u64,
+    ) -> Result<Self, String> {
+        let deadline = Deadline::new(soft_ms, total_ms);
+        let lua = sandboxed_lua(deadline.clone())?;
+        let store = Rc::new(RefCell::new(DagStore::new()));
+        let base_step_secs = timeframe_step_secs(base_tf)?;
+        let builder = Rc::new(RefCell::new(BuilderState {
+            resolver,
+            nodes: Vec::new(),
+            cache: HashMap::new(),
+            active_stack: Vec::new(),
+            deadline: deadline.clone(),
+            base_step_secs,
+            resolved_deps: Map::new(),
+            dep_stack: Vec::new(),
+        }));
+        let func = load_text(&lua, "strategy", source)?;
+        let module: Table = func
+            .call(())
+            .map_err(|e| format!("ошибка выполнения стратегии: {e}"))?;
+        let on_bar: Function = module
+            .get("on_bar")
+            .map_err(|_| "у стратегии нет on_bar".to_string())?;
+        let init: Option<Function> = module.get("init").ok();
+        let mut strategy_declared = declared_warmup;
+        if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
+            if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("warmup_bars") {
+                strategy_declared = strategy_declared.max(n.max(0) as usize);
+            }
+        }
+        if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("warmup_bars") {
+            strategy_declared = strategy_declared.max(n.max(0) as usize);
+        }
+        builder.borrow_mut().dep_stack.push(Vec::new());
+        let ctx = make_setup_ctx(
+            &lua,
+            builder.clone(),
+            store.clone(),
+            params.clone(),
+            base_tf.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        let state_val: LuaValue = match init {
+            Some(f) => f
+                .call(ctx)
+                .map_err(|e| format!("ошибка init стратегии: {e}"))?,
+            None => LuaValue::Nil,
+        };
+        let _ = builder.borrow_mut().dep_stack.pop();
+        let state_key = lua
+            .create_registry_value(state_val)
+            .map_err(|e| e.to_string())?;
+        let on_bar_key = lua
+            .create_registry_value(on_bar)
+            .map_err(|e| e.to_string())?;
+        let mut program = Self::finish(
+            lua,
+            store,
+            builder,
+            base_step_secs,
+            base_tf,
+            params,
+            deadline,
+            strategy_declared,
+            Some(on_bar_key),
+            Some(state_key),
+            Vec::new(),
+        )?;
+        program.session_manifest();
+        Ok(program)
+    }
+
+    pub fn build_indicators(
+        resolver: ArtifactResolver,
+        base_tf: &str,
+        roots_spec: Vec<RootSpec>,
+        soft_ms: u64,
+        total_ms: u64,
+    ) -> Result<Self, String> {
+        let deadline = Deadline::new(soft_ms, total_ms);
+        let lua = sandboxed_lua(deadline.clone())?;
+        let store = Rc::new(RefCell::new(DagStore::new()));
+        let base_step_secs = timeframe_step_secs(base_tf)?;
+        let builder = Rc::new(RefCell::new(BuilderState {
+            resolver,
+            nodes: Vec::new(),
+            cache: HashMap::new(),
+            active_stack: Vec::new(),
+            deadline: deadline.clone(),
+            base_step_secs,
+            resolved_deps: Map::new(),
+            dep_stack: Vec::new(),
+        }));
+        let mut roots = Vec::new();
+        for root in roots_spec {
+            let idx = resolve_indicator(
+                &lua,
+                &builder,
+                &store,
+                &root.reference,
+                root.params,
+                root.timeframe.as_deref(),
+                base_tf,
+            )?;
+            roots.push(idx);
+        }
+        Self::finish(
+            lua,
+            store,
+            builder,
+            base_step_secs,
+            base_tf,
+            Map::new(),
+            deadline,
+            0,
+            None,
+            None,
+            roots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        lua: Lua,
+        store: Rc<RefCell<DagStore>>,
+        builder: Rc<RefCell<BuilderState>>,
+        base_step_secs: i64,
+        base_tf: &str,
+        params: Map<String, Value>,
+        deadline: Deadline,
+        declared_warmup: usize,
+        on_bar: Option<RegistryKey>,
+        state_key: Option<RegistryKey>,
+        roots: Vec<usize>,
+    ) -> Result<Self, String> {
+        let (nodes, resolved_deps) = {
+            let mut b = builder.borrow_mut();
+            (std::mem::take(&mut b.nodes), b.resolved_deps.clone())
+        };
+        // Warmup per node in own timeframe.
+        let mut node_warmup = vec![0usize; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            let mut conv_max = 0usize;
+            for &dep in &node.deps {
+                let dep_node = &nodes[dep];
+                let dep_w = node_warmup[dep];
+                let conv = if dep_node.tf_secs == node.tf_secs {
+                    dep_w
+                } else {
+                    ((dep_w as i64 * dep_node.tf_secs + node.tf_secs - 1) / node.tf_secs) as usize
+                };
+                conv_max = conv_max.max(conv);
+            }
+            node_warmup[i] = node.min_bars + conv_max;
+        }
+        let mut total_warmup = declared_warmup;
+        for (i, node) in nodes.iter().enumerate() {
+            let w = node_warmup[i];
+            let conv = if node.tf_secs == base_step_secs {
+                w
+            } else {
+                ((w as i64 * node.tf_secs + base_step_secs - 1) / base_step_secs) as usize
+            };
+            total_warmup = total_warmup.max(conv);
+        }
+        let manifest = nodes
+            .iter()
+            .map(|n| {
+                let tf_label = if n.tf_secs == base_step_secs {
+                    base_tf.to_string()
+                } else {
+                    n.tf_secs.to_string()
+                };
+                serde_json::json!({
+                    "code": n.code,
+                    "timeframe": tf_label,
+                    "outputs": n.output_keys,
+                    "min_bars": n.min_bars,
+                })
+            })
+            .collect();
+        Ok(Self {
+            lua,
+            nodes,
+            store,
+            on_bar,
+            state_key,
+            params,
+            warmup_bars: total_warmup,
+            base_step_secs,
+            base_tf: base_tf.to_string(),
+            deadline,
+            manifest,
+            resolved_deps,
+            roots,
+            htf_bars: HashMap::new(),
+            htf_pos: Vec::new(),
+        })
+    }
+
+    fn session_manifest(&mut self) {
+        // roots intentionally empty for strategy; manifest already records nodes.
+        let _ = &self.roots;
+    }
+
+    pub fn prepare_htf(&mut self, base_bars: &[Bar]) {
+        let mut tfs: Vec<i64> = self
+            .nodes
+            .iter()
+            .map(|n| n.tf_secs)
+            .filter(|s| *s > self.base_step_secs)
+            .collect();
+        tfs.sort();
+        tfs.dedup();
+        self.htf_bars.clear();
+        for tf in tfs {
+            self.htf_bars.insert(tf, aggregate_bars(base_bars, tf));
+        }
+        self.htf_pos = vec![0; self.nodes.len()];
+    }
+
+    fn update_node(&mut self, idx: usize, bar: &Bar) -> Result<(), String> {
+        let tf = self.nodes[idx].tf_secs;
+        let code = self.nodes[idx].code.clone();
+        let value = if let Some(native) = self.nodes[idx].native.as_mut() {
+            native.update(bar)
+        } else if let Some(custom) = self.nodes[idx].custom.as_ref() {
+            let update: Function = self
+                .lua
+                .registry_value(&custom.update)
+                .map_err(|e| format!("function registry: {e}"))?;
+            let state: LuaValue = self
+                .lua
+                .registry_value(&custom.state)
+                .map_err(|e| format!("state registry: {e}"))?;
+            let bar_lua = json_to_lua(&self.lua, &bar.to_lua_json()).map_err(|e| e.to_string())?;
+            let result: LuaValue = update
+                .call((state, bar_lua))
+                .map_err(|e| format!("ошибка update индикатора {code}: {e}"))?;
+            lua_to_json(result)
+        } else {
+            Value::Null
+        };
+        let _ = tf;
+        self.store.borrow_mut().push(idx, value);
+        Ok(())
+    }
+
+    pub fn update_indicators(&mut self, bar: &Bar) -> Result<(), String> {
+        let base_end = bar.ts() + self.base_step_secs;
+        for i in 0..self.nodes.len() {
+            let tf = self.nodes[i].tf_secs;
+            if tf <= self.base_step_secs {
+                self.update_node(i, bar)?;
+            } else {
+                let htf_list = self.htf_bars.get(&tf).cloned().unwrap_or_default();
+                loop {
+                    let pos = self.htf_pos[i];
+                    if pos >= htf_list.len() {
+                        break;
+                    }
+                    let hbar = &htf_list[pos];
+                    if hbar.ts() + tf <= base_end {
+                        let cloned = hbar.clone();
+                        self.htf_pos[i] = pos + 1;
+                        self.update_node(i, &cloned)?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call_on_bar(
+        &mut self,
+        bar: &Bar,
+        position: Option<Value>,
+    ) -> Result<Vec<Value>, String> {
+        let on_bar = match &self.on_bar {
+            Some(k) => self
+                .lua
+                .registry_value::<Function>(k)
+                .map_err(|e| format!("on_bar registry: {e}"))?,
+            None => return Ok(Vec::new()),
+        };
+        let state: LuaValue = match &self.state_key {
+            Some(k) => self
+                .lua
+                .registry_value::<LuaValue>(k)
+                .map_err(|e| format!("strategy state: {e}"))?,
+            None => LuaValue::Nil,
+        };
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let ctx_table = make_trade_ctx(&self.lua, self.params.clone(), position, actions.clone())
+            .map_err(|e| format!("trade ctx: {e}"))?;
+        let bar_lua = json_to_lua(&self.lua, &bar.to_lua_json()).map_err(|e| e.to_string())?;
+        on_bar
+            .call::<LuaValue>((state, bar_lua, ctx_table))
+            .map_err(|e| format!("ошибка on_bar: {e}"))?;
+        let out = actions.borrow().clone();
+        Ok(out)
+    }
+
+    pub fn last_values(&self) -> Value {
+        let store = self.store.borrow();
+        let mut out = Map::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let val = store
+                .nodes
+                .get(i)
+                .and_then(|r| r.back())
+                .cloned()
+                .unwrap_or(Value::Null);
+            out.insert(format!("{}#{}", node.code, i), val);
+        }
+        Value::Object(out)
+    }
+
+    pub fn node_last_value(&self, idx: usize) -> Value {
+        let store = self.store.borrow();
+        store
+            .nodes
+            .get(idx)
+            .and_then(|r| r.back())
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub fn node_output_keys(&self, idx: usize) -> Vec<String> {
+        self.nodes
+            .get(idx)
+            .map(|n| n.output_keys.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub fn inspect_module(
+    source: &str,
+    resolver: ArtifactResolver,
+    base_tf: &str,
+    is_indicator: bool,
+) -> Result<Value, String> {
+    if is_indicator {
+        let deadline = Deadline::new(2000, 5000);
+        let lua = sandboxed_lua(deadline.clone())?;
+        let store = Rc::new(RefCell::new(DagStore::new()));
+        let builder = Rc::new(RefCell::new(BuilderState {
+            resolver,
+            nodes: Vec::new(),
+            cache: HashMap::new(),
+            active_stack: Vec::new(),
+            deadline: deadline.clone(),
+            base_step_secs: timeframe_step_secs(base_tf)?,
+            resolved_deps: Map::new(),
+            dep_stack: Vec::new(),
+        }));
+        let func = load_text(&lua, "indicator", source)?;
+        let module: Table = func.call(()).map_err(|e| format!("ошибка модуля: {e}"))?;
+        let meta_json = module
+            .get::<LuaValue>("meta")
+            .ok()
+            .map(lua_to_json)
+            .unwrap_or(Value::Null);
+        let params_schema = meta_json
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        let ctx = make_setup_ctx(
+            &lua,
+            builder.clone(),
+            store.clone(),
+            Map::new(),
+            base_tf.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        let params_lua = json_to_lua(&lua, &Value::Object(defaults_from_schema(&params_schema)))
+            .map_err(|e| e.to_string())?;
+        if let Ok(init) = module.get::<Function>("init") {
+            init.call::<LuaValue>((ctx, params_lua))
+                .map_err(|e| format!("ошибка init индикатора: {e}"))?;
+        }
+        let deps: Vec<Value> = builder
+            .borrow()
+            .nodes
+            .iter()
+            .map(|n| serde_json::json!({"code": n.code, "min_bars": n.min_bars, "outputs": n.output_keys}))
+            .collect();
+        return Ok(serde_json::json!({
+            "ok": true,
+            "kind": "indicator",
+            "meta": meta_json,
+            "params_schema": params_schema,
+            "dependencies": deps,
+            "warmup_bars": builder.borrow().nodes.iter().map(|n| n.min_bars).max().unwrap_or(0),
+        }));
+    }
+    let prog = Program::build_strategy(resolver, base_tf, source, Map::new(), 0, 2000, 5000)?;
+    let manifest = prog.manifest.clone();
+    let warmup = prog.warmup_bars;
+    Ok(serde_json::json!({
+        "ok": true,
+        "kind": "strategy",
+        "indicators": manifest,
+        "warmup_bars": warmup,
+        "resolved_deps": prog.resolved_deps,
+    }))
+}
+
+pub fn defaults_from_schema(schema: &Value) -> Map<String, Value> {
+    let mut map = Map::new();
+    if let Some(items) = schema.as_array() {
+        for item in items {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                if let Some(default) = item.get("default") {
+                    map.insert(name.to_string(), default.clone());
+                }
+            }
+        }
+    }
+    map
+}

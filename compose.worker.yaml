@@ -1,0 +1,24 @@
+# Отдельный сервер для дополнительных runtime-worker (бектесты на 50+ воркеров).
+# Запускается на удалённой машине и подключается к основной БД через pgbouncer,
+# а к Redis — по сети (нужен доступ к 6432 и 6379 основной машины либо SSH-туннель).
+#
+#   docker compose -f compose.worker.yaml up -d --scale runtime-worker=4
+#
+# Переменные окружения:
+#   IMAGE_NAMESPACE, TAG      — откуда тянуть образ runtime
+#   WORKER_DATABASE_URL       — postgres://postgres:PASSWORD@MAIN_HOST:6432/postgres
+#   WORKER_REDIS_URL          — redis://MAIN_HOST:6379/0
+#   RUNTIME_WORKER_CONCURRENCY — потоков расчёта внутри одного контейнера (по умолчанию 8)
+name: backtestthis-workers
+
+services:
+  runtime-worker:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      RUNTIME_ROLE: worker
+      DATABASE_URL: ${WORKER_DATABASE_URL}
+      REDIS_URL: ${WORKER_REDIS_URL}
+      WORKER_CONCURRENCY: ${RUNTIME_WORKER_CONCURRENCY:-8}
+      RUNTIME_DB_MAX_CONNECTIONS: ${RUNTIME_DB_MAX_CONNECTIONS:-6}
+      LOG_LEVEL: ${LOG_LEVEL:-info}

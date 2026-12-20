@@ -1,0 +1,411 @@
+use crate::artifacts::ArtifactResolver;
+use crate::engine::{execute_backtest_blocking, BacktestOutcome, BacktestRequest};
+use chrono::{DateTime, Utc};
+use redis::streams::{StreamReadOptions, StreamReadReply};
+use redis::AsyncCommands;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Handle;
+use uuid::Uuid;
+
+const STREAM_KEY: &str = "backtestthis:runtime:wake";
+const STREAM_GROUP: &str = "runtime-workers";
+
+#[derive(Clone, Debug)]
+struct ClaimedRun {
+    id: Uuid,
+    version_hash: String,
+    symbol_id: Uuid,
+    timeframe: String,
+    date_from: DateTime<Utc>,
+    date_to: DateTime<Utc>,
+    initial_capital: f64,
+    position_size_pct: f64,
+    commission_pct: f64,
+    slippage_pct: f64,
+    params_snapshot: Value,
+}
+
+pub async fn run_worker(
+    pool: PgPool,
+    redis_url: String,
+    handle: Handle,
+    concurrency: usize,
+) -> Result<(), String> {
+    let concurrency = concurrency.max(1);
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "worker".to_string());
+    let worker_id = format!("{host}-{}", &Uuid::new_v4().to_string()[..8]);
+    tracing::info!(worker_id = %worker_id, concurrency, "runtime-worker started");
+
+    let redis_client =
+        redis::Client::open(redis_url.as_str()).map_err(|e| format!("redis: {e}"))?;
+    let mut admin_conn = redis_client
+        .get_multiplexed_tokio_connection()
+        .await
+        .map_err(|e| format!("redis connect: {e}"))?;
+    let _: redis::RedisResult<()> = redis::cmd("XGROUP")
+        .arg("CREATE")
+        .arg(STREAM_KEY)
+        .arg(STREAM_GROUP)
+        .arg("$")
+        .arg("MKSTREAM")
+        .query_async(&mut admin_conn)
+        .await;
+
+    let mut handles = Vec::new();
+    for slot in 0..concurrency {
+        let pool = pool.clone();
+        let redis_url = redis_url.clone();
+        let redis_client = redis_client.clone();
+        let handle = handle.clone();
+        let worker_id = format!("{worker_id}-s{slot}");
+        let consumer = format!("{worker_id}-c{slot}");
+        handles.push(tokio::spawn(async move {
+            worker_loop(pool, redis_client, redis_url, handle, worker_id, consumer).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
+}
+
+async fn worker_loop(
+    pool: PgPool,
+    redis_client: redis::Client,
+    redis_url: String,
+    handle: Handle,
+    worker_id: String,
+    consumer: String,
+) {
+    let mut redis_conn = match redis_client.get_multiplexed_tokio_connection().await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("redis connect failed: {e}");
+            None
+        }
+    };
+    let mut last_reclaim = std::time::Instant::now() - Duration::from_secs(60);
+    loop {
+        if last_reclaim.elapsed() >= Duration::from_secs(30) {
+            last_reclaim = std::time::Instant::now();
+            let _ = reclaim_stale(&pool).await;
+        }
+        match claim_run(&pool, &worker_id).await {
+            Ok(Some(run)) => {
+                process_run(&pool, &redis_url, &redis_client, &handle, &worker_id, run).await;
+            }
+            Ok(None) => {
+                wait_for_wake(&mut redis_conn, &consumer).await;
+            }
+            Err(e) => {
+                tracing::error!("claim failed: {e}");
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+    }
+}
+
+async fn wait_for_wake(conn: &mut Option<redis::aio::MultiplexedConnection>, consumer: &str) {
+    let Some(c) = conn.as_mut() else {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        return;
+    };
+    let opts = StreamReadOptions::default()
+        .group(STREAM_GROUP, consumer)
+        .count(1)
+        .block(1500);
+    let reply: Option<StreamReadReply> = c
+        .xread_options(&[STREAM_KEY], &[">"], &opts)
+        .await
+        .ok()
+        .flatten();
+    if let Some(reply) = reply {
+        for stream in reply.keys {
+            for id in stream.ids {
+                let _: redis::RedisResult<i64> = redis::cmd("XACK")
+                    .arg(STREAM_KEY)
+                    .arg(STREAM_GROUP)
+                    .arg(&id.id)
+                    .query_async(c)
+                    .await;
+            }
+        }
+    } else {
+        let _ = c.ping::<String>().await;
+    }
+}
+
+async fn reclaim_stale(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"UPDATE backtestthis.backtest_runs
+           SET status = 'pending', worker_id = NULL, lease_until = NULL, stage = 'queued'
+           WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < now()"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>, sqlx::Error> {
+    let row = sqlx::query(
+        r#"WITH picked AS (
+               SELECT id FROM backtestthis.backtest_runs
+               WHERE status = 'pending'
+               ORDER BY created_at ASC
+               FOR UPDATE SKIP LOCKED
+               LIMIT 1
+           )
+           UPDATE backtestthis.backtest_runs r
+           SET status = 'running', worker_id = $1, started_at = now(),
+               heartbeat_at = now(), lease_until = now() + interval '120 seconds',
+               stage = 'running'
+           FROM picked
+           WHERE r.id = picked.id
+           RETURNING r.id, r.version_hash, r.symbol_id, r.timeframe, r.date_from, r.date_to,
+                     r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
+                     r.params_snapshot"#,
+    )
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| ClaimedRun {
+        id: r.get("id"),
+        version_hash: r.get("version_hash"),
+        symbol_id: r.get("symbol_id"),
+        timeframe: r.get("timeframe"),
+        date_from: r.get("date_from"),
+        date_to: r.get("date_to"),
+        initial_capital: r.get("initial_capital"),
+        position_size_pct: r.get("position_size_pct"),
+        commission_pct: r.get("commission_pct"),
+        slippage_pct: r.get("slippage_pct"),
+        params_snapshot: r.get("params_snapshot"),
+    }))
+}
+
+async fn process_run(
+    pool: &PgPool,
+    redis_url: &str,
+    redis_client: &redis::Client,
+    handle: &Handle,
+    worker_id: &str,
+    run: ClaimedRun,
+) {
+    tracing::info!(run_id = %run.id, version = %run.version_hash, timeframe = %run.timeframe, "claimed backtest run");
+    let sym_row =
+        sqlx::query("SELECT symbol, exchange_code FROM backtestthis.symbols WHERE id = $1")
+            .bind(run.symbol_id)
+            .fetch_optional(pool)
+            .await;
+    let (symbol, exchange) = match sym_row {
+        Ok(Some(r)) => (
+            r.get::<String, _>("symbol"),
+            r.get::<String, _>("exchange_code"),
+        ),
+        _ => {
+            mark_error(pool, run.id, "символ не найден").await;
+            return;
+        }
+    };
+    let hb_pool = pool.clone();
+    let hb_worker = worker_id.to_string();
+    let hb_run = run.id;
+    let hb_handle = handle.clone();
+    let (hb_stop_tx, mut hb_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let heartbeat = handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    let res = sqlx::query(
+                        "UPDATE backtestthis.backtest_runs SET heartbeat_at = now(), lease_until = now() + interval '120 seconds' WHERE id = $1 AND worker_id = $2 AND status = 'running'"
+                    ).bind(hb_run).bind(&hb_worker).execute(&hb_pool).await;
+                    if let Err(e) = res { tracing::warn!("heartbeat failed: {e}"); }
+                }
+                _ = &mut hb_stop_rx => break,
+            }
+        }
+        let _ = &hb_handle;
+    });
+
+    let params_map = run
+        .params_snapshot
+        .get("strategy")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let req = BacktestRequest {
+        version_hash: run.version_hash.clone(),
+        symbol: symbol.clone(),
+        exchange: Some(exchange.clone()),
+        timeframe: run.timeframe.clone(),
+        date_from: run.date_from,
+        date_to: run.date_to,
+        initial_capital: run.initial_capital,
+        position_size_pct: run.position_size_pct,
+        commission_pct: run.commission_pct,
+        slippage_pct: run.slippage_pct,
+        params: params_map,
+    };
+    let pool_b = pool.clone();
+    let redis = redis_url.to_string();
+    let handle_b = handle.clone();
+    let run_id = run.id;
+    let executor = tokio::task::spawn_blocking(move || -> Result<BacktestOutcome, String> {
+        let source =
+            handle_b.block_on(crate::db::load_strategy_source(&pool_b, &req.version_hash))?;
+        let resolver =
+            ArtifactResolver::new(Some(pool_b.clone()), Some(handle_b.clone()), HashMap::new());
+        execute_backtest_blocking(
+            &handle_b,
+            &pool_b,
+            &redis,
+            Some(run_id),
+            resolver,
+            &req,
+            &source,
+            Arc::new(AtomicBool::new(false)),
+        )
+    })
+    .await;
+    let _ = hb_stop_tx.send(());
+    let _ = heartbeat.await;
+    let _ = redis_client;
+
+    match executor {
+        Ok(Ok(outcome)) => {
+            if let Err(e) = save_outcome(pool, run.id, &outcome).await {
+                tracing::error!(run_id = %run.id, "save outcome failed: {e}");
+                mark_error(pool, run.id, &format!("save outcome: {e}")).await;
+            } else {
+                tracing::info!(run_id = %run.id, trades = outcome.trade_count, "backtest done");
+            }
+        }
+        Ok(Err(e)) if e == "cancelled" => {
+            let _ = sqlx::query(
+                "UPDATE backtestthis.backtest_runs SET status = 'cancelled', finished_at = now(), stage = 'cancelled', lease_until = NULL WHERE id = $1",
+            )
+            .bind(run.id)
+            .execute(pool)
+            .await;
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(run_id = %run.id, "backtest error: {e}");
+            mark_error(pool, run.id, &e).await;
+        }
+        Err(join) => {
+            mark_error(pool, run.id, &format!("worker join: {join}")).await;
+        }
+    }
+}
+
+async fn mark_error(pool: &PgPool, run_id: Uuid, error: &str) {
+    let _ = sqlx::query(
+        "UPDATE backtestthis.backtest_runs SET status = 'error', error = $2, finished_at = now(), stage = 'error', lease_until = NULL WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(error)
+    .execute(pool)
+    .await;
+}
+
+async fn save_outcome(
+    pool: &PgPool,
+    run_id: Uuid,
+    outcome: &BacktestOutcome,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"INSERT INTO backtestthis.backtest_reports
+               (run_id, kpis, equity, monthly_returns, pnl_histogram, markers, wave_segments)
+           VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb)
+           ON CONFLICT (run_id) DO UPDATE SET
+               kpis = EXCLUDED.kpis, equity = EXCLUDED.equity,
+               monthly_returns = EXCLUDED.monthly_returns,
+               pnl_histogram = EXCLUDED.pnl_histogram, markers = EXCLUDED.markers"#,
+    )
+    .bind(run_id)
+    .bind(&outcome.kpis)
+    .bind(&outcome.equity)
+    .bind(&outcome.monthly_returns)
+    .bind(&outcome.pnl_histogram)
+    .bind(&outcome.markers)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM backtestthis.backtest_trades WHERE run_id = $1")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM backtestthis.backtest_events WHERE run_id = $1")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for chunk in outcome.trades.chunks(200) {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "INSERT INTO backtestthis.backtest_trades (run_id, ordinal, side, qty, entry_time, entry_price, entry_reason, exit_time, exit_price, exit_reason, pnl_abs, pnl_pct, bars, mae_pct, mfe_pct) ",
+        );
+        qb.push_values(chunk, |mut b, t| {
+            b.push_bind(run_id)
+                .push_bind(t.ordinal)
+                .push_bind(&t.side)
+                .push_bind(t.qty)
+                .push_bind(t.entry_time)
+                .push_bind(t.entry_price)
+                .push_bind(&t.entry_reason)
+                .push_bind(t.exit_time)
+                .push_bind(t.exit_price)
+                .push_bind(&t.exit_reason)
+                .push_bind(t.pnl_abs)
+                .push_bind(t.pnl_pct)
+                .push_bind(t.bars)
+                .push_bind(t.mae_pct)
+                .push_bind(t.mfe_pct);
+        });
+        qb.build().execute(&mut *tx).await?;
+    }
+
+    for chunk in outcome.events.chunks(200) {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "INSERT INTO backtestthis.backtest_events (run_id, ordinal, \"time\", kind, is_marker, side, trade_ordinal, price, stop_loss, take_profit, qty, message, payload) ",
+        );
+        qb.push_values(chunk, |mut b, e| {
+            b.push_bind(run_id)
+                .push_bind(e.ordinal)
+                .push_bind(e.time)
+                .push_bind(&e.kind)
+                .push_bind(e.is_marker)
+                .push_bind(&e.side)
+                .push_bind(e.trade_ordinal)
+                .push_bind(e.price)
+                .push_bind(e.stop_loss)
+                .push_bind(e.take_profit)
+                .push_bind(e.qty)
+                .push_bind(&e.message)
+                .push_bind(&e.payload);
+        });
+        qb.build().execute(&mut *tx).await?;
+    }
+
+    sqlx::query(
+        r#"UPDATE backtestthis.backtest_runs
+           SET status = 'done', net_profit_pct = $2, max_drawdown_pct = $3, sharpe = $4,
+               trade_count = $5, resolved_deps = $6, stage = 'done', error = NULL,
+               progress_completed = GREATEST(progress_total, 0), finished_at = now(), lease_until = NULL
+           WHERE id = $1"#,
+    )
+    .bind(run_id)
+    .bind(outcome.net_profit_pct)
+    .bind(outcome.max_drawdown_pct)
+    .bind(outcome.sharpe)
+    .bind(outcome.trade_count as i32)
+    .bind(&outcome.resolved_deps)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}

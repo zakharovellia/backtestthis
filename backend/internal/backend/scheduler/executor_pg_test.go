@@ -76,14 +76,14 @@ func TestPgMigrationAddsExecutorColumns(t *testing.T) {
 			t.Errorf("job_runs.%s missing", column)
 		}
 	}
-	// The migration records its version once, and is safe to re-apply.
+	// The single init migration records its version once, and is safe to re-apply.
 	var applied int
 	if err := pool.QueryRow(ctx,
-		`SELECT count(*) FROM schema_migrations WHERE version = '003_maintenance'`).Scan(&applied); err != nil {
+		`SELECT count(*) FROM schema_migrations WHERE version = '001_init'`).Scan(&applied); err != nil {
 		t.Fatal(err)
 	}
 	if applied != 1 {
-		t.Errorf("003_maintenance rows %d, want 1", applied)
+		t.Errorf("001_init rows %d, want 1", applied)
 	}
 }
 
