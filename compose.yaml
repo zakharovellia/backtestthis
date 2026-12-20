@@ -121,6 +121,11 @@ services:
       STREAMER_LISTEN_ADDR: 0.0.0.0:8090
     ports:
       - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
 volumes:

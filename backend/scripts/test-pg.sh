@@ -53,3 +53,9 @@ docker run --rm --network host \
   -e TEST_REDIS_URL="redis://localhost:$REDIS_PORT/0" \
   -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build \
   -w /w/maintenance golang:1.27-alpine go test -count=1 -p 1 ./...
+
+docker run --rm --network host \
+  -e TEST_DATABASE_URL="postgres://postgres:pass@localhost:$PORT/postgres" \
+  -e TEST_REDIS_URL="redis://localhost:$REDIS_PORT/0" \
+  -v "$ROOT":/w -v go-mod-cache:/go/pkg/mod -v go-build-cache:/root/.cache/go-build \
+  -w /w/streamer golang:1.27-alpine go test -count=1 ./...
