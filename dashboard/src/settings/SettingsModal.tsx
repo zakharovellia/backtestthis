@@ -12,8 +12,7 @@ import { QuoteProvidersSection } from '@/components/settings/QuoteProvidersSecti
 import { GeneralSection } from '@/components/settings/GeneralSection'
 import { ScheduleSection } from '@/components/settings/ScheduleSection'
 import { UsersSection } from '@/components/settings/UsersSection'
-import { DlqSection } from '@/components/settings/DlqSection'
-import { CloseIcon, ClockIcon, DlqIcon, RefreshIcon, UsersIcon } from '@/components/Icons'
+import { CloseIcon, ClockIcon, RefreshIcon, UsersIcon } from '@/components/Icons'
 import { hasOpenOverlay } from '@/components/ConfirmHost'
 import { PlugIcon, ServerIcon, SlidersIcon, WalletIcon } from '@/components/TopbarMenu'
 import { useAuth } from '@/auth/AuthContext'
@@ -62,11 +61,6 @@ const SECTION_LABEL: Record<SettingsSectionId, Record<Locale, string>> = {
     en: 'Users',
     zh: '用户',
   },
-  dlq: {
-    ru: 'DLQ сообщения',
-    en: 'DLQ messages',
-    zh: 'DLQ 消息',
-  },
   general: {
     ru: 'Общие',
     en: 'General',
@@ -101,11 +95,6 @@ const SECTIONS: SectionLink[] = [
     id: 'users',
     icon: <UsersIcon size={14} strokeWidth={2} />,
     tone: 'menu-ico-teal',
-  },
-  {
-    id: 'dlq',
-    icon: <DlqIcon size={14} strokeWidth={2} />,
-    tone: 'menu-ico-orange',
   },
   {
     id: 'exchange',
@@ -377,7 +366,6 @@ export function SettingsModal({
               {activeSection === 'account' ? <AccountSection /> : null}
               {activeSection === 'schedule' ? <ScheduleSection /> : null}
               {activeSection === 'users' ? <UsersSection /> : null}
-              {activeSection === 'dlq' ? <DlqSection /> : null}
               {activeSection === 'general' ? <GeneralSection /> : null}
             </div>
           </div>

@@ -28,10 +28,11 @@ test('the topbar hides the admin job entry for every non-admin role', () => {
   // Every admin-only entry is behind `admin`, and `admin` is `isAdminUser(user)`.
   const gated = [...menu.matchAll(/\{admin \? \(\n\s*<button[\s\S]*?<span>\{t\('(menu\.[a-zA-Z]+)'\)\}<\/span>/g)]
   const hidden = gated.map((match) => match[1])
-  assert.ok(hidden.length >= 4, `expected every admin entry gated, got ${hidden.join(', ')}`)
-  for (const key of ['menu.providers', 'menu.schedule', 'menu.users', 'menu.dlq']) {
+  assert.ok(hidden.length >= 3, `expected every admin entry gated, got ${hidden.join(', ')}`)
+  for (const key of ['menu.providers', 'menu.schedule', 'menu.users']) {
     assert.ok(hidden.includes(key), `${key} is not gated behind admin`)
   }
+  assert.equal(hidden.includes('menu.dlq'), false, 'the DLQ entry is gone from the topbar')
   assert.match(menu, /const admin = isAdminUser\(user\)/)
 })
 

@@ -18,7 +18,6 @@ export type SettingsSectionId =
   | 'account'
   | 'schedule'
   | 'users'
-  | 'dlq'
   | 'general'
 
 export interface ExchangeConnState {
@@ -311,7 +310,6 @@ const ALL_SETTINGS_SECTIONS: SettingsSectionId[] = [
   'providers',
   'schedule',
   'users',
-  'dlq',
   'exchange',
   'account',
   'general',
@@ -321,7 +319,6 @@ const ADMIN_ONLY_SETTINGS_SECTIONS: readonly SettingsSectionId[] = [
   'providers',
   'schedule',
   'users',
-  'dlq',
 ]
 
 export function visibleSettingsSections(role: AuthRole): SettingsSectionId[] {

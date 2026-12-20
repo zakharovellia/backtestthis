@@ -82,7 +82,6 @@ test('visibleSettingsSections keeps admin sections for admin only', () => {
     'providers',
     'schedule',
     'users',
-    'dlq',
     'exchange',
     'account',
     'general',
@@ -90,8 +89,18 @@ test('visibleSettingsSections keeps admin sections for admin only', () => {
   for (const role of ['trader', 'researcher']) {
     const sections = visibleSettingsSections(role)
     assert.deepEqual(sections, ['exchange', 'account', 'general'])
-    for (const adminOnly of ['providers', 'schedule', 'users', 'dlq']) {
+    for (const adminOnly of ['providers', 'schedule', 'users']) {
       assert.equal(sections.includes(adminOnly), false)
     }
+  }
+})
+
+test('the DLQ section is gone from every role', () => {
+  for (const role of ['admin', 'trader', 'researcher']) {
+    assert.equal(
+      visibleSettingsSections(role).includes('dlq'),
+      false,
+      `${role} must not get a DLQ section`,
+    )
   }
 })

@@ -12,7 +12,6 @@ import { Avatar } from '@/components/Avatar'
 import { HeaderStatus } from '@/components/HeaderStatus'
 import {
   ClockIcon,
-  DlqIcon,
   InfoIcon,
   LogOutIcon,
   MenuIcon,
@@ -401,21 +400,6 @@ export function TopbarMenu({
                   <UsersIcon size={14} strokeWidth={2} />
                 </span>
                 <span>{t('menu.users')}</span>
-                <span className="r" />
-              </button>
-            ) : null}
-
-            {admin ? (
-              <button
-                type="button"
-                className="menu-item"
-                role="menuitem"
-                onClick={() => openSection('dlq')}
-              >
-                <span className="menu-ico menu-ico-orange">
-                  <DlqIcon size={14} strokeWidth={2} />
-                </span>
-                <span>{t('menu.dlq')}</span>
                 <span className="r" />
               </button>
             ) : null}

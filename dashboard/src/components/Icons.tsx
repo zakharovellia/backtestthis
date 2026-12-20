@@ -89,16 +89,6 @@ export function UsersIcon(props: IconProps) {
   )
 }
 
-export function DlqIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M3.5 13.5v3.7a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-3.7" />
-      <path d="M3.5 13.5h4.3l1.5 2.4h5.4l1.5-2.4h4.3" />
-      <path d="M12 3.8v7.2M9.3 8.7l2.7 2.7 2.7-2.7" />
-    </Icon>
-  )
-}
-
 export function ChartIcon(props: IconProps) {
   return (
     <Icon {...props}>
