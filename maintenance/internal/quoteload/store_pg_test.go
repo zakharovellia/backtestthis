@@ -102,6 +102,51 @@ func TestPgStoreUpsertIsIdempotentAndRefreshesPrices(t *testing.T) {
 	}
 }
 
+func TestPgStoreUpsertCollapsesDuplicateInstants(t *testing.T) {
+	store, _ := newPgStore(t)
+	ctx := t.Context()
+	ensured, err := store.EnsureInstruments(ctx, "bybit", []quoteload.Instrument{{
+		Exchange: "BYBIT", Symbol: "BTCUSDT", ExternalSymbol: "BTCUSDT",
+	}})
+	if err != nil || len(ensured) != 1 {
+		t.Fatalf("ensure: %v %d", err, len(ensured))
+	}
+	symbolID := ensured[0].ID
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	// An exchange can repeat a boundary bar, and two sub-minute answers
+	// truncate to the same minute: the same key twice in one statement is
+	// SQLSTATE 21000 unless the store collapses it first.
+	duplicated := []quoteload.Candle{
+		{Time: at, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10},
+		{Time: at.Add(time.Minute), Open: 1.5, High: 3, Low: 1, Close: 2.5, Volume: 20},
+		{Time: at, Open: 9, High: 9, Low: 9, Close: 9, Volume: 9},
+	}
+	stored, err := store.UpsertCandles(ctx, symbolID, quoteload.Minute, duplicated)
+	if err != nil {
+		t.Fatalf("upsert with duplicate instants: %v", err)
+	}
+	if stored != 2 {
+		t.Errorf("stored %d rows, want the two distinct minutes", stored)
+	}
+	rows, err := storeInstrumentRows(t, symbolID, quoteload.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 {
+		t.Errorf("rows %d, want the two distinct minutes", rows)
+	}
+	var open, closePrice float64
+	pool := poolOf(t, store)
+	if err := pool.QueryRow(ctx, `SELECT open::float8, close::float8 FROM quotes
+		WHERE symbol_id = $1 AND "interval" = '1min' AND datetime = $2`,
+		symbolID, at).Scan(&open, &closePrice); err != nil {
+		t.Fatal(err)
+	}
+	if open != 9 || closePrice != 9 {
+		t.Errorf("open %v close %v, want the last candle's values", open, closePrice)
+	}
+}
+
 func TestPgStoreInstrumentResolvesTheProviderMapping(t *testing.T) {
 	store, _ := newPgStore(t)
 	ctx := t.Context()

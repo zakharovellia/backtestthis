@@ -2,7 +2,6 @@ package maintenance_test
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
@@ -45,7 +44,7 @@ func (l *fakeQuoteLoader) Instruments(_ context.Context, params scheduler.QuoteP
 }
 
 func (l *fakeQuoteLoader) Load(_ context.Context, instrument string, _ scheduler.QuoteParams,
-	checkpoint json.RawMessage, report maintenance.PageReporter) (*quoteload.Cursor, error) {
+	resume *quoteload.Cursor, report maintenance.PageReporter) (*quoteload.Cursor, error) {
 	l.mu.Lock()
 	l.loads = append(l.loads, instrument)
 	l.mu.Unlock()
@@ -62,7 +61,7 @@ func (l *fakeQuoteLoader) Load(_ context.Context, instrument string, _ scheduler
 		}
 		return &quoteload.Cursor{Timeframe: quoteload.Minute, To: 42}, nil
 	}
-	if quoteload.DecodeCursor(checkpoint) != nil {
+	if resume != nil {
 		// A resumed instrument finishes without storing anything new: the
 		// cursor said the walk already reached its end.
 		return nil, nil

@@ -34,27 +34,6 @@ var ErrStatus = errors.New("exchange answered with an error status")
 // not be reported as a timeout.
 var ErrCancelled = errors.New("загрузка отменена")
 
-// fatalError marks an error the whole run must stop on. The quote handler
-// checks for it and ends the run instead of recording it against one
-// instrument: a missing credential fails every remaining instrument the same
-// way.
-type fatalError struct{ err error }
-
-func (e fatalError) Error() string { return e.err.Error() }
-
-func (e fatalError) Unwrap() error { return e.err }
-
-// Fatal reports that the run must stop.
-func (e fatalError) Fatal() bool { return true }
-
-// fatal marks the error as run-wide, keeping the original for errors.Is.
-func fatal(err error) error {
-	if err == nil {
-		return nil
-	}
-	return fatalError{err: err}
-}
-
 // Timeframe is one interval the quotes table stores. The backend's timeframe
 // package owns the values and the width of one candle, so the loader and the
 // store cannot disagree about which intervals exist.
@@ -109,11 +88,6 @@ type IntervalSpec struct {
 	Name  string
 	Limit int
 	Depth time.Duration
-}
-
-// Span is the wall time one full response of the interval covers.
-func (s IntervalSpec) Span(step time.Duration) time.Duration {
-	return time.Duration(s.Limit) * step
 }
 
 // CandlesRequest asks one exchange for the candles of one instrument within

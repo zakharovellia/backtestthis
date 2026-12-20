@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -101,7 +102,7 @@ func (s *PgStore) Instrument(ctx context.Context, provider, symbol string) (Inst
 		JOIN symbol_provider_mappings m ON m.symbol_id = s.id
 		WHERE m.provider_code = $1 AND m.is_active AND m.symbol_id = s.id
 			AND (s.symbol = $2 OR m.external_symbol = $2)
-		ORDER BY (s.symbol = $2) DESC, s.exchange_code
+		ORDER BY (m.external_symbol = $2) DESC, (s.symbol = $2) DESC, m.valid_from DESC, m.id DESC
 		LIMIT 1`, provider, symbol).
 		Scan(&instrument.ID, &instrument.Exchange, &instrument.Symbol, &kind,
 			&instrument.ExternalSymbol, &market)
@@ -134,6 +135,9 @@ func (s *PgStore) EnsureInstruments(ctx context.Context, provider string, instru
 
 	ensured := make([]Instrument, 0, len(instruments))
 	for _, instrument := range instruments {
+		if instrument.Symbol == "" {
+			instrument.Symbol = strings.ToUpper(instrument.ExternalSymbol)
+		}
 		symbolID, err := upsertSymbolRow(ctx, tx, instrument)
 		if err != nil {
 			return nil, err
@@ -148,42 +152,30 @@ func (s *PgStore) EnsureInstruments(ctx context.Context, provider string, instru
 			return nil, fmt.Errorf("маппинг %s/%s: %w", provider, instrument.ExternalSymbol, err)
 		}
 		instrument.ID = symbolID
-		if instrument.Symbol == "" {
-			instrument.Symbol = strings.ToUpper(instrument.ExternalSymbol)
-		}
 		ensured = append(ensured, instrument)
 	}
 	return ensured, tx.Commit(ctx)
 }
 
-// upsertSymbolRow creates the symbol row when the catalog has none for the
-// exchange and instrument, and refreshes its type otherwise. The exchange row
-// must exist: the catalog exchanges are seeded by the migrations, so a missing
-// one is a configuration error and not something to invent.
+// upsertSymbolRow creates or refreshes the symbol row in a single statement, so
+// two concurrent ensures cannot race between a read and a write. The exchange
+// row must exist: the catalog exchanges are seeded by the migrations, so a
+// missing one is a configuration error and not something to invent.
 func upsertSymbolRow(ctx context.Context, tx pgx.Tx, instrument Instrument) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := tx.QueryRow(ctx,
-		`SELECT id FROM symbols WHERE exchange_code = $1 AND symbol = $2`,
-		instrument.Exchange, instrument.Symbol).Scan(&id)
-	switch {
-	case err == nil:
-		if _, err := tx.Exec(ctx,
-			`UPDATE symbols SET type = coalesce($2, type), is_active = true, updated_at = now()
-			WHERE id = $1`, id, instrument.Kind); err != nil {
-			return uuid.Nil, err
-		}
-		return id, nil
-	case errors.Is(err, pgx.ErrNoRows):
-		if err := tx.QueryRow(ctx,
-			`INSERT INTO symbols (exchange_code, symbol, type, is_active)
-			VALUES ($1, $2, $3, true) RETURNING id`,
-			instrument.Exchange, instrument.Symbol, instrument.Kind).Scan(&id); err != nil {
-			return uuid.Nil, fmt.Errorf("символ %s/%s: %w", instrument.Exchange, instrument.Symbol, err)
-		}
-		return id, nil
-	default:
-		return uuid.Nil, err
+		`INSERT INTO symbols (exchange_code, symbol, type, is_active)
+		VALUES ($1, $2, $3, true)
+		ON CONFLICT (exchange_code, symbol) DO UPDATE SET
+			type = coalesce(EXCLUDED.type, symbols.type),
+			is_active = true,
+			updated_at = now()
+		RETURNING id`,
+		instrument.Exchange, instrument.Symbol, instrument.Kind).Scan(&id)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("символ %s/%s: %w", instrument.Exchange, instrument.Symbol, err)
 	}
+	return id, nil
 }
 
 // Bounds reads the stored range of one instrument and timeframe. An instrument
@@ -211,11 +203,15 @@ func (s *PgStore) Bounds(ctx context.Context, symbolID uuid.UUID, tf Timeframe) 
 // eight parameters per row, so 3000 rows fit comfortably.
 const candlesPerStatement = 3000
 
-// UpsertCandles writes the candles idempotently. A re-read page refreshes the
-// OHLCV of the rows it already stored, so a corrected exchange answer lands
-// and a rerun never duplicates a row: the primary key is
-// (symbol_id, interval, datetime).
+// UpsertCandles writes the candles idempotently, collapsing repeated instants
+// first. A re-read page refreshes the OHLCV of the rows it already stored, so a
+// corrected exchange answer lands and a rerun never duplicates a row: the
+// primary key is (symbol_id, interval, datetime).
 func (s *PgStore) UpsertCandles(ctx context.Context, symbolID uuid.UUID, tf Timeframe, candles []Candle) (int, error) {
+	candles = dedupeCandles(candles)
+	if len(candles) == 0 {
+		return 0, nil
+	}
 	stored := 0
 	for start := 0; start < len(candles); start += candlesPerStatement {
 		end := start + candlesPerStatement
@@ -228,6 +224,23 @@ func (s *PgStore) UpsertCandles(ctx context.Context, symbolID uuid.UUID, tf Time
 		stored += end - start
 	}
 	return stored, nil
+}
+
+// dedupeCandles keeps one candle per instant, the last answer winning, and
+// sorts them by time. An exchange can repeat a boundary bar, and two sub-minute
+// answers truncate to the same minute; PostgreSQL rejects both with SQLSTATE
+// 21000 unless the slice is collapsed first.
+func dedupeCandles(candles []Candle) []Candle {
+	byInstant := make(map[int64]Candle, len(candles))
+	for _, candle := range candles {
+		byInstant[candle.Time.UTC().UnixNano()] = candle
+	}
+	deduped := make([]Candle, 0, len(byInstant))
+	for _, candle := range byInstant {
+		deduped = append(deduped, candle)
+	}
+	slices.SortFunc(deduped, func(a, b Candle) int { return a.Time.Compare(b.Time) })
+	return deduped
 }
 
 // upsertPage writes one slice of candles in a single statement.

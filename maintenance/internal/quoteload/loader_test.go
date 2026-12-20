@@ -57,14 +57,19 @@ func windowSource(provider string, spec map[quoteload.Timeframe]quoteload.Interv
 	return source
 }
 
-// newTestLoader wires a loader over the window source and a fresh store.
-func newTestLoader(source *fakeSource) (*quoteload.Loader, *fakeStore) {
+// newTestLoaderAt wires a loader over the window source and a fresh store at a
+// fixed clock.
+func newTestLoaderAt(source *fakeSource, at time.Time) (*quoteload.Loader, *fakeStore) {
 	store := newFakeStore()
-	loader := quoteload.NewLoader(source, store).WithClock(fakeClock(now))
 	// The executor's "leave time for the final report" budget would depend on a
 	// real deadline; the tests pass a context without one.
-	loader = loader.WithBudget(0)
+	loader := quoteload.NewLoader(source, store).WithClock(fakeClock(at)).WithBudget(0)
 	return loader, store
+}
+
+// newTestLoader wires a loader at the package clock.
+func newTestLoader(source *fakeSource) (*quoteload.Loader, *fakeStore) {
+	return newTestLoaderAt(source, now)
 }
 
 func TestLoaderWalkStaysInsideTheRequestLimit(t *testing.T) {
@@ -114,8 +119,9 @@ func TestLoaderWalkStaysInsideTheRequestLimit(t *testing.T) {
 					t.Errorf("window %s..%s holds %d candles above the limit %d",
 						request.From, request.To, count, request.Limit)
 				}
-				if request.To.Sub(request.From) > tc.spec[request.Timeframe].Span(request.Timeframe.Step()) {
-					t.Errorf("window %s..%s is wider than the span", request.From, request.To)
+				width := time.Duration(tc.spec[request.Timeframe].Limit) * request.Timeframe.Step()
+				if request.To.Sub(request.From) > width {
+					t.Errorf("window %s..%s is wider than the span %s", request.From, request.To, width)
 				}
 			}
 			// The walk starts at the newest closed bar, not at the forming one.
@@ -291,8 +297,7 @@ func TestLoaderResumeLeavesNoGapInTheLookback(t *testing.T) {
 		t.Fatalf("stored %d rows before the resume, want the three pages", rows)
 	}
 	source.requests = nil
-	if _, err := loader.Load(t.Context(), "AAA", params, quoteload.EncodeCursor(cursor),
-		&fakeReporter{}); err != nil {
+	if _, err := loader.Load(t.Context(), "AAA", params, cursor, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
 	// Every minute of the lookback is stored exactly once: the upsert would hide
@@ -386,7 +391,7 @@ func TestLoaderResumesFromAnUnfinishedInstrumentCursor(t *testing.T) {
 	source.requests = nil
 	if _, err := loader.Load(t.Context(), "AAA",
 		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 3},
-		quoteload.EncodeCursor(cursor), &fakeReporter{}); err != nil {
+		cursor, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
 	requests := source.windows()
@@ -543,19 +548,95 @@ func TestLoaderUpsertFailureKeepsTheCursorResumable(t *testing.T) {
 	}
 }
 
-func TestEncodeCursorRoundTrips(t *testing.T) {
-	if cursor := quoteload.DecodeCursor(quoteload.EncodeCursor(nil)); cursor != nil {
-		t.Errorf("a nil cursor decoded as %+v", cursor)
+// closedWeekendSource wraps a window source with a trading calendar: Dec 5 and
+// 6 are the weekend and Dec 7 a holiday, so the minute pages above Friday's
+// bars answer empty.
+func closedWeekendSource(spec map[quoteload.Timeframe]quoteload.IntervalSpec, clock time.Time) *fakeSource {
+	source := windowSource("test", spec, clock.Add(-365*24*time.Hour))
+	closed := map[time.Time]bool{
+		time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC): true,
+		time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC): true,
+		time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC): true,
 	}
-	original := &quoteload.Cursor{Timeframe: quoteload.Daily}
-	decoded := quoteload.DecodeCursor(quoteload.EncodeCursor(original))
-	if decoded == nil || decoded.Timeframe != quoteload.Daily {
-		t.Errorf("decoded %+v, want the daily timeframe", decoded)
-	}
-	for _, raw := range []string{`{"tf":"15min"}`, `not json`, `{}`} {
-		if cursor := quoteload.DecodeCursor([]byte(raw)); cursor != nil {
-			t.Errorf("a foreign checkpoint %s decoded as %+v", raw, cursor)
+	inner := source.candles
+	source.candles = func(ctx context.Context, req quoteload.CandlesRequest) ([]quoteload.Candle, error) {
+		if req.Timeframe == quoteload.Minute && closed[req.To.Truncate(24*time.Hour)] {
+			return nil, nil
 		}
+		return inner(ctx, req)
+	}
+	return source
+}
+
+func TestLoaderBoundedWalkCrossesTheWeekendHole(t *testing.T) {
+	// Tuesday's walk over a seven-day lookback meets three empty pages (the
+	// weekend and a Monday holiday) above Friday's bars. The floor is known, so
+	// the walk must reach it instead of ending on the second empty answer.
+	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	source := closedWeekendSource(finamSpec, clock)
+	loader, store := newTestLoaderAt(source, clock)
+	if _, err := loader.Load(t.Context(), "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 7},
+		nil, &fakeReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	id := store.symbolID("test", "AAA")
+	held := map[time.Time]bool{}
+	for _, candle := range store.stored(id, quoteload.Minute) {
+		held[candle.Time] = true
+	}
+	friday := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	if !held[friday] {
+		t.Fatalf("the walk stopped above Friday's bars: %d minute rows", len(held))
+	}
+	for _, day := range []time.Time{
+		time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
+		time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+		time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+	} {
+		if held[day] {
+			t.Errorf("stored a bar on the closed day %s", day.Format("2006-01-02"))
+		}
+	}
+	if rows := len(held); rows != 4*1440 {
+		t.Errorf("stored %d minute rows, want the four trading days of the lookback", rows)
+	}
+}
+
+func TestLoaderStaleCursorBelowANarrowedFloorStartsOver(t *testing.T) {
+	// A previous run saved a cursor 30 days back and the job now asks for 3 days
+	// over an empty store. The stale cursor must not collapse [floor, ceiling]
+	// to nothing: the whole window is loaded.
+	source := windowSource("test", bybitSpec, now.Add(-365*24*time.Hour))
+	loader, store := newTestLoader(source)
+	stale := &quoteload.Cursor{
+		Timeframe: quoteload.Minute,
+		To:        now.Add(-30 * 24 * time.Hour).UnixMilli(),
+	}
+	if _, err := loader.Load(t.Context(), "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 3},
+		stale, &fakeReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	id := store.symbolID("test", "AAA")
+	if rows := store.rows(id, quoteload.Minute); rows != int((3 * 24 * time.Hour).Minutes()) {
+		t.Errorf("stored %d minute rows, want the 3-day window checked from scratch", rows)
+	}
+}
+
+func TestLoaderUnboundedWalkStillStopsOnTheSecondEmptyPage(t *testing.T) {
+	// Bybit publishes no depth, so max mode has no floor to reach: the same hole
+	// ends the walk after two empty pages and nothing below it is fetched.
+	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	source := closedWeekendSource(bybitSpec, clock)
+	loader, store := newTestLoaderAt(source, clock)
+	if _, err := loader.Load(t.Context(), "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthMax},
+		nil, &fakeReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := store.rows(store.symbolID("test", "AAA"), quoteload.Minute); rows != 0 {
+		t.Errorf("stored %d minute rows, want the walk stopped above the hole", rows)
 	}
 }
 

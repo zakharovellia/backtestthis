@@ -2,8 +2,8 @@ package quoteload
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
@@ -30,35 +30,6 @@ type Cursor struct {
 	// milliseconds. Zero means the timeframe has not started: the walk opens at
 	// the newest closed candle.
 	To int64 `json:"to,omitempty"`
-}
-
-// DecodeCursor reads a saved cursor. A foreign or broken value starts the
-// instrument over, which is the safe direction: the upsert makes the reread
-// idempotent.
-func DecodeCursor(raw json.RawMessage) *Cursor {
-	if len(raw) == 0 {
-		return nil
-	}
-	var cursor Cursor
-	if err := json.Unmarshal(raw, &cursor); err != nil {
-		return nil
-	}
-	if cursor.Timeframe != Minute && cursor.Timeframe != Daily {
-		return nil
-	}
-	return &cursor
-}
-
-// EncodeCursor renders the cursor as JSON, or nil when the instrument is done.
-func EncodeCursor(cursor *Cursor) json.RawMessage {
-	if cursor == nil {
-		return nil
-	}
-	raw, err := json.Marshal(cursor)
-	if err != nil {
-		return nil
-	}
-	return raw
 }
 
 // Loader fills the stored history of one exchange. It reads the exchange
@@ -112,7 +83,7 @@ func (l *Loader) Instruments(ctx context.Context, params scheduler.QuoteParams) 
 	}
 	instruments, err := l.source.Instruments(ctx)
 	if err != nil {
-		return nil, fatal(err)
+		return nil, err
 	}
 	ensured, err := l.store.EnsureInstruments(ctx, l.source.Provider(), instruments)
 	if err != nil {
@@ -125,12 +96,13 @@ func (l *Loader) Instruments(ctx context.Context, params scheduler.QuoteParams) 
 	return symbols, nil
 }
 
-// Load stores what one instrument is missing. A nil cursor means the instrument
-// is done; otherwise it names the timeframe and the instant the next attempt
-// resumes at, which happens when the run's time budget ends. The error carries
-// the same cursor, so a failed run resumes where it stopped.
+// Load stores what one instrument is missing, resuming inside the timeframe a
+// non-nil cursor names. The returned cursor is nil when the instrument is done;
+// otherwise it names the timeframe and the instant the next attempt resumes at,
+// which happens when the run's time budget ends. The error carries the same
+// cursor, so a failed run resumes where it stopped.
 func (l *Loader) Load(ctx context.Context, symbol string, params scheduler.QuoteParams,
-	checkpoint json.RawMessage, report Reporter) (*Cursor, error) {
+	resume *Cursor, report Reporter) (*Cursor, error) {
 	instrument, err := l.resolve(ctx, symbol)
 	if err != nil {
 		if report.Cancelled() {
@@ -138,24 +110,22 @@ func (l *Loader) Load(ctx context.Context, symbol string, params scheduler.Quote
 		}
 		return nil, err
 	}
-	saved := DecodeCursor(checkpoint)
 	start := 0
-	if saved != nil {
-		for i, tf := range Timeframes {
-			if tf == saved.Timeframe {
-				start = i
-				break
-			}
+	if resume != nil {
+		if index := slices.Index(Timeframes, resume.Timeframe); index >= 0 {
+			start = index
+		} else {
+			resume = nil
 		}
 	}
 	for index := start; index < len(Timeframes); index++ {
 		tf := Timeframes[index]
-		var resume *time.Time
-		if saved != nil && tf == saved.Timeframe && saved.To != 0 {
-			at := time.UnixMilli(saved.To).UTC()
-			resume = &at
+		var at *time.Time
+		if resume != nil && tf == resume.Timeframe && resume.To != 0 {
+			value := time.UnixMilli(resume.To).UTC()
+			at = &value
 		}
-		done, reached, err := l.loadTimeframe(ctx, instrument, tf, params, resume, report)
+		done, reached, err := l.loadTimeframe(ctx, instrument, tf, params, at, report)
 		if err != nil || !done {
 			return &Cursor{Timeframe: tf, To: reached}, err
 		}
@@ -188,7 +158,13 @@ func (l *Loader) loadTimeframe(ctx context.Context, instrument Instrument, tf Ti
 }
 
 // span is one range of instants to load, oldest-first bounds: [from, to].
-type span struct{ from, to time.Time }
+// bounded marks a span that has a known floor, so the walk must reach it even
+// across empty pages; an unbounded span instead ends when the exchange runs out
+// of history, which a run of empty answers reveals.
+type span struct {
+	from, to time.Time
+	bounded  bool
+}
 
 // missingRanges is the part of the target range the quotes table does not hold
 // yet: the fresh head above the newest stored candle, then the older tail below
@@ -198,19 +174,25 @@ type span struct{ from, to time.Time }
 // continues exactly where the stored page stopped and never re-reads the stored
 // span between the head and the tail. A resume inside the head still walks the
 // tail afterwards: the head is cheap, and leaving current data behind matters
-// more than one extra pass over a deep history.
+// more than one extra pass over a deep history. A cursor below a narrowed floor
+// over an empty store starts over, so the whole [floor, ceiling] is checked.
 func missingRanges(bounds Bounds, floor, ceiling time.Time, bounded bool,
 	step time.Duration, resume *time.Time) []span {
+	if !bounds.Exists && bounded && resume != nil && resume.Before(floor) {
+		resume = nil
+	}
 	headTop := ceiling
 	if resume != nil && resume.Before(headTop) {
 		headTop = *resume
 	}
 	if !bounds.Exists {
-		return single(span{from: floor, to: headTop})
+		return single(span{from: floor, to: headTop, bounded: bounded})
 	}
 	ranges := []span{}
 	if head := bounds.Newest.Add(step); !head.After(headTop) {
-		ranges = append(ranges, span{from: head, to: headTop})
+		// The head's floor is a stored candle boundary, so the walk always
+		// reaches it even across empty pages.
+		ranges = append(ranges, span{from: head, to: headTop, bounded: true})
 	}
 	if bounded && !bounds.Oldest.After(floor) {
 		return ranges
@@ -219,7 +201,7 @@ func missingRanges(bounds Bounds, floor, ceiling time.Time, bounded bool,
 	if resume != nil && resume.Before(tailTop) {
 		tailTop = *resume
 	}
-	return append(ranges, single(span{from: floor, to: tailTop})...)
+	return append(ranges, single(span{from: floor, to: tailTop, bounded: bounded})...)
 }
 
 // single keeps a range only when it holds at least one instant.
@@ -286,10 +268,12 @@ func (l *Loader) walk(ctx context.Context, instrument Instrument, tf Timeframe, 
 		if from.Equal(target.from) {
 			return true, reached, nil
 		}
-		if empty >= emptyPageLimit {
-			// The exchange holds nothing older here: the range is exhausted. A
-			// second empty page guards a transient hole at the oldest candle the
-			// exchange still serves.
+		if !target.bounded && empty >= emptyPageLimit {
+			// An unbounded walk has no floor to reach: the exchange holds nothing
+			// older here. A second empty page guards a transient hole at the
+			// oldest candle the exchange still serves. A bounded walk keeps going
+			// to its floor, because weekends and holidays answer empty between
+			// trading days.
 			return true, reached, nil
 		}
 		to = from.Add(-step)

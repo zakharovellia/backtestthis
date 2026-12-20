@@ -22,10 +22,10 @@ type QuoteLoader interface {
 	// the provider's whole catalog when none were requested.
 	Instruments(ctx context.Context, params scheduler.QuoteParams) ([]string, error)
 	// Load stores what one instrument is missing and publishes every stored
-	// page through report. A non-nil cursor means the instrument has more to
-	// load; nil means it finished.
+	// page through report. A non-nil resume continues inside the timeframe it
+	// names; the returned cursor is nil once the instrument finished.
 	Load(ctx context.Context, instrument string, params scheduler.QuoteParams,
-		checkpoint json.RawMessage, report PageReporter) (*quoteload.Cursor, error)
+		resume *quoteload.Cursor, report PageReporter) (*quoteload.Cursor, error)
 }
 
 // PageReporter is what a loader publishes into: every stored page names the
@@ -95,7 +95,7 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 			return nil, context.Canceled
 		}
 		state.symbol = instruments[index]
-		next, err := h.loader.Load(ctx, state.symbol, params, quoteload.EncodeCursor(state.bars), state)
+		next, err := h.loader.Load(ctx, state.symbol, params, state.bars, state)
 		switch {
 		case err == nil:
 		case errors.Is(err, context.Canceled), errors.Is(err, quoteload.ErrCancelled):

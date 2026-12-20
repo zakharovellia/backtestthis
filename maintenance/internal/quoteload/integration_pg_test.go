@@ -108,8 +108,7 @@ func TestPgLoaderResumesFromACrashedRunCheckpoint(t *testing.T) {
 	// The resumed run continues from the checkpoint and fills the rest without a
 	// gap or a duplicate.
 	source.requests = nil
-	if _, err := loader.Load(ctx, "BTCUSDT", params, quoteload.EncodeCursor(cursor),
-		&fakeReporter{}); err != nil {
+	if _, err := loader.Load(ctx, "BTCUSDT", params, cursor, &fakeReporter{}); err != nil {
 		t.Fatal(err)
 	}
 	rows := countRows(t, pool, symbolID, "1min")

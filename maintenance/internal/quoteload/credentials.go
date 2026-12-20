@@ -2,8 +2,8 @@ package quoteload
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -17,15 +17,16 @@ type Credentials interface {
 }
 
 // parseFloat reads a provider price. The exchanges send prices as strings in
-// some answers and as numbers in others, so both are accepted; an empty or
-// malformed field reports false and the candle is dropped.
+// some answers and as numbers in others, so both are accepted; an empty,
+// malformed, negative, or non-finite field reports false and the candle is
+// dropped.
 func parseFloat(raw string) (float64, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0, false
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return 0, false
 	}
 	return value, true
@@ -33,15 +34,34 @@ func parseFloat(raw string) (float64, bool) {
 
 // sanitize strips a secret from an error text: provider errors are stored in
 // the run row and the logs, so a reflected credential must never leak there.
+// The original error stays wrapped, so a sentinel like ErrNotConfigured keeps
+// matching through errors.Is.
 func sanitize(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
 	text := err.Error()
 	for _, secret := range secrets {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "…")
 		}
 	}
-	return errors.New(text)
+	if text == err.Error() {
+		return err
+	}
+	return &sanitizedError{err: err, text: text}
 }
+
+// sanitizedError is a scrubbed error that keeps the original reachable for
+// errors.Is and errors.As.
+type sanitizedError struct {
+	err  error
+	text string
+}
+
+func (e *sanitizedError) Error() string { return e.text }
+
+func (e *sanitizedError) Unwrap() error { return e.err }
 
 // endpointOf resolves one provider endpoint or reports ErrNotConfigured.
 func endpointOf(ctx context.Context, creds Credentials, provider, channel string) (string, error) {
