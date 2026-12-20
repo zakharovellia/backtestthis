@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -497,9 +498,15 @@ func (s *ControlService) editSignalMessage(ctx context.Context, chatID, messageI
 	})
 }
 
-// TelegramWebhook processes one Telegram update.
+// TelegramWebhook processes one Telegram update. An unconfigured
+// TELEGRAM_WEBHOOK_SECRET fails closed: without a secret the update
+// cannot be authenticated, so the request is refused rather than
+// accepted.
 func (s *ControlService) TelegramWebhook(ctx context.Context, headerSecret string, body []byte) error {
-	if s.tg.WebhookSecret != "" && headerSecret != s.tg.WebhookSecret {
+	if s.tg.WebhookSecret == "" {
+		return ErrWebhookNotConfigured
+	}
+	if subtle.ConstantTimeCompare([]byte(headerSecret), []byte(s.tg.WebhookSecret)) != 1 {
 		return ErrUnauthorized
 	}
 	var upd tgUpdate
@@ -563,6 +570,11 @@ func (s *ControlService) TelegramWebhook(ctx context.Context, headerSecret strin
 
 // ErrUnauthorized marks a bad webhook secret.
 var ErrUnauthorized = errors.New("unauthorized")
+
+// ErrWebhookNotConfigured marks a webhook call while
+// TELEGRAM_WEBHOOK_SECRET is empty. The route fails closed: an
+// unauthenticated update never reaches the bot.
+var ErrWebhookNotConfigured = errors.New("telegram webhook secret is not configured")
 
 // DecideSignal approves or skips an awaiting signal by a session user or
 // by the linked Telegram chat.
@@ -1237,6 +1249,8 @@ func controlFail(w http.ResponseWriter, err error) {
 		web.Error(w, http.StatusNotFound, "Не найдено")
 	case errors.Is(err, ErrUnauthorized):
 		web.Error(w, http.StatusUnauthorized, "Неверный секрет вебхука")
+	case errors.Is(err, ErrWebhookNotConfigured):
+		web.Error(w, http.StatusServiceUnavailable, "TELEGRAM_WEBHOOK_SECRET не задан, вебхук отключён")
 	default:
 		slog.Error("live control failed", "error", err)
 		web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")

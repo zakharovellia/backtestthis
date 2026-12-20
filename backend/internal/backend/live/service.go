@@ -276,8 +276,13 @@ func positionViewOf(p Position) positionView {
 	return view
 }
 
-// Journal answers one page of the execution journal.
-func (s *Service) Journal(ctx context.Context, filter JournalFilter) (*journalView, error) {
+// Journal answers one page of the execution journal of the actor's own
+// strategies, the way every other live read is scoped to actor.User.ID.
+func (s *Service) Journal(ctx context.Context, actor auth.Actor, filter JournalFilter) (*journalView, error) {
+	if actor.User != nil {
+		id := actor.User.ID
+		filter.UserID = &id
+	}
 	entries, total, err := s.store.Journal(ctx, filter)
 	if err != nil {
 		return nil, err

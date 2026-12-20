@@ -304,3 +304,48 @@ func TestJournalFiltersAndPaging(t *testing.T) {
 		t.Fatalf("unknown kind must filter to nothing: %d %v", total, err)
 	}
 }
+
+func TestJournalScopedToOwner(t *testing.T) {
+	ctx := context.Background()
+	store, pool := newPgStore(t)
+	owner := pgUser(ctx, t, pool, "pg-journal-scope-owner")
+	other := pgUser(ctx, t, pool, "pg-journal-scope-other")
+	ownerStrategy := uuid.New()
+	otherStrategy := uuid.New()
+	for _, row := range []struct {
+		id   uuid.UUID
+		user uuid.UUID
+	}{{ownerStrategy, owner}, {otherStrategy, other}} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO strategy_runtime (id, user_id, name) VALUES ($1, $2, 'Scoped')`, row.id, row.user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO execution_journal (kind, strategy_id, symbol, message) VALUES
+			('event', $1, 'SBER', 'owned entry'),
+			('event', $2, 'SBER', 'foreign entry'),
+			('event', NULL, 'SBER', 'unattributed entry')`, ownerStrategy, otherStrategy); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, total, err := store.Journal(ctx, live.JournalFilter{UserID: &owner, Limit: 100, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(entries) != 1 || entries[0].Message != "owned entry" {
+		t.Fatalf("owner journal %+v, total %d; want only the owned entry", entries, total)
+	}
+	if entries, total, err = store.Journal(ctx, live.JournalFilter{UserID: &other, Limit: 100, Offset: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(entries) != 1 || entries[0].Message != "foreign entry" {
+		t.Fatalf("other journal %+v, total %d; want only the other entry", entries, total)
+	}
+	if _, total, err = store.Journal(ctx, live.JournalFilter{Limit: 100, Offset: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if total != 3 {
+		t.Fatalf("unscoped journal total %d, want the whole table", total)
+	}
+}

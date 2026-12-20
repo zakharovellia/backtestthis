@@ -287,11 +287,21 @@ func floatPtr(v float64) *float64 { return &v }
 func TestLiveJournal(t *testing.T) {
 	f := newFixture(t)
 	strategyID := f.strategy.ID
+	// A second trader's running strategy: its journal entries must never
+	// reach the first trader's page.
+	trader2 := f.sessions.users[trader2Token]
+	foreign := live.Strategy{
+		ID: uuid.New(), UserID: trader2.ID, Name: "Foreign", Status: "running",
+		Instruments: []live.Instrument{{Symbol: "GAZP"}},
+	}
+	f.store.strategies = append(f.store.strategies, foreign)
 	f.store.entries = []live.JournalEntry{
 		{ID: 1, Kind: "event", StrategyID: &strategyID, Symbol: strPtr("SBER"), Message: "старт", CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)},
-		{ID: 2, Kind: "order", Message: "заявка", CreatedAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)},
-		{ID: 3, Kind: "closed", Message: "закрытие", CreatedAt: time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC)},
-		{ID: 4, Kind: "event", Message: "новее", CreatedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)},
+		{ID: 2, Kind: "order", StrategyID: &strategyID, Message: "заявка", CreatedAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)},
+		{ID: 3, Kind: "closed", StrategyID: &strategyID, Message: "закрытие", CreatedAt: time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC)},
+		{ID: 4, Kind: "event", StrategyID: &strategyID, Message: "новее", CreatedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)},
+		{ID: 5, Kind: "event", StrategyID: &foreign.ID, Symbol: strPtr("GAZP"), Message: "чужая запись", CreatedAt: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)},
+		{ID: 6, Kind: "order", StrategyID: nil, Symbol: strPtr("SBER"), Message: "без стратегии", CreatedAt: time.Date(2026, 12, 3, 13, 0, 0, 0, time.UTC)},
 	}
 
 	rec := f.request(t, http.MethodGet, "/api/FetchLiveJournal", nil, withCookie(traderToken))
@@ -301,6 +311,9 @@ func TestLiveJournal(t *testing.T) {
 	if strings.Count(rec.Body.String(), `"kind":`) != 4 || !strings.Contains(rec.Body.String(), `"total":4`) {
 		t.Fatalf("journal default page wrong: %s", rec.Body.String())
 	}
+	if strings.Contains(rec.Body.String(), "чужая запись") || strings.Contains(rec.Body.String(), "без стратегии") {
+		t.Fatalf("journal leaked a foreign or unattributed entry: %s", rec.Body.String())
+	}
 	if strings.Contains(rec.Body.String(), `"id":"`) {
 		t.Fatalf("journal ids must be numeric: %s", rec.Body.String())
 	}
@@ -308,6 +321,16 @@ func TestLiveJournal(t *testing.T) {
 	rec = f.request(t, http.MethodGet, "/api/FetchLiveJournal?kind=order", nil, withCookie(traderToken))
 	if rec.Code != http.StatusOK || strings.Count(rec.Body.String(), `"kind":"order"`) != 1 {
 		t.Fatalf("kind filter wrong: %s", rec.Body.String())
+	}
+
+	// The other trader's page holds exactly their own entry.
+	rec = f.request(t, http.MethodGet, "/api/FetchLiveJournal", nil, withCookie(trader2Token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second trader journal %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "чужая запись") || strings.Contains(rec.Body.String(), "старт") ||
+		strings.Count(rec.Body.String(), `"kind":`) != 1 {
+		t.Fatalf("second trader journal page wrong: %s", rec.Body.String())
 	}
 
 	rec = f.request(t, http.MethodGet, "/api/FetchLiveJournal?date_from=2026-12-02&date_to=2026-12-02&offset=1&limit=1", nil, withCookie(traderToken))

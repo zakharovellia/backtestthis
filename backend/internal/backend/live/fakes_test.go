@@ -135,6 +135,12 @@ func (f *fakeStore) Journal(_ context.Context, filter live.JournalFilter) ([]liv
 	defer f.mu.Unlock()
 	matched := []live.JournalEntry{}
 	for _, e := range f.entries {
+		if filter.UserID != nil {
+			// Mirrors the SQL: strategy_id IN (SELECT id FROM strategy_runtime WHERE user_id = ...).
+			if e.StrategyID == nil || f.find(*filter.UserID, *e.StrategyID) < 0 {
+				continue
+			}
+		}
 		if filter.Kind != nil && e.Kind != *filter.Kind {
 			continue
 		}

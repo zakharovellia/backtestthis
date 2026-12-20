@@ -156,7 +156,7 @@ func run() error {
 	)
 
 	runtimeClient := runtimeclient.New(cfg.RuntimeURL)
-	indicatorsHandlers := &indicators.Handlers{Runtime: runtimeClient}
+	indicatorsHandlers := &indicators.Handlers{Runtime: runtimeClient, Scope: indicators.NewPgScope(pool)}
 	strategiesSvc := strategies.NewService(pool, strategies.Code418Config{
 		URL: cfg.Code418URL, Token: cfg.Code418Token, Repo: cfg.Code418Repo,
 		ReposDir: cfg.Code418ReposDir,

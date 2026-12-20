@@ -269,14 +269,32 @@ func firstLine(text string, max int) string {
 	return truncateRunes(line, max)
 }
 
+// canReadStrategy reports whether the actor may read one strategy row.
+// Session users pass for their own and for public strategies; a foreign
+// private strategy reads as not found. Service actors keep the bank-wide
+// read List already grants them.
+func canReadStrategy(actor auth.Actor, owner *uuid.UUID, isPublic bool) bool {
+	if actor.Kind != auth.KindSession || actor.User == nil {
+		return true
+	}
+	return isPublic || actor.User.Role == "admin" || (owner != nil && *owner == actor.User.ID)
+}
+
 func (s *Service) Versions(ctx context.Context, actor auth.Actor, strategyID uuid.UUID) ([]VersionSummary, error) {
 	var active *string
-	err := s.pool.QueryRow(ctx, `SELECT active_version_hash FROM backtestthis.strategies WHERE id = $1`, strategyID).Scan(&active)
+	var owner *uuid.UUID
+	var isPublic bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT active_version_hash, owner_user_id, is_public
+		FROM backtestthis.strategies WHERE id = $1`, strategyID).Scan(&active, &owner, &isPublic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !canReadStrategy(actor, owner, isPublic) {
+		return nil, ErrNotFound
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT version_hash, strategy_id, created_at, timeframes
@@ -305,21 +323,26 @@ func (s *Service) Version(ctx context.Context, actor auth.Actor, hash string) (V
 	var source *string
 	var paramsRaw, manifestRaw json.RawMessage
 	var active *string
+	var owner *uuid.UUID
+	var isPublic bool
 	var warmup int
 	err := s.pool.QueryRow(ctx, `
 		SELECT sv.version_hash, sv.strategy_id, sv.source, sv.language, sv.timeframes,
 		       sv.warmup_bars, sv.params_schema, sv.indicators_manifest, sv.created_at,
-		       s.active_version_hash
+		       s.active_version_hash, s.owner_user_id, s.is_public
 		FROM backtestthis.strategy_versions sv
 		JOIN backtestthis.strategies s ON s.id = sv.strategy_id
 		WHERE sv.version_hash = $1`, hash).Scan(
 		&v.VersionHash, &v.StrategyID, &source, &v.Language, &v.Timeframes,
-		&warmup, &paramsRaw, &manifestRaw, &created, &active)
+		&warmup, &paramsRaw, &manifestRaw, &created, &active, &owner, &isPublic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return VersionView{}, ErrNotFound
 	}
 	if err != nil {
 		return VersionView{}, err
+	}
+	if !canReadStrategy(actor, owner, isPublic) {
+		return VersionView{}, ErrNotFound
 	}
 	v.Source = source
 	v.WarmupBars = warmup

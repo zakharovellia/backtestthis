@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/runtimeclient"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
@@ -18,6 +19,7 @@ import (
 // Handlers serves indicator endpoints over the runtime client.
 type Handlers struct {
 	Runtime *runtimeclient.Client
+	Scope   Scope
 }
 
 type seriesIndicator struct {
@@ -181,8 +183,16 @@ func normalizeDefinition(raw json.RawMessage, forceKind string) (map[string]any,
 	}, true
 }
 
-// FetchDefinitions answers GET /api/FetchIndicatorDefinitions.
+// FetchDefinitions answers GET /api/FetchIndicatorDefinitions. The
+// runtime catalog lists every custom indicator; the backend keeps only
+// the public ones and the caller's own, so another user's private
+// indicator never reaches the response.
 func (h *Handlers) FetchDefinitions(w http.ResponseWriter, r *http.Request) {
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok {
+		web.Error(w, http.StatusUnauthorized, "Требуется авторизация")
+		return
+	}
 	includeUser := true
 	if raw := strings.TrimSpace(r.URL.Query().Get("include_user")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
@@ -211,14 +221,39 @@ func (h *Handlers) FetchDefinitions(w http.ResponseWriter, r *http.Request) {
 			definitions = append(definitions, def)
 		}
 	}
-	if includeUser {
+	if includeUser && len(catalog.UserIndicators) > 0 {
+		visible, err := h.visibleIndicators(r.Context(), actor)
+		if err != nil {
+			slog.Error("indicator visibility lookup failed", "error", err)
+			web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
+			return
+		}
 		for _, item := range catalog.UserIndicators {
-			if def, ok := normalizeDefinition(item, "user"); ok {
+			def, ok := normalizeDefinition(item, "user")
+			if !ok {
+				continue
+			}
+			if code, _ := def["code"].(string); visible[code] {
 				definitions = append(definitions, def)
 			}
 		}
 	}
 	web.WriteJSON(w, http.StatusOK, map[string]any{"indicators": definitions})
+}
+
+// visibleIndicators lists the custom indicator codes the actor may read:
+// the public rows plus the caller's own for a session user, and only the
+// public rows for a service actor. A nil scope hides every custom
+// indicator, so a misconfigured server leaks nothing.
+func (h *Handlers) visibleIndicators(ctx context.Context, actor auth.Actor) (map[string]bool, error) {
+	if h.Scope == nil {
+		return map[string]bool{}, nil
+	}
+	if actor.Kind != auth.KindSession || actor.User == nil {
+		return h.Scope.VisibleIndicators(ctx, nil)
+	}
+	id := actor.User.ID
+	return h.Scope.VisibleIndicators(ctx, &id)
 }
 
 // FetchSeries answers POST /api/FetchIndicatorSeries.
@@ -250,5 +285,3 @@ func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }
-
-var _ = context.Background

@@ -19,8 +19,12 @@ var ErrNotFound = errors.New("live object not found")
 // callers answer 503.
 var ErrUnavailable = errors.New("live unavailable")
 
-// JournalFilter narrows the execution journal read.
+// JournalFilter narrows the execution journal read. UserID scopes the
+// page to the strategies of one owner; nil reads the whole journal and
+// belongs to internal callers only, since the HTTP service always scopes
+// the read to the actor.
 type JournalFilter struct {
+	UserID *uuid.UUID
 	Kind   *string
 	From   *time.Time // inclusive
 	To     *time.Time // exclusive
@@ -231,13 +235,17 @@ func (s *PgStore) ListPositions(ctx context.Context, userID uuid.UUID) ([]Positi
 }
 
 // Journal reads one page of the journal newest first, with the total
-// count of the unpaginated filter. A nil kind or bound stays a wildcard.
+// count of the unpaginated filter. A nil kind, owner, or bound stays a
+// wildcard.
 func (s *PgStore) Journal(ctx context.Context, filter JournalFilter) ([]JournalEntry, int, error) {
-	where := ` WHERE (@kind::text IS NULL OR kind = @kind::text)
+	where := ` WHERE (@user_id::uuid IS NULL OR strategy_id IN (
+			SELECT id FROM strategy_runtime WHERE user_id = @user_id::uuid))
+		AND (@kind::text IS NULL OR kind = @kind::text)
 		AND (@from::timestamptz IS NULL OR created_at >= @from)
 		AND (@to::timestamptz IS NULL OR created_at < @to)`
 	params := pgx.NamedArgs{
-		"kind": filter.Kind, "from": filter.From, "to": filter.To,
+		"user_id": filter.UserID,
+		"kind":    filter.Kind, "from": filter.From, "to": filter.To,
 		"limit": filter.Limit, "offset": filter.Offset,
 	}
 	entries := []JournalEntry{}

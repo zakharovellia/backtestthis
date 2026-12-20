@@ -188,7 +188,7 @@ func (h *Handlers) Journal(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	view, err := h.Svc.Journal(r.Context(), filter)
+	view, err := h.Svc.Journal(r.Context(), actor, filter)
 	if err != nil {
 		fail(w, err)
 		return
