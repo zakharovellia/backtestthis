@@ -17,12 +17,16 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/backtests"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/runtimeclient"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/server"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/strategies"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/vault"
 	"github.com/zakharovellia/backtestthis/backend/internal/config"
@@ -151,10 +155,31 @@ func run() error {
 		},
 	)
 
+	runtimeClient := runtimeclient.New(cfg.RuntimeURL)
+	indicatorsHandlers := &indicators.Handlers{Runtime: runtimeClient}
+	strategiesSvc := strategies.NewService(pool, strategies.Code418Config{
+		URL: cfg.Code418URL, Token: cfg.Code418Token, Repo: cfg.Code418Repo,
+	})
+	strategiesHandlers := &strategies.Handlers{Svc: strategiesSvc}
+	backtestsSvc := backtests.NewService(pool, marketStore, rdb)
+	backtestsHandlers := &backtests.Handlers{Svc: backtestsSvc}
+	liveControl := live.NewControl(live.ControlConfig{
+		Pool: pool, Redis: rdb, Runtime: runtimeClient, Catalog: marketStore,
+		Telegram: live.TelegramConfig{
+			Token: cfg.TelegramBotToken, Username: cfg.TelegramBotUsername,
+			WebhookSecret: cfg.TelegramWebhookSecret,
+		},
+		Tick: time.Duration(cfg.LiveTickSeconds) * time.Second,
+	})
+	go liveControl.Run(ctx)
+
 	srv := httpsrv.New(cfg.HTTPAddr, server.New(server.Deps{
 		Auth: svc, Scheduler: schedulerSvc, Market: marketSvc,
 		Templates: templatesSvc, Notes: notesSvc, Providers: providerSvc,
 		Account: accountSvc, Live: liveSvc,
+		Indicators: indicatorsHandlers, Strategies: strategiesHandlers,
+		Backtests:   backtestsHandlers,
+		LiveControl: &live.ControlHandlers{Svc: liveControl},
 	}))
 
 	serveErr := make(chan error, 1)

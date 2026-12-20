@@ -47,17 +47,21 @@ impl Bar {
 
 pub fn timeframe_step_secs(tf: &str) -> Result<i64, String> {
     match tf {
-        "1min" | "1m" => Ok(60),
-        "3min" | "3m" => Ok(180),
-        "5min" | "5m" => Ok(300),
-        "15min" | "15m" => Ok(900),
-        "30min" | "30m" => Ok(1800),
-        "1h" | "60min" => Ok(3600),
-        "2h" => Ok(7200),
-        "4h" => Ok(14400),
-        "1D" | "1d" | "D" => Ok(86400),
+        "1min" | "1m" | "1M" | "M1" => Ok(60),
+        "3min" | "3m" | "M3" => Ok(180),
+        "5min" | "5m" | "M5" => Ok(300),
+        "15min" | "15m" | "M15" => Ok(900),
+        "30min" | "30m" | "M30" => Ok(1800),
+        "1h" | "60min" | "H1" => Ok(3600),
+        "2h" | "H2" => Ok(7200),
+        "4h" | "H4" => Ok(14400),
+        "1D" | "1d" | "D" | "D1" => Ok(86400),
         other => Err(format!("unknown timeframe {other}")),
     }
+}
+
+pub fn is_daily_timeframe(tf: &str) -> bool {
+    matches!(tf, "1D" | "1d" | "D" | "D1")
 }
 
 pub fn bucket_ts(ts: i64, step: i64) -> i64 {

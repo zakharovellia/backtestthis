@@ -6,25 +6,32 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/backtests"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/strategies"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
 // Deps carries every module service the route table dispatches to.
 type Deps struct {
-	Auth      *auth.Service
-	Scheduler *scheduler.Service
-	Market    *market.Service
-	Templates *templates.Service
-	Notes     *notes.Service
-	Providers *providers.Service
-	Account   *account.Service
-	Live      *live.Service
+	Auth        *auth.Service
+	Scheduler   *scheduler.Service
+	Market      *market.Service
+	Templates   *templates.Service
+	Notes       *notes.Service
+	Providers   *providers.Service
+	Account     *account.Service
+	Live        *live.Service
+	Indicators  *indicators.Handlers
+	Strategies  *strategies.Handlers
+	Backtests   *backtests.Handlers
+	LiveControl *live.ControlHandlers
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -37,7 +44,7 @@ func New(deps Deps) http.Handler {
 	p := &providers.Handlers{Svc: deps.Providers}
 	a := &account.Handlers{Svc: deps.Account}
 	l := &live.Handlers{Svc: deps.Live}
-	return web.NewRouter(
+	routes := []web.Route{
 		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthCallback", Handler: h.Callback},
@@ -86,5 +93,50 @@ func New(deps Deps) http.Handler {
 		web.Route{Method: http.MethodPost, Pattern: "/api/ResumeLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Resume))},
 		web.Route{Method: http.MethodPost, Pattern: "/api/RestartLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.Restart))},
 		web.Route{Method: http.MethodPost, Pattern: "/api/SetLiveStrategyInstruments", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(l.SetInstruments))},
-	)
+	}
+	if deps.Indicators != nil {
+		routes = append(routes,
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchIndicatorDefinitions", Handler: auth.RequireActor(deps.Auth, deps.Indicators.FetchDefinitions)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/FetchIndicatorSeries", Handler: auth.RequireActor(deps.Auth, deps.Indicators.FetchSeries)},
+		)
+	}
+	if deps.Strategies != nil {
+		sh := deps.Strategies
+		routes = append(routes,
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategies", Handler: auth.RequireActor(deps.Auth, sh.FetchStrategies)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyVersions", Handler: auth.RequireActor(deps.Auth, sh.FetchVersions)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyVersion", Handler: auth.RequireActor(deps.Auth, sh.FetchVersion)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyIndicators", Handler: auth.RequireActor(deps.Auth, sh.FetchIndicators)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/CreateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Create)},
+			web.Route{Method: http.MethodPut, Pattern: "/api/UpdateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Update)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/DeleteStrategy", Handler: auth.RequireActor(deps.Auth, sh.Delete)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/GenerateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Generate)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyGeneration", Handler: auth.RequireActor(deps.Auth, sh.FetchGeneration)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/CancelStrategyGeneration", Handler: auth.RequireActor(deps.Auth, sh.CancelGeneration)},
+		)
+	}
+	if deps.Backtests != nil {
+		bh := deps.Backtests
+		routes = append(routes,
+			web.Route{Method: http.MethodPost, Pattern: "/api/StartBacktest", Handler: auth.RequireActor(deps.Auth, bh.Start)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchBacktestRuns", Handler: auth.RequireActor(deps.Auth, bh.FetchRuns)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchBacktestRun", Handler: auth.RequireActor(deps.Auth, bh.FetchRun)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchBacktestResult", Handler: auth.RequireActor(deps.Auth, bh.FetchResult)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchBacktestEvents", Handler: auth.RequireActor(deps.Auth, bh.FetchEvents)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/CancelBacktest", Handler: auth.RequireActor(deps.Auth, bh.Cancel)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/DeleteBacktestRun", Handler: auth.RequireActor(deps.Auth, bh.Delete)},
+		)
+	}
+	if deps.LiveControl != nil {
+		ch := deps.LiveControl
+		routes = append(routes,
+			web.Route{Method: http.MethodPost, Pattern: "/api/StartLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(ch.StartLive))},
+			web.Route{Method: http.MethodPost, Pattern: "/api/StopLiveStrategy", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(ch.StopLive))},
+			web.Route{Method: http.MethodPost, Pattern: "/api/UpdateLiveStrategyMode", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(ch.UpdateMode))},
+			web.Route{Method: http.MethodPost, Pattern: "/api/TelegramLink", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(ch.TelegramLink))},
+			web.Route{Method: http.MethodPost, Pattern: "/api/ConfirmLiveSignal", Handler: auth.RequireActor(deps.Auth, live.RequireTrader(ch.ConfirmSignal))},
+			web.Route{Method: http.MethodPost, Pattern: "/api/TelegramWebhook", Handler: ch.TelegramWebhook},
+		)
+	}
+	return web.NewRouter(routes...)
 }

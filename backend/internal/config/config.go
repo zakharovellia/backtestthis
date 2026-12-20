@@ -33,6 +33,14 @@ type Config struct {
 	GitHubTokenURL          string
 	GitHubAPIURL            string
 	LogLevel                string
+	RuntimeURL              string
+	Code418URL              string
+	Code418Token            string
+	Code418Repo             string
+	TelegramBotToken        string
+	TelegramBotUsername     string
+	TelegramWebhookSecret   string
+	LiveTickSeconds         int
 }
 
 // dbSchemaRE matches a PostgreSQL identifier that needs no quoting.
@@ -41,18 +49,25 @@ var dbSchemaRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 // Load reads the environment through getenv and validates the result.
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		HTTPAddr:           value(getenv, "HTTP_ADDR", ":8080"),
-		DatabaseURL:        getenv("DATABASE_URL"),
-		DBSchema:           value(getenv, "DB_SCHEMA", "backtestthis"),
-		RedisURL:           getenv("REDIS_URL"),
-		GitHubClientID:     getenv("GITHUB_CLIENT_ID"),
-		GitHubClientSecret: getenv("GITHUB_CLIENT_SECRET"),
-		AuthCallbackURL:    getenv("AUTH_CALLBACK_URL"),
-		SecretsKey:         getenv("PROVIDER_SECRETS_KEY"),
-		GitHubAuthorizeURL: value(getenv, "GITHUB_AUTHORIZE_URL", "https://github.com/login/oauth/authorize"),
-		GitHubTokenURL:     value(getenv, "GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
-		GitHubAPIURL:       value(getenv, "GITHUB_API_URL", "https://api.github.com"),
-		LogLevel:           value(getenv, "LOG_LEVEL", "info"),
+		HTTPAddr:              value(getenv, "HTTP_ADDR", ":8080"),
+		DatabaseURL:           getenv("DATABASE_URL"),
+		DBSchema:              value(getenv, "DB_SCHEMA", "backtestthis"),
+		RedisURL:              getenv("REDIS_URL"),
+		GitHubClientID:        getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret:    getenv("GITHUB_CLIENT_SECRET"),
+		AuthCallbackURL:       getenv("AUTH_CALLBACK_URL"),
+		SecretsKey:            getenv("PROVIDER_SECRETS_KEY"),
+		GitHubAuthorizeURL:    value(getenv, "GITHUB_AUTHORIZE_URL", "https://github.com/login/oauth/authorize"),
+		GitHubTokenURL:        value(getenv, "GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
+		GitHubAPIURL:          value(getenv, "GITHUB_API_URL", "https://api.github.com"),
+		LogLevel:              value(getenv, "LOG_LEVEL", "info"),
+		RuntimeURL:            value(getenv, "RUNTIME_URL", "http://runtime:8095"),
+		Code418URL:            getenv("CODE418_URL"),
+		Code418Token:          getenv("CODE418_TOKEN"),
+		Code418Repo:           value(getenv, "CODE418_REPO", "backtestthis"),
+		TelegramBotToken:      getenv("TELEGRAM_BOT_TOKEN"),
+		TelegramBotUsername:   getenv("TELEGRAM_BOT_USERNAME"),
+		TelegramWebhookSecret: getenv("TELEGRAM_WEBHOOK_SECRET"),
 	}
 
 	seconds, err := integer(getenv, "AUTH_STATE_TTL_SECONDS", 600)
@@ -117,6 +132,15 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		*rule.target = time.Duration(value) * time.Second
 	}
+
+	tickSeconds, err := integer(getenv, "LIVE_TICK_SECONDS", 15)
+	if err != nil {
+		return Config{}, err
+	}
+	if tickSeconds <= 0 {
+		return Config{}, errors.New("LIVE_TICK_SECONDS must be positive")
+	}
+	cfg.LiveTickSeconds = tickSeconds
 
 	days, err := integer(getenv, "AUTH_SESSION_TTL_DAYS", 30)
 	if err != nil {

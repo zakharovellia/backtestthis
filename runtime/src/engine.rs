@@ -1,7 +1,9 @@
 use crate::artifacts::ArtifactResolver;
 use crate::db::{append_live_redis_bars, load_quotes};
 use crate::lua_engine::{defaults_from_schema, Program, RootSpec};
-use crate::model::{aggregate_bars, annotate_bars, bucket_ts, timeframe_step_secs, Bar};
+use crate::model::{
+    aggregate_bars, annotate_bars, bucket_ts, is_daily_timeframe, timeframe_step_secs, Bar,
+};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
@@ -1084,13 +1086,23 @@ pub fn evaluate_live_blocking(
         - Duration::seconds((warmup as i64 + 8) * step);
     let to =
         DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now) + Duration::seconds(step);
-    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &timeframe, from, to))?;
-    if timeframe == "1min" && !redis_url.is_empty() {
-        let _ = handle.block_on(async {
-            let r = append_live_redis_bars(redis_url, &req.symbol, &mut bars, "1min").await;
-            r
-        });
-    }
+    let mut bars = if is_daily_timeframe(&timeframe) {
+        handle.block_on(load_quotes(pool, symbol_id, "1D", from, to))?
+    } else {
+        let mut base = handle.block_on(load_quotes(pool, symbol_id, "1min", from, to))?;
+        if !redis_url.is_empty() {
+            let _ = handle.block_on(async {
+                append_live_redis_bars(redis_url, &req.symbol, &mut base, "1min").await
+            });
+        }
+        let mut aggregated = if step == 60 {
+            base
+        } else {
+            aggregate_bars(&base, step)
+        };
+        annotate_bars(&mut aggregated, step);
+        aggregated
+    };
     let target_end = target_start + step;
     bars.retain(|b| b.ts() < target_end);
     if bars.is_empty() {

@@ -1,4 +1,6 @@
-use crate::model::{aggregate_bars, annotate_bars, bucket_ts, timeframe_step_secs, Bar};
+use crate::model::{
+    aggregate_bars, annotate_bars, bucket_ts, is_daily_timeframe, timeframe_step_secs, Bar,
+};
 use chrono::{DateTime, Duration, Utc};
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
@@ -58,7 +60,7 @@ pub async fn load_quotes(
     to: DateTime<Utc>,
 ) -> Result<Vec<Bar>, String> {
     let step = timeframe_step_secs(timeframe)?;
-    let is_daily = matches!(timeframe, "1D" | "1d" | "D");
+    let is_daily = is_daily_timeframe(timeframe);
     let interval = if is_daily { "1D" } else { "1min" };
     let rows = sqlx::query(
         r#"SELECT datetime, open::float8 AS open, high::float8 AS high, low::float8 AS low,
