@@ -1,0 +1,141 @@
+# Один файл для локального запуска и сервера.
+#   Локально: docker compose up -d (первый запуск собирает образы; --build после правок Dockerfile).
+#   Сервер:   TAG=<тег> docker compose pull && TAG=<тег> docker compose up -d — образы из GHCR.
+# На сервере всегда pull перед up: иначе compose может собрать образ из исходников вместо скачивания.
+# PROVIDER_SECRETS_KEY по умолчанию — разработческий: на сервере задайте боевой в .env (deploy/README.md).
+name: backtestthis
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+    ports:
+      # Только loopback: локально ходим через localhost, на сервере доступ через SSH-туннель.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -q"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-pass}
+      PGHOST: postgres
+      PGUSER: postgres
+    volumes:
+      - ./sql/backend:/sql:ro
+    entrypoint: ["sh", "/sql/apply.sh"]
+    restart: "no"
+
+  backend:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backend:${TAG:-local}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+      DB_SCHEMA: backtestthis
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      AUTH_CALLBACK_URL: ${AUTH_CALLBACK_URL:-http://localhost:3000/api/AuthCallback}
+      # Secure-кука; включите при работе за TLS.
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+
+  # Исполнитель фоновых заданий: просыпается по сигналу Redis из backend и
+  # берёт должные прогоны из PostgreSQL. Отдельный от backend контейнер,
+  # поэтому тяжёлая загрузка котировок не занимает его ресурсы.
+  maintenance:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/maintenance:${TAG:-local}
+    build:
+      context: .
+      dockerfile: maintenance/cmd/maintenance/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+      DB_SCHEMA: backtestthis
+      # Ключ vault: им расшифровывается токен служебного подключения Finam.
+      # Bybit и Hyperliquid — публичные API, им ключ не нужен.
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+      MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
+  dashboard:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:-local}
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-compose}
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      # За reverse proxy ставьте DASHBOARD_BIND=127.0.0.1.
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-3000}:3000"
+    restart: unless-stopped
+
+  streamer:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/streamer:${TAG:-local}
+    build:
+      context: .
+      dockerfile: streamer/cmd/streamer/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+      DB_DATABASE: postgres
+      DB_SCHEMA: backtestthis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+      STREAMER_LISTEN_ADDR: 0.0.0.0:8090
+    ports:
+      - "127.0.0.1:8090:8090"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
