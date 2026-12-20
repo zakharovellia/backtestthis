@@ -31,6 +31,7 @@ type fakeStore struct {
 	calendars map[string]market.ExchangeCalendar
 	minutes   map[uuid.UUID][]market.Bar
 	dailies   map[uuid.UUID][]market.Bar
+	turnover  map[string]float64
 }
 
 func newFakeStore() *fakeStore {
@@ -38,6 +39,7 @@ func newFakeStore() *fakeStore {
 		minutes:   map[uuid.UUID][]market.Bar{},
 		dailies:   map[uuid.UUID][]market.Bar{},
 		calendars: map[string]market.ExchangeCalendar{},
+		turnover:  map[string]float64{},
 	}
 }
 
@@ -84,6 +86,10 @@ func (f *fakeStore) SymbolsByName(_ context.Context, name string) ([]market.Symb
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Exchange < out[j].Exchange })
 	return out, nil
+}
+
+func (f *fakeStore) Turnover7d(_ context.Context) (map[string]float64, error) {
+	return f.turnover, nil
 }
 
 func (f *fakeStore) ExchangeCalendar(_ context.Context, exchange string) (market.ExchangeCalendar, bool, error) {

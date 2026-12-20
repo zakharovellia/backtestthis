@@ -43,14 +43,18 @@ type SymbolListing struct {
 
 // Symbols lists the catalog sorted by (exchange, symbol) with the
 // turnover snapshot from Redis. A missing or non-positive turnover stays
-// nil; a Redis failure degrades to all-nil.
+// nil; a Redis failure degrades to all-nil. When Redis holds no snapshot at
+// all, the turnover is aggregated from the stored daily candles instead, so
+// the picker still ranks instruments by volume.
 func (s *Service) Symbols(ctx context.Context, includeInactive bool) ([]SymbolListing, error) {
 	symbols, err := s.store.ListSymbols(ctx, includeInactive)
 	if err != nil {
 		return nil, err
 	}
 	turnover := map[string]float64{}
-	if values, err := s.hot.Turnover(ctx); err == nil {
+	if values, err := s.hot.Turnover(ctx); err == nil && len(values) > 0 {
+		turnover = values
+	} else if values, err := s.store.Turnover7d(ctx); err == nil {
 		turnover = values
 	}
 	listings := make([]SymbolListing, 0, len(symbols))

@@ -220,6 +220,10 @@ func (f *fakeCatalog) ListSymbols(_ context.Context, _ bool) ([]market.Symbol, e
 	return nil, nil
 }
 
+func (f *fakeCatalog) Turnover7d(_ context.Context) (map[string]float64, error) {
+	return map[string]float64{}, nil
+}
+
 func (f *fakeCatalog) ExchangeCalendar(_ context.Context, _ string) (market.ExchangeCalendar, bool, error) {
 	return market.ExchangeCalendar{}, false, nil
 }

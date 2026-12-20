@@ -126,6 +126,41 @@ func TestGetSymbolsTurnoverDegrades(t *testing.T) {
 	}
 }
 
+// TestGetSymbolsTurnoverFallsBackToStoredCandles pins the data supply of the
+// dashboard's instrument picker: the Redis snapshot is the fast path, and an
+// empty snapshot must not leave every instrument without turnover, or the
+// picker silently falls back to an alphabetical list.
+func TestGetSymbolsTurnoverFallsBackToStoredCandles(t *testing.T) {
+	store := newFakeStore()
+	seedMarketWorld(store)
+	store.turnover = map[string]float64{"MOEX:SBER": 4200.5, "CRYPTO:BTCUSDT": 900}
+	hot := newFakeHot()
+	handler := newMarketServer(store, hot)
+
+	rec := doRequest(t, handler, "/api/GetSymbols", withCookie(researcherCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	assertDetail(t, rec.Body.String(), `"turnover_7d":4200.5`)
+	assertDetail(t, rec.Body.String(), `"turnover_7d":900`)
+}
+
+// TestGetSymbolsPrefersTheRedisSnapshot keeps the fast path authoritative: a
+// populated snapshot wins over the stored-candle aggregate.
+func TestGetSymbolsPrefersTheRedisSnapshot(t *testing.T) {
+	store := newFakeStore()
+	seedMarketWorld(store)
+	store.turnover = map[string]float64{"MOEX:SBER": 4200.5}
+	hot := newFakeHot()
+	hot.turnover = map[string]float64{"MOEX:SBER": 12345.5}
+	handler := newMarketServer(store, hot)
+
+	rec := doRequest(t, handler, "/api/GetSymbols", withCookie(researcherCookieToken))
+	assertStatus(t, rec, http.StatusOK)
+	assertDetail(t, rec.Body.String(), `"turnover_7d":12345.5`)
+	if strings.Contains(rec.Body.String(), "4200.5") {
+		t.Errorf("stored-candle aggregate overrode the snapshot: %s", rec.Body.String())
+	}
+}
+
 func TestMarketAccess(t *testing.T) {
 	store := newFakeStore()
 	seedMarketWorld(store)

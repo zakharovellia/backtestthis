@@ -31,6 +31,9 @@ func (e ErrAmbiguous) Error() string {
 type Store interface {
 	ListSymbols(ctx context.Context, includeInactive bool) ([]Symbol, error)
 	SymbolsByName(ctx context.Context, symbol string) ([]Symbol, error)
+	// Turnover7d sums the traded value of every instrument over its newest
+	// seven daily candles, keyed "EXCHANGE:SYMBOL".
+	Turnover7d(ctx context.Context) (map[string]float64, error)
 	ExchangeCalendar(ctx context.Context, exchange string) (ExchangeCalendar, bool, error)
 	OneMinute(ctx context.Context, symbolID uuid.UUID, from, to time.Time) ([]Bar, error)
 	Daily(ctx context.Context, symbolID uuid.UUID, from, to time.Time) ([]Bar, error)
@@ -145,6 +148,47 @@ func scanSymbol(row pgx.Row) (Symbol, error) {
 	var symbol Symbol
 	err := row.Scan(&symbol.ID, &symbol.Exchange, &symbol.Symbol, &symbol.Type, &symbol.Country, &symbol.IsActive)
 	return symbol, err
+}
+
+// Turnover7d sums the traded value of every instrument over its newest seven
+// daily candles. The quotes table keeps a bar's volume and close but not its
+// turnover, so the traded value of one day is volume * close. The query walks
+// the catalog and reads each instrument's daily rows through the existing
+// (symbol_id, interval, datetime) index: a flat aggregate over the whole table
+// would scan every stored minute bar as well, which is orders of magnitude more
+// rows. Instruments with no priced daily candle stay out of the map and keep no
+// turnover downstream.
+func (s *PgStore) Turnover7d(ctx context.Context) (map[string]float64, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT s.exchange_code, s.symbol, d.turnover
+		FROM symbols s
+		JOIN LATERAL (
+			SELECT sum(recent.volume * recent.close) AS turnover
+			FROM (
+				SELECT volume, close FROM quotes
+				WHERE symbol_id = s.id AND "interval" = '1D'
+					AND volume IS NOT NULL AND close IS NOT NULL
+				ORDER BY datetime DESC
+				LIMIT 7
+			) recent
+		) d ON d.turnover > 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	turnover := map[string]float64{}
+	for rows.Next() {
+		var (
+			exchange string
+			symbol   string
+			value    float64
+		)
+		if err := rows.Scan(&exchange, &symbol, &value); err != nil {
+			return nil, err
+		}
+		turnover[exchange+":"+symbol] = value
+	}
+	return turnover, rows.Err()
 }
 
 // ExchangeCalendar loads one exchange's schedule. A unknown exchange

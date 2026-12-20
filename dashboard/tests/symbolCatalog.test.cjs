@@ -353,6 +353,50 @@ test('sortSymbols puts instruments without turnover after every instrument with 
   assert.deepEqual(sorted.map((item) => item.symbol), ['BBB', 'AAA', 'MMM', 'ZZZ'])
 })
 
+test('sortSymbols ranks every missing shape below numeric turnover and orders them by ticker', () => {
+  const info = (symbol, turnover) => ({ exchange: 'MOEX', symbol, is_active: true, turnover_7d: turnover })
+  // The tickers are deliberately at odds with the expected order: an
+  // alphabetical list would put the two priced instruments in the middle.
+  const sorted = catalog.sortSymbols([
+    info('AAA', Number.NaN),
+    info('BBB', 250),
+    info('CCC', undefined),
+    info('DDD', 1000),
+    info('EEE', null),
+    info('FFF', 0),
+  ])
+  // Numeric turnover first, highest first; every missing shape after it,
+  // ordered by the plain ticker order regardless of which shape it is.
+  assert.deepEqual(sorted.map((item) => item.symbol), ['DDD', 'BBB', 'AAA', 'CCC', 'EEE', 'FFF'])
+})
+
+test('sortSymbols breaks an equal-turnover tie alphabetically across exchanges, then by exchange', () => {
+  const info = (symbol, exchange, turnover) => ({ exchange, symbol, is_active: true, turnover_7d: turnover })
+  const sorted = catalog.sortSymbols([
+    info('SBER', 'SPB', 900),
+    info('SBER', 'MOEX', 900),
+    info('GAZP', 'MOEX', 900),
+    info('AKRN', 'MOEX', 900),
+  ])
+  assert.deepEqual(
+    sorted.map((item) => `${item.symbol}:${item.exchange}`),
+    ['AKRN:MOEX', 'GAZP:MOEX', 'SBER:MOEX', 'SBER:SPB'],
+  )
+})
+
+test('a list without any turnover stays in the plain ticker order', () => {
+  const info = (symbol) => ({ exchange: 'MOEX', symbol, is_active: true })
+  const sorted = catalog.sortSymbols([info('SBER'), info('1000PEPE'), info('BTC'), info('@1')])
+  assert.deepEqual(sorted.map((item) => item.symbol), ['BTC', 'SBER', '1000PEPE', '@1'])
+})
+
+test('the picker sorts by turnover before it filters and paginates', () => {
+  const picker = readSource('../src/components/SymbolPicker.tsx')
+  // Order matters: a filter before the sort would rank only the matches, and a
+  // page before the sort would rank only the first page.
+  assert.match(picker, /symbolPage\(filterSymbols\(sortSymbols\(items\), query\), page\)/)
+})
+
 test('formatTurnover renders a short compact string for ru, en and zh', () => {
   for (const locale of ['ru', 'en', 'zh']) {
     const text = catalog.formatTurnover(1234567.89, locale)

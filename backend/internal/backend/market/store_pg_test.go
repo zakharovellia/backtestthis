@@ -311,3 +311,38 @@ func TestPgResolver(t *testing.T) {
 		t.Errorf("inactive symbol must still resolve, got %v", err)
 	}
 }
+
+// TestPgTurnover7d pins the aggregate the instrument picker sorts on: the sum
+// over the newest seven daily candles, priced by the day's close. An
+// instrument with no stored daily candle stays out of the map, and the eighth
+// day back is outside the window.
+func TestPgTurnover7d(t *testing.T) {
+	store, pool := newPgStore(t)
+	ctx := t.Context()
+	seedExchange(t, pool, "MOEX", "Europe/Moscow", false)
+	sber := seedSymbol(t, pool, "MOEX", "SBER", true)
+	gazp := seedSymbol(t, pool, "MOEX", "GAZP", true)
+
+	day := mustTime(t, "2026-12-01T00:00:00Z")
+	// Eight daily candles: the oldest falls outside the seven-day window.
+	for index := range 8 {
+		seedQuote(t, pool, sber.ID, "1D", day.AddDate(0, 0, index), 1, 1, 1, 10, 2)
+	}
+	// The ninth day back must not count: 8 candles * 10 * 2 = 160, not 180.
+	seedQuote(t, pool, sber.ID, "1D", day.AddDate(0, 0, -1), 1, 1, 1, 10, 2)
+	// A minute candle is not a day and must not count.
+	seedQuote(t, pool, sber.ID, "1min", day.AddDate(0, 0, 9), 1, 1, 1, 10, 100)
+	// GAZP has only a daily candle with a NULL volume: it stays out entirely.
+	seedNullQuote(t, pool, gazp.ID, day)
+
+	turnover, err := store.Turnover7d(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value := turnover["MOEX:SBER"]; value != 140 {
+		t.Errorf("SBER turnover %v, want 140 (7 daily candles of 10*2)", value)
+	}
+	if _, ok := turnover["MOEX:GAZP"]; ok {
+		t.Errorf("GAZP has no priced volume and must stay out: %v", turnover)
+	}
+}
