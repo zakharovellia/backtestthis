@@ -105,13 +105,10 @@ function summaryFromRun(run: BacktestRun): BacktestRunSummary {
   return summary
 }
 
-const NON_BACKTEST_TYPES = new Set(['bond', 'fund', 'currency', 'other', 'spot'])
-
-/// В пикере бэктеста не нужны мусор из синка (spot-индексы `@N`, числовые
-/// псевдотикеры) и неакции (облигации/фонды/валюты).
+/// В пикере бэктеста не нужны мусор из синка: spot-индексы `@N` и числовые
+/// псевдотикеры. Классы инструментов отсекаются при загрузке каталога.
 function isBacktestTradeable(info: SymbolInfo): boolean {
-  if (info.symbol.startsWith('@') || /^[0-9]+$/.test(info.symbol)) return false
-  return !NON_BACKTEST_TYPES.has(info.type ?? '')
+  return !info.symbol.startsWith('@') && !/^[0-9]+$/.test(info.symbol)
 }
 
 function schemaView(schema: ParamSchemaItem[]): StrategyParamSchemaView[] {
