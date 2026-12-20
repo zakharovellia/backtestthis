@@ -30,7 +30,9 @@ type Store interface {
 // running run.
 type ExecutorStore interface {
 	EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, error)
-	ClaimNextRun(ctx context.Context, workerID string, lease time.Duration) (ClaimedRun, bool, error)
+	// ClaimNextRun takes the oldest pending run whose job type is not in
+	// skipTypes, the types this executor already has in flight.
+	ClaimNextRun(ctx context.Context, workerID string, lease time.Duration, skipTypes []string) (ClaimedRun, bool, error)
 	RecoverStaleRuns(ctx context.Context) (Recovery, error)
 	Heartbeat(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration) (bool, error)
 	SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration, update ProgressUpdate) (bool, error)

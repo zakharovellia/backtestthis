@@ -35,11 +35,13 @@ func qualifyColumns(columns, alias string) string {
 // block on the row another one holds.
 var claimNextSQL = `
 	WITH due AS (
-		SELECT id FROM job_runs
-		WHERE status = 'pending'
-		ORDER BY scheduled_for NULLS FIRST, created_at
+		SELECT r.id FROM job_runs r
+		JOIN scheduled_jobs j ON j.id = r.job_id
+		WHERE r.status = 'pending'
+			AND j.job_type <> ALL($3::text[])
+		ORDER BY r.scheduled_for NULLS FIRST, r.created_at
 		LIMIT 1
-		FOR UPDATE SKIP LOCKED
+		FOR UPDATE OF r SKIP LOCKED
 	)
 	UPDATE job_runs r SET
 		status = 'running',
@@ -195,12 +197,19 @@ func (s *PgStore) EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, err
 	return fired, nil
 }
 
-// ClaimNextRun marks the oldest pending run as running for workerID and
-// returns it with its job definition. A concurrent claimer skips the row
-// this one locked, so two executors never own the same run. No pending run
-// reports false.
-func (s *PgStore) ClaimNextRun(ctx context.Context, workerID string, lease time.Duration) (ClaimedRun, bool, error) {
-	claimed, err := scanClaimedRun(s.pool.QueryRow(ctx, claimNextSQL, workerID, lease.String()))
+// ClaimNextRun marks the oldest pending run whose job type is not in
+// skipTypes as running for workerID and returns it with its job definition.
+// skipTypes carries the types this executor already has in flight, so a
+// second run of the same exchange stays pending and lease-free until the
+// first ends. A concurrent claimer skips the row this one locked, so two
+// executors never own the same run. No runnable pending run reports false.
+func (s *PgStore) ClaimNextRun(ctx context.Context, workerID string, lease time.Duration, skipTypes []string) (ClaimedRun, bool, error) {
+	// pgx encodes nil as SQL NULL, and `job_type <> ALL(NULL)` matches no
+	// row, so an empty filter must still be an empty array.
+	if skipTypes == nil {
+		skipTypes = []string{}
+	}
+	claimed, err := scanClaimedRun(s.pool.QueryRow(ctx, claimNextSQL, workerID, lease.String(), skipTypes))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimedRun{}, false, nil
 	}

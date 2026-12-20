@@ -172,32 +172,70 @@ func NewExecutor(store scheduler.ExecutorStore, sub scheduler.Subscriber, regist
 // WorkerID returns the id this executor claims leases under.
 func (e *Executor) WorkerID() string { return e.cfg.WorkerID }
 
-// Run is the executor loop. It reconciles once, then sleeps on the wake-up
-// stream until a signal arrives or the poll timeout passes, and reconciles
-// again. Reconciliation is idempotent, so a duplicate signal, a missed
-// signal, and a restart at any point all converge on the same work.
+// Run is the executor loop. It reconciles once, then blocks until a wake-up
+// signal, a poll tick, or a finished run arrives, and reconciles again. Every
+// claimed run executes in its own goroutine, so a long backfill of one job
+// type never stalls the claim of another. Reconciliation is idempotent, so a
+// duplicate signal, a missed signal, and a restart at any point all converge
+// on the same work.
 func (e *Executor) Run(ctx context.Context) error {
 	slog.Info("maintenance: executor starting",
 		"worker", e.cfg.WorkerID, "types", e.registry.Types(),
 		"lease", e.cfg.Lease, "poll", e.cfg.Poll)
 
-	e.reconcile(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	busy := make(map[string]struct{})
+	finished := make(chan string, max(len(e.registry.Types()), 8))
+	wake := make(chan struct{}, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		e.subscribe(runCtx, wake)
+	}()
+
+	e.reconcile(runCtx, busy, &wg, finished)
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-runCtx.Done():
+			cancel()
+			wg.Wait()
 			return nil
+		case jobType := <-finished:
+			delete(busy, jobType)
+		case <-wake:
 		}
+		e.reconcile(runCtx, busy, &wg, finished)
+	}
+}
+
+// subscribe turns the blocking wake-up read into a selectable tick. It posts
+// one coalesced value to wake for every signal or poll timeout, until runCtx
+// ends. It runs in its own goroutine because the Redis XREAD blocks; the loop
+// multiplexes that tick with run completions and shutdown.
+func (e *Executor) subscribe(ctx context.Context, wake chan<- struct{}) {
+	for ctx.Err() == nil {
 		woke, err := e.wait(ctx)
-		if err != nil && ctx.Err() == nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
 			slog.Warn("maintenance: wake-up wait failed, reconciling on the fallback tick", "error", err)
 			select {
 			case <-ctx.Done():
-				return nil
+				return
 			case <-time.After(e.cfg.Poll):
 			}
-		} else if !woke && ctx.Err() == nil {
+		} else if !woke {
 			slog.Debug("maintenance: poll tick")
 		}
-		e.reconcile(ctx)
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -220,10 +258,15 @@ func (e *Executor) wait(ctx context.Context) (bool, error) {
 }
 
 // reconcile is one idempotent pass over the work: recover abandoned leases,
-// enqueue due schedules, claim pending runs, and execute them one at a time.
-// Serial execution is deliberate: one executor runs one job, so a heavy
-// backfill cannot starve the others of the shared connection pool.
-func (e *Executor) reconcile(ctx context.Context) {
+// enqueue due schedules, then claim and launch runs for every job type that
+// has none in flight.
+//
+// Recovery and enqueue always run, even when every type is busy: they advance
+// next_run_at on time and record missed and active slots, so a long backfill
+// does not make the schedule fall behind. Only the claim is bounded by the
+// busy set; when every candidate type is busy, ClaimNextRun returns ok=false
+// and the pass ends without parking a second run under a lease.
+func (e *Executor) reconcile(ctx context.Context, busy map[string]struct{}, wg *sync.WaitGroup, finished chan string) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -237,8 +280,22 @@ func (e *Executor) reconcile(ctx context.Context) {
 	} else if len(fired) > 0 {
 		slog.Info("maintenance: scheduled runs enqueued", "jobs", len(fired))
 	}
+
+drain:
+	for {
+		select {
+		case jobType := <-finished:
+			delete(busy, jobType)
+		default:
+			break drain
+		}
+	}
+	skip := make([]string, 0, len(busy))
+	for jobType := range busy {
+		skip = append(skip, jobType)
+	}
 	for ctx.Err() == nil {
-		claimed, ok, err := e.store.ClaimNextRun(ctx, e.cfg.WorkerID, e.cfg.Lease)
+		claimed, ok, err := e.store.ClaimNextRun(ctx, e.cfg.WorkerID, e.cfg.Lease, skip)
 		if err != nil {
 			slog.Error("maintenance: claim failed", "error", err)
 			return
@@ -246,8 +303,26 @@ func (e *Executor) reconcile(ctx context.Context) {
 		if !ok {
 			return
 		}
-		e.execute(ctx, claimed)
+		busy[claimed.Job.JobType] = struct{}{}
+		skip = append(skip, claimed.Job.JobType)
+		e.startRun(ctx, claimed, wg, finished)
 	}
+}
+
+// startRun executes one claimed run in its own goroutine and reports its job
+// type back when it stops. The busy entry is added synchronously in reconcile
+// before this goroutine can report anything, so the loop never sees a
+// completion for a type it has not marked busy.
+func (e *Executor) startRun(ctx context.Context, claimed scheduler.ClaimedRun, wg *sync.WaitGroup, finished chan<- string) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		e.execute(ctx, claimed)
+		select {
+		case finished <- claimed.Job.JobType:
+		case <-ctx.Done():
+		}
+	}()
 }
 
 // execute runs one claimed job, renewing its lease while it works.

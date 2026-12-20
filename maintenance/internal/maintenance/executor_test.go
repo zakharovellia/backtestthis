@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,11 @@ type fakeStore struct {
 	// heartbeats, simulating another executor taking the run over.
 	stolenAfter int
 	heartbeats  int
+
+	// finishSeen and finishGate let a shutdown test hold the outcome write
+	// open: FinishRun reports entry, then blocks until the gate closes.
+	finishSeen chan struct{}
+	finishGate chan struct{}
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{} }
@@ -102,7 +108,7 @@ func (f *fakeStore) RecoverStaleRuns(_ context.Context) (scheduler.Recovery, err
 	return recovery, nil
 }
 
-func (f *fakeStore) ClaimNextRun(_ context.Context, workerID string, lease time.Duration) (scheduler.ClaimedRun, bool, error) {
+func (f *fakeStore) ClaimNextRun(_ context.Context, workerID string, lease time.Duration, skipTypes []string) (scheduler.ClaimedRun, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now()
@@ -111,13 +117,17 @@ func (f *fakeStore) ClaimNextRun(_ context.Context, workerID string, lease time.
 		if run.Status != scheduler.RunPending {
 			continue
 		}
+		job := f.jobByID(run.JobID)
+		if slices.Contains(skipTypes, job.JobType) {
+			continue
+		}
 		run.Status = scheduler.RunRunning
 		run.WorkerID = &workerID
 		run.StartedAt = &now
 		run.HeartbeatAt = &now
 		leaseUntil := now.Add(lease)
 		run.LeaseUntil = &leaseUntil
-		return scheduler.ClaimedRun{Run: *run, Job: f.jobByID(run.JobID)}, true, nil
+		return scheduler.ClaimedRun{Run: *run, Job: job}, true, nil
 	}
 	return scheduler.ClaimedRun{}, false, nil
 }
@@ -171,6 +181,15 @@ func (f *fakeStore) SaveProgress(_ context.Context, runID uuid.UUID, workerID st
 }
 
 func (f *fakeStore) FinishRun(_ context.Context, runID uuid.UUID, workerID string, outcome scheduler.RunOutcome) (bool, error) {
+	if f.finishSeen != nil {
+		select {
+		case f.finishSeen <- struct{}{}:
+		default:
+		}
+	}
+	if f.finishGate != nil {
+		<-f.finishGate
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i := range f.runs {
@@ -658,6 +677,134 @@ func TestExecutorWakesOnSignalPromptly(t *testing.T) {
 		got, _ := store.run(run.ID)
 		return got.StartedAt != nil
 	})
+}
+
+func TestExecutorRunsDifferentTypesConcurrently(t *testing.T) {
+	store := newFakeStore()
+	finam := store.insertJob(quoteJob(scheduler.QuoteFinam))
+	bybit := store.insertJob(quoteJob(scheduler.QuoteBybit))
+	firstFinam := store.insertRun(scheduler.Run{JobID: finam.ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	secondFinam := store.insertRun(scheduler.Run{JobID: finam.ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	bybitRun := store.insertRun(scheduler.Run{JobID: bybit.ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	blocking := func(code string) maintenance.Handler {
+		return &recorderHandler{code: code,
+			run: func(ctx context.Context, _ maintenance.JobContext, _ maintenance.Reporter) (json.RawMessage, error) {
+				select {
+				case entered <- code:
+				default:
+				}
+				select {
+				case <-release:
+					return json.RawMessage(`{}`), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}}
+	}
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub,
+		maintenance.NewRegistry(blocking(scheduler.QuoteFinam), blocking(scheduler.QuoteBybit)),
+		maintenance.Config{Poll: time.Minute, Lease: 5 * time.Second, WorkerID: "parallel"})
+	defer cancel()
+
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		select {
+		case code := <-entered:
+			seen[code] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %v entered Run, want finam and bybit together", seen)
+		}
+	}
+	if !seen[scheduler.QuoteFinam] || !seen[scheduler.QuoteBybit] {
+		t.Fatalf("entered %v, want finam and bybit together", seen)
+	}
+
+	active, _ := store.run(firstFinam.ID)
+	if active.Status != scheduler.RunRunning || active.LeaseUntil == nil {
+		t.Fatalf("first finam run %+v, want it running under a lease", active)
+	}
+	waiting, _ := store.run(secondFinam.ID)
+	if waiting.Status != scheduler.RunPending || waiting.LeaseUntil != nil || waiting.WorkerID != nil {
+		t.Errorf("second finam run %+v, want it pending without a lease while the type is busy", waiting)
+	}
+
+	close(release)
+	waitFor(t, "the queued finam run to start after the first finished", func() bool {
+		got, _ := store.run(secondFinam.ID)
+		return got.FinishedAt != nil
+	})
+	for what, id := range map[string]uuid.UUID{
+		"first finam":  firstFinam.ID,
+		"bybit":        bybitRun.ID,
+		"second finam": secondFinam.ID,
+	} {
+		got, _ := store.run(id)
+		if got.Status != scheduler.RunSuccess {
+			t.Errorf("%s run status %q (error: %v), want success", what, got.Status, got.Error)
+		}
+	}
+}
+
+func TestExecutorWaitsForInFlightFinishOnShutdown(t *testing.T) {
+	store := newFakeStore()
+	job := store.insertJob(quoteJob(scheduler.QuoteFinam))
+	run := store.insertRun(scheduler.Run{JobID: job.ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	entered := make(chan struct{})
+	handler := &recorderHandler{code: scheduler.QuoteFinam,
+		run: func(ctx context.Context, _ maintenance.JobContext, _ maintenance.Reporter) (json.RawMessage, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+	store.finishSeen = make(chan struct{}, 1)
+	store.finishGate = make(chan struct{})
+	executor := maintenance.NewExecutor(store, newFakeSub(), maintenance.NewRegistry(handler),
+		maintenance.Config{Poll: time.Minute, Lease: 5 * time.Second, WorkerID: "drain"})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- executor.Run(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler never entered Run")
+	}
+	cancel()
+	select {
+	case <-store.finishSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FinishRun was never called for the interrupted run")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned (%v) while FinishRun was still in flight", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.finishGate)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("executor did not stop on cancellation")
+	}
+	got, _ := store.run(run.ID)
+	if got.FinishedAt == nil {
+		t.Fatal("Run returned before FinishRun recorded the interrupted run")
+	}
+	if got.LeaseUntil != nil {
+		t.Errorf("lease %v, want it cleared by FinishRun", got.LeaseUntil)
+	}
 }
 
 func TestExecutorRecoversStaleLeaseAndReruns(t *testing.T) {

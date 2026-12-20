@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
@@ -229,7 +230,7 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	const deadWorker = "crashed-container"
-	if _, ok, err := store.ClaimNextRun(ctx, deadWorker, time.Minute); err != nil || !ok {
+	if _, ok, err := store.ClaimNextRun(ctx, deadWorker, time.Minute, nil); err != nil || !ok {
 		t.Fatalf("claim as the crashed container: ok=%v err=%v", ok, err)
 	}
 	if ok, err := store.SaveProgress(ctx, run.ID, deadWorker, time.Minute, scheduler.ProgressUpdate{
@@ -477,6 +478,130 @@ func TestLiveAPIEndpointsSeeExecutorProgress(t *testing.T) {
 		return
 	}
 	t.Fatal("the created job is missing from the listing")
+}
+
+func TestLiveParallelExchangesAndMidRunWake(t *testing.T) {
+	env := newLiveEnv(t)
+	ctx := t.Context()
+	store := scheduler.NewPgStore(env.pool)
+	svc := scheduler.NewService(store).WithNotifier(scheduler.NewRedisNotifier(env.rdb))
+
+	codes := []string{scheduler.QuoteBybit, scheduler.QuoteFinam, scheduler.QuoteHyperliquid}
+	jobs := map[string]scheduler.Job{}
+	seconds := 3600
+	later := time.Now().UTC().Add(time.Hour)
+	for _, code := range codes {
+		job, err := store.InsertJob(ctx, scheduler.Job{
+			Name: "parallel " + code, JobType: code, Enabled: true,
+			ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
+			OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+			TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3,
+			Params:    json.RawMessage(`{"symbols":[],"depth_mode":"days","depth_days":7}`),
+			NextRunAt: &later,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs[code] = job
+	}
+
+	entered := map[string]chan struct{}{
+		scheduler.QuoteBybit:       make(chan struct{}, 1),
+		scheduler.QuoteFinam:       make(chan struct{}, 1),
+		scheduler.QuoteHyperliquid: make(chan struct{}, 1),
+	}
+	release := make(chan struct{})
+	handlers := make([]maintenance.Handler, 0, len(codes))
+	for _, code := range codes {
+		handlers = append(handlers, &recorderHandler{code: code,
+			run: func(ctx context.Context, _ maintenance.JobContext, _ maintenance.Reporter) (json.RawMessage, error) {
+				select {
+				case entered[code] <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+					return json.RawMessage(`{"provider":"` + code + `"}`), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}})
+	}
+	env.startExecutorWith(t, "parallel-worker", time.Minute, maintenance.NewRegistry(handlers...))
+
+	bybitRun, err := svc.RunNow(ctx, jobs[scheduler.QuoteBybit].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered[scheduler.QuoteBybit]:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the bybit run never entered its handler")
+	}
+	running, err := store.GetRun(ctx, bybitRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running.Status != scheduler.RunRunning {
+		t.Fatalf("bybit status %q, want it running while the other exchanges are triggered", running.Status)
+	}
+
+	finamRun, err := svc.RunNow(ctx, jobs[scheduler.QuoteFinam].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hyperRun, err := svc.RunNow(ctx, jobs[scheduler.QuoteHyperliquid].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.NewRedisNotifier(env.rdb).Wake(ctx, "parallel_probe"); err != nil {
+		t.Fatal(err)
+	}
+
+	runs := map[string]uuid.UUID{
+		scheduler.QuoteBybit:       bybitRun.ID,
+		scheduler.QuoteFinam:       finamRun.ID,
+		scheduler.QuoteHyperliquid: hyperRun.ID,
+	}
+	for _, code := range []string{scheduler.QuoteFinam, scheduler.QuoteHyperliquid} {
+		select {
+		case <-entered[code]:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("the %s run never entered its handler", code)
+		}
+	}
+	for code, runID := range runs {
+		got, err := store.GetRun(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != scheduler.RunRunning {
+			t.Errorf("%s status %q, want all three running concurrently", code, got.Status)
+		}
+		if got.WorkerID == nil || *got.WorkerID != "parallel-worker" {
+			t.Errorf("%s worker_id %v", code, got.WorkerID)
+		}
+	}
+
+	close(release)
+	waitForLive(t, "all three parallel runs to finish", func() bool {
+		for _, runID := range runs {
+			got, err := store.GetRun(ctx, runID)
+			if err != nil || got.FinishedAt == nil {
+				return false
+			}
+		}
+		return true
+	})
+	for code, runID := range runs {
+		got, err := store.GetRun(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != scheduler.RunSuccess {
+			t.Errorf("%s status %q (error: %v), want success", code, got.Status, got.Error)
+		}
+	}
 }
 
 // waitForLive polls condition until it holds or the deadline passes.

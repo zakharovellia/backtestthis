@@ -246,7 +246,7 @@ func TestPgClaimNextRunIsAtomicAcrossWorkers(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for {
-				claim, ok, err := claimer.ClaimNextRun(ctx, worker, time.Minute)
+				claim, ok, err := claimer.ClaimNextRun(ctx, worker, time.Minute, nil)
 				if err != nil {
 					t.Errorf("claim: %v", err)
 					return
@@ -325,7 +325,7 @@ func TestPgClaimNextRunTakesOldestPendingFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute)
+	claim, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,12 +335,50 @@ func TestPgClaimNextRunTakesOldestPendingFirst(t *testing.T) {
 	if claim.Job.JobType != scheduler.QuoteFinam {
 		t.Errorf("claim carries job type %q", claim.Job.JobType)
 	}
-	next, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute)
+	next, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute, nil)
 	if err != nil || !ok || next.Run.ID != second.ID {
 		t.Fatalf("second claim ok=%v run %s err=%v, want %s", ok, next.Run.ID, err, second.ID)
 	}
-	if _, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute); err != nil || ok {
+	if _, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute, nil); err != nil || ok {
 		t.Errorf("claim on an empty queue ok=%v err=%v, want false", ok, err)
+	}
+}
+
+func TestPgClaimNextRunSkipsBusyJobTypes(t *testing.T) {
+	store, _ := newPgExecutorStore(t)
+	ctx := t.Context()
+	bybitJob := seedDueJob(t, store, "busy-bybit", scheduler.QuoteBybit)
+	finamJob := seedDueJob(t, store, "free-finam", scheduler.QuoteFinam)
+	older := time.Now().UTC().Add(-2 * time.Hour)
+	newer := time.Now().UTC().Add(-time.Hour)
+	busy, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: bybitJob.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule,
+		Attempt: 1, ScheduledFor: &older,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: finamJob.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule,
+		Attempt: 1, ScheduledFor: &newer,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claim, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute, []string{scheduler.QuoteBybit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || claim.Run.ID != free.ID || claim.Job.JobType != scheduler.QuoteFinam {
+		t.Fatalf("claim ok=%v run %s type %q, want the finam run %s", ok, claim.Run.ID, claim.Job.JobType, free.ID)
+	}
+	skipped, err := store.GetRun(ctx, busy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped.Status != scheduler.RunPending || skipped.LeaseUntil != nil || skipped.WorkerID != nil {
+		t.Errorf("busy run %+v, want it left pending and unleased", skipped)
 	}
 }
 
@@ -354,7 +392,7 @@ func TestPgHeartbeatKeepsOwnershipAndRefusesForeignRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil || !ok {
+	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute, nil); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	if ok, err := store.Heartbeat(ctx, run.ID, "owner", 2*time.Minute); err != nil || !ok {
@@ -382,7 +420,7 @@ func TestPgHeartbeatRefusesCancelledRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.CancelRun(ctx, run.ID); err != nil {
@@ -407,7 +445,7 @@ func TestPgSaveProgressAndFinishRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	progress := json.RawMessage(`{"total_instruments":3,"processed_instruments":1,"candles_loaded":120,"current_symbol":"BTC"}`)
@@ -455,7 +493,7 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute); err != nil || !ok {
+	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute, nil); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	if ok, err := store.SaveProgress(ctx, run.ID, "dead", time.Minute, scheduler.ProgressUpdate{
@@ -487,7 +525,7 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 		t.Errorf("attempt %d, want 2", recovered.Attempt)
 	}
 
-	claimed, ok, err := store.ClaimNextRun(ctx, "healthy", time.Minute)
+	claimed, ok, err := store.ClaimNextRun(ctx, "healthy", time.Minute, nil)
 	if err != nil || !ok {
 		t.Fatalf("reclaim ok=%v err=%v", ok, err)
 	}
@@ -506,7 +544,7 @@ func TestPgRecoverStaleRunsLeavesLiveLeasesAlone(t *testing.T) {
 	}, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.ClaimNextRun(ctx, "live-worker", time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "live-worker", time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	recovery, err := store.RecoverStaleRuns(ctx)
@@ -769,7 +807,7 @@ func TestPgRecoverStaleRunsExhaustsMaxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute); err != nil || !ok {
+	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute, nil); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	if _, err := pool.Exec(ctx,
@@ -827,7 +865,7 @@ func TestPgSaveProgressExtendsLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil || !ok {
+	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute, nil); err != nil || !ok {
 		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	if _, err := pool.Exec(ctx,
