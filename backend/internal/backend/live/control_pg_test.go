@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
 )
 
 // fixedClock pins the coordinator clock, so the expected closed bar is stable.
@@ -258,8 +264,10 @@ func TestTickKeepsCursorsOfEarlierInstruments(t *testing.T) {
 	}
 }
 
-// TestExecuteSignalModifyRoutesToPosition proves fix 3: move_sl_be and
-// modify_sl_tp update the open position and never book an entry order.
+// TestExecuteSignalModifyRoutesToPosition proves fix 3: modify_sl_tp updates
+// the open position and never books an entry order. The new stop is distinct
+// from the seeded one, so a no-op UPDATE cannot pass, and the level the signal
+// does not carry survives the write.
 func TestExecuteSignalModifyRoutesToPosition(t *testing.T) {
 	pool := controlPool(t)
 	owner := quoteUser(t, pool, "modify-owner", "trader")
@@ -268,27 +276,108 @@ func TestExecuteSignalModifyRoutesToPosition(t *testing.T) {
 		userID:    &owner.ID,
 		accountID: &accountID,
 	})
-	positionID := insertPosition(t, pool, runtimeID, "SBER", "long", 10, 100, floatPtr(95))
+	positionID := insertPosition(t, pool, runtimeID, "SBER", "long", 10, 100, floatPtr(95), floatPtr(120))
+	svc := NewControl(ControlConfig{Pool: pool, Tick: time.Second})
+	ctx := context.Background()
 
+	// Only the stop moves: the take profit stays the seeded one.
 	entry := 100.0
-	stop := 95.0
+	stop := 105.0
 	sig := &signalRecord{
 		ID:        insertSignalRow(t, pool, runtimeID, owner.ID, "SBER", "modify_sl_tp", entry),
 		RuntimeID: runtimeID, Symbol: "SBER", Side: "long", Action: "modify_sl_tp",
 		OrderType: "market", ReferencePrice: entry, StopLoss: &stop,
 	}
-	svc := NewControl(ControlConfig{Pool: pool, Tick: time.Second})
-	if got := svc.executeSignal(context.Background(), sig); got == "" {
+	if got := svc.executeSignal(ctx, sig); got == "" {
 		t.Fatal("no outcome text")
 	}
-
-	var stopLoss *float64
-	if err := pool.QueryRow(context.Background(),
-		`SELECT stop_loss::float8 FROM positions WHERE id=$1`, positionID).Scan(&stopLoss); err != nil {
-		t.Fatalf("read position: %v", err)
-	}
+	stopLoss, takeProfit := readStopLevels(t, pool, positionID)
 	if stopLoss == nil || *stopLoss != stop {
 		t.Fatalf("stop_loss %v, want %v", stopLoss, stop)
+	}
+	if takeProfit == nil || *takeProfit != 120 {
+		t.Fatalf("take_profit %v, want the seeded 120 preserved", takeProfit)
+	}
+
+	// Only the take profit moves: the stop the previous signal wrote stays.
+	target := 130.0
+	sig2 := &signalRecord{
+		ID:        insertSignalRow(t, pool, runtimeID, owner.ID, "SBER", "modify_sl_tp", entry),
+		RuntimeID: runtimeID, Symbol: "SBER", Side: "long", Action: "modify_sl_tp",
+		OrderType: "market", ReferencePrice: entry, TakeProfit: &target,
+	}
+	svc.executeSignal(ctx, sig2)
+	stopLoss, takeProfit = readStopLevels(t, pool, positionID)
+	if stopLoss == nil || *stopLoss != stop {
+		t.Fatalf("stop_loss %v, want %v preserved", stopLoss, stop)
+	}
+	if takeProfit == nil || *takeProfit != target {
+		t.Fatalf("take_profit %v, want %v", takeProfit, target)
+	}
+
+	var orders int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM live_orders WHERE strategy_runtime_id=$1`, runtimeID).Scan(&orders); err != nil {
+		t.Fatalf("count orders: %v", err)
+	}
+	if orders != 0 {
+		t.Fatalf("a stop move booked %d orders, want 0", orders)
+	}
+	var positions int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM positions WHERE strategy_id=$1`, runtimeID).Scan(&positions); err != nil {
+		t.Fatalf("count positions: %v", err)
+	}
+	if positions != 1 {
+		t.Fatalf("positions %d, want the single modified one", positions)
+	}
+	for _, id := range []uuid.UUID{sig.ID, sig2.ID} {
+		var status string
+		if err := pool.QueryRow(ctx,
+			`SELECT status FROM live_signals WHERE id=$1`, id).Scan(&status); err != nil {
+			t.Fatalf("read signal: %v", err)
+		}
+		if status != "executed" {
+			t.Fatalf("signal status %q, want executed", status)
+		}
+	}
+}
+
+// TestTickMoveSLBeRoutesToModify proves fix 3 for the breakeven action: a
+// strategy signal move_sl_be arrives with no stop level, reaches the runtime
+// as a stop-level change, and moves the open position's stop to its entry
+// price instead of opening a second entry.
+func TestTickMoveSLBeRoutesToModify(t *testing.T) {
+	pool := controlPool(t)
+	owner := quoteUser(t, pool, "breakeven-owner", "trader")
+	accountID := insertAccount(t, pool, owner.ID, "breakeven-account", nil, nil)
+	hash := "breakeven-version-hash"
+	insertVersion(t, pool, &owner.ID, hash)
+	runtimeID := insertRuntime(t, pool, runtimeSpec{
+		userID:      &owner.ID,
+		accountID:   &accountID,
+		versionHash: hash,
+		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		mode:        "autopilot",
+	})
+	positionID := insertPosition(t, pool, runtimeID, "SBER", "long", 10, 100, floatPtr(95), floatPtr(120))
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+	bar := now.Add(-time.Minute)
+	runtimeClient, _ := newFakeRuntime(t, func(map[string]any) (int, string) {
+		return 200, barAnswer(bar.Format(time.RFC3339), 110, `{"action":"move_sl_be"}`)
+	})
+	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc.now = fixedClock(now)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	stopLoss, takeProfit := readStopLevels(t, pool, positionID)
+	if stopLoss == nil || *stopLoss != 100 {
+		t.Fatalf("stop_loss %v, want the entry price 100 as breakeven", stopLoss)
+	}
+	if takeProfit == nil || *takeProfit != 120 {
+		t.Fatalf("take_profit %v, want the seeded 120 preserved", takeProfit)
 	}
 	var orders int
 	if err := pool.QueryRow(context.Background(),
@@ -296,7 +385,7 @@ func TestExecuteSignalModifyRoutesToPosition(t *testing.T) {
 		t.Fatalf("count orders: %v", err)
 	}
 	if orders != 0 {
-		t.Fatalf("a stop move booked %d orders, want 0", orders)
+		t.Fatalf("a breakeven move booked %d orders, want 0", orders)
 	}
 	var positions int
 	if err := pool.QueryRow(context.Background(),
@@ -306,6 +395,44 @@ func TestExecuteSignalModifyRoutesToPosition(t *testing.T) {
 	if positions != 1 {
 		t.Fatalf("positions %d, want the single modified one", positions)
 	}
+}
+
+// TestExecuteSignalMoveSLBeWithoutLevel proves the same for a bare runtime
+// signal: action move_sl_be with no stop level still modifies the position,
+// using its entry price as the breakeven stop.
+func TestExecuteSignalMoveSLBeWithoutLevel(t *testing.T) {
+	pool := controlPool(t)
+	owner := quoteUser(t, pool, "breakeven-direct", "trader")
+	accountID := insertAccount(t, pool, owner.ID, "breakeven-direct-account", nil, nil)
+	runtimeID := insertRuntime(t, pool, runtimeSpec{
+		userID:    &owner.ID,
+		accountID: &accountID,
+	})
+	positionID := insertPosition(t, pool, runtimeID, "SBER", "long", 10, 100, floatPtr(95), floatPtr(120))
+	sig := &signalRecord{
+		ID:        insertSignalRow(t, pool, runtimeID, owner.ID, "SBER", "modify_sl_tp", 110),
+		RuntimeID: runtimeID, Symbol: "SBER", Side: "long", Action: "move_sl_be",
+		OrderType: "market", ReferencePrice: 110,
+	}
+	svc := NewControl(ControlConfig{Pool: pool, Tick: time.Second})
+	if got := svc.executeSignal(context.Background(), sig); got == "" {
+		t.Fatal("no outcome text")
+	}
+	stopLoss, takeProfit := readStopLevels(t, pool, positionID)
+	if stopLoss == nil || *stopLoss != 100 {
+		t.Fatalf("stop_loss %v, want the entry price 100 as breakeven", stopLoss)
+	}
+	if takeProfit == nil || *takeProfit != 120 {
+		t.Fatalf("take_profit %v, want the seeded 120 preserved", takeProfit)
+	}
+	var orders int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM live_orders WHERE strategy_runtime_id=$1`, runtimeID).Scan(&orders); err != nil {
+		t.Fatalf("count orders: %v", err)
+	}
+	if orders != 0 {
+		t.Fatalf("a breakeven signal booked %d orders, want 0", orders)
+	}
 	var status string
 	if err := pool.QueryRow(context.Background(),
 		`SELECT status FROM live_signals WHERE id=$1`, sig.ID).Scan(&status); err != nil {
@@ -314,6 +441,18 @@ func TestExecuteSignalModifyRoutesToPosition(t *testing.T) {
 	if status != "executed" {
 		t.Fatalf("signal status %q, want executed", status)
 	}
+}
+
+// readStopLevels reads the stop levels of one position row.
+func readStopLevels(t *testing.T, pool *pgxpool.Pool, positionID uuid.UUID) (*float64, *float64) {
+	t.Helper()
+	var stopLoss, takeProfit *float64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT stop_loss::float8, take_profit::float8 FROM positions WHERE id=$1`, positionID).
+		Scan(&stopLoss, &takeProfit); err != nil {
+		t.Fatalf("read position: %v", err)
+	}
+	return stopLoss, takeProfit
 }
 
 // TestExecuteSignalModifyWithoutPositionRejects proves the modify path stays
@@ -442,9 +581,90 @@ func TestRiskGateFallsBackToSnapshot(t *testing.T) {
 	}
 }
 
-// TestOwnershipRejectsUnownedRuntime proves fix 4: a strategy_runtime row with
-// no owner is nobody's strategy, so StopLive and UpdateMode answer not-found
-// instead of letting any trader through.
+// TestRiskMetricsActorCarriesSessionFields proves fix 1: the Risk Gate actor
+// carries the runtime owner's real users row, so the account service sees an
+// allowed session user with the owner's role rather than a hand-built partial
+// one that fails its guard.
+func TestRiskMetricsActorCarriesSessionFields(t *testing.T) {
+	pool := controlPool(t)
+	owner := quoteUser(t, pool, "metrics-actor", "trader")
+	accountID := insertAccount(t, pool, owner.ID, "metrics-actor-account", nil, nil)
+	accounts := &fakeControlAccounts{summary: account.Summary{
+		Equity: floatPtr(1234), DayPnl: floatPtr(-56),
+	}}
+	svc := NewControl(ControlConfig{Pool: pool, Accounts: accounts, Tick: time.Second})
+	equity, dayPnl := svc.riskMetrics(context.Background(), owner.ID, accountID)
+	if equity == nil || *equity != 1234 || dayPnl == nil || *dayPnl != -56 {
+		t.Fatalf("metrics %v %v, want the account service summary", equity, dayPnl)
+	}
+	actor := accounts.lastActor()
+	if actor.Kind != auth.KindSession {
+		t.Fatalf("actor kind %d, want a session actor", actor.Kind)
+	}
+	if actor.User == nil {
+		t.Fatal("the actor carries no user, so the account service cannot authorize it")
+	}
+	if actor.User.ID != owner.ID {
+		t.Fatalf("actor user %s, want the runtime owner %s", actor.User.ID, owner.ID)
+	}
+	if actor.User.Role != "trader" {
+		t.Fatalf("actor role %q, want the owner's trader role", actor.User.Role)
+	}
+	if !actor.User.IsAllowed {
+		t.Fatal("actor user is not allowed, want the allowed flag from the users row")
+	}
+}
+
+// TestRiskGateWithRealAccountService proves fix 1 end to end: riskMetrics
+// authorizes the runtime owner against a real account.Service and its real
+// providers guard, so the gate reads the provider metrics instead of falling
+// back to a snapshot. A trader who is not the owner gets nothing from the
+// service, which is the same guard refusing the actor.
+func TestRiskGateWithRealAccountService(t *testing.T) {
+	pool := controlPool(t)
+	owner := quoteUser(t, pool, "gate-real-actor", "trader")
+	stranger := quoteUser(t, pool, "gate-real-stranger", "trader")
+	accountID := insertAccount(t, pool, owner.ID, "gate-real-account", nil, nil)
+	ctx := context.Background()
+	// The provider stub answers the hyperliquid clearinghouse state. That
+	// reader reports equity and open PnL and has no day-PnL source.
+	providerStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"marginSummary":{"accountValue":"10000","totalMarginUsed":"0"},
+			"assetPositions":[{"position":{"unrealizedPnl":"-800"}}]}`))
+	}))
+	t.Cleanup(providerStub.Close)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO provider_endpoints (provider_code, channel, protocol, url)
+		VALUES ('hyperliquid', 'trading', 'rest', $1)
+		ON CONFLICT (provider_code, channel) WHERE is_active DO UPDATE
+		SET url = EXCLUDED.url, protocol = EXCLUDED.protocol`, providerStub.URL); err != nil {
+		t.Fatalf("insert endpoint: %v", err)
+	}
+	providerSvc := providers.NewService(providers.NewPgStore(pool), nil, nil, nil)
+	accounts := account.NewService(providerSvc, account.NewPgStore(pool), nil, 0, time.Minute)
+	svc := NewControl(ControlConfig{Pool: pool, Accounts: accounts, Tick: time.Second})
+
+	equity, _ := svc.riskMetrics(ctx, owner.ID, accountID)
+	if equity == nil || *equity != 10000 {
+		t.Fatalf("equity %v, want the provider value 10000", equity)
+	}
+
+	// The stored snapshot is the fallback, so it is what a refused actor
+	// reads: the owner above never touched it.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO account_snapshots (account_id, equity, day_pnl) VALUES ($1, 1, -1)`,
+		accountID); err != nil {
+		t.Fatalf("insert snapshot: %v", err)
+	}
+	equity, dayPnl := svc.riskMetrics(ctx, stranger.ID, accountID)
+	if equity == nil || *equity != 1 || dayPnl == nil || *dayPnl != -1 {
+		t.Fatalf("metrics %v %v, want the snapshot behind a refused actor", equity, dayPnl)
+	}
+}
+
+// TestOwnershipRejectsUnownedRuntime proves fix 4 both ways: a strategy_runtime
+// row with no owner is out of reach for a trader, so StopLive and UpdateMode
+// answer not-found, while an admin still manages (and stops) it.
 func TestOwnershipRejectsUnownedRuntime(t *testing.T) {
 	pool := controlPool(t)
 	trader := quoteUser(t, pool, "unowned-trader", "trader")
@@ -469,7 +689,23 @@ func TestOwnershipRejectsUnownedRuntime(t *testing.T) {
 		t.Fatalf("read unowned runtime: %v", err)
 	}
 	if status != "running" || mode != "autopilot" {
-		t.Fatalf("an unowned runtime was mutated: status %q mode %q", status, mode)
+		t.Fatalf("a trader mutated an unowned runtime: status %q mode %q", status, mode)
+	}
+
+	// An admin is not limited by the missing owner: a legacy unowned runtime
+	// must still be stoppable and reconfigurable.
+	if _, err := svc.UpdateMode(context.Background(), adminActor, unownedID, "notify_only"); err != nil {
+		t.Fatalf("UpdateMode on an unowned runtime by an admin: %v", err)
+	}
+	if _, err := svc.StopLive(context.Background(), adminActor, unownedID); err != nil {
+		t.Fatalf("StopLive on an unowned runtime by an admin: %v", err)
+	}
+	if err := pool.QueryRow(context.Background(),
+		`SELECT status, execution_mode FROM strategy_runtime WHERE id=$1`, unownedID).Scan(&status, &mode); err != nil {
+		t.Fatalf("read unowned runtime: %v", err)
+	}
+	if status != "stopped" || mode != "notify_only" {
+		t.Fatalf("an admin could not manage an unowned runtime: status %q mode %q", status, mode)
 	}
 
 	if _, err := svc.StopLive(context.Background(), traderActor, foreignID); err != ErrNotFound {
@@ -483,6 +719,23 @@ func TestOwnershipRejectsUnownedRuntime(t *testing.T) {
 	}
 	if _, err := svc.StopLive(context.Background(), adminActor, ownedID); err != nil {
 		t.Fatalf("an admin must still control any runtime: %v", err)
+	}
+}
+
+// TestStartLiveWithoutCatalogAnswers proves fix 4 the other way: with no
+// catalog the resolver is nil, and StartLive answers a validation error for a
+// symbol it cannot look up instead of dereferencing the missing store.
+func TestStartLiveWithoutCatalogAnswers(t *testing.T) {
+	pool := controlPool(t)
+	trader := quoteUser(t, pool, "no-catalog-trader", "trader")
+	hash := "no-catalog-version-hash"
+	insertVersion(t, pool, &trader.ID, hash)
+	svc := NewControl(ControlConfig{Pool: pool, Tick: time.Second})
+	_, err := svc.StartLive(context.Background(), auth.Actor{Kind: auth.KindSession, User: &trader},
+		StartLiveInput{VersionHash: hash, Instruments: []LiveInstrumentInput{{Symbol: "SBER"}}})
+	var validation *ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("StartLive without a catalog: %v, want a validation error", err)
 	}
 }
 

@@ -23,3 +23,13 @@ func TestNormalizeMode(t *testing.T) {
 		t.Fatal("invalid mode accepted")
 	}
 }
+
+// TestNewControlWithoutCatalog proves fix 4: a nil catalog is not wrapped into
+// a non-nil store, so the resolver stays nil and StartLive answers a validation
+// error instead of panicking on the first symbol lookup.
+func TestNewControlWithoutCatalog(t *testing.T) {
+	svc := NewControl(ControlConfig{Tick: 0})
+	if svc.resolver.Store != nil {
+		t.Fatalf("resolver store %#v, want nil for a nil catalog", svc.resolver.Store)
+	}
+}

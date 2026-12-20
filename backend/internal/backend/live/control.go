@@ -114,13 +114,16 @@ func NewControl(cfg ControlConfig) *ControlService {
 	}
 	svc := &ControlService{
 		pool: cfg.Pool, redis: cfg.Redis, runtime: cfg.Runtime,
-		// The active-only catalog view keeps a delisted instrument out of a
-		// new live strategy.
-		resolver: market.SymbolResolver{Store: activeCatalog{cfg.Catalog}},
 		accounts: cfg.Accounts,
 		tg:       cfg.Telegram, broker: cfg.Broker,
 		http: &http.Client{Timeout: 15 * time.Second},
 		tick: cfg.Tick, now: time.Now,
+	}
+	if cfg.Catalog != nil {
+		// The active-only catalog view keeps a delisted instrument out of a
+		// new live strategy. Wrapping a nil catalog would give the resolver a
+		// non-nil store that panics on the first lookup.
+		svc.resolver = market.SymbolResolver{Store: activeCatalog{cfg.Catalog}}
 	}
 	if cfg.Redis != nil {
 		svc.watches = NewRedis(cfg.Redis)
@@ -269,6 +272,11 @@ func (s *ControlService) StartLive(ctx context.Context, actor auth.Actor, in Sta
 		}
 	}
 	instruments := make([]Instrument, 0, len(in.Instruments))
+	if len(in.Instruments) > 0 && s.resolver.Store == nil {
+		// Without a catalog there is nothing to resolve the symbols against;
+		// answering an error keeps a misconfigured service from panicking.
+		return liveCard{}, &ValidationError{"Каталог символов не подключён"}
+	}
 	for _, item := range in.Instruments {
 		ex := ""
 		if item.Exchange != nil {
@@ -349,8 +357,7 @@ func (s *ControlService) card(ctx context.Context, id uuid.UUID) (liveCard, erro
 
 // ownedRuntime loads the live strategy when the actor may control it and
 // answers ErrNotFound otherwise. An unowned row (user_id IS NULL) is nobody's
-// strategy: it used to pass the check and let any trader through, so it is
-// treated as missing, like a foreign one.
+// strategy: a trader who is not an admin must not reach it.
 func (s *ControlService) ownedRuntime(ctx context.Context, user auth.User, id uuid.UUID) error {
 	var owner *uuid.UUID
 	err := s.pool.QueryRow(ctx, `SELECT user_id FROM backtestthis.strategy_runtime WHERE id=$1`, id).Scan(&owner)
@@ -360,7 +367,7 @@ func (s *ControlService) ownedRuntime(ctx context.Context, user auth.User, id uu
 	if err != nil {
 		return err
 	}
-	if owner == nil || (*owner != user.ID && user.Role != "admin") {
+	if user.Role != "admin" && (owner == nil || *owner != user.ID) {
 		return ErrNotFound
 	}
 	return nil
@@ -750,7 +757,7 @@ func (s *ControlService) executeSignal(ctx context.Context, sig *signalRecord) s
 	}
 	// A stop-level change is a position update, never an order: routing it
 	// through the order path used to open a second position for it.
-	if sig.Action == "modify_sl_tp" {
+	if sig.Action == "modify_sl_tp" || sig.Action == "move_sl_be" {
 		return s.modifyPosition(ctx, sig)
 	}
 	// Risk gate limits.
@@ -882,12 +889,15 @@ func (s *ControlService) executeSignal(ctx context.Context, sig *signalRecord) s
 // its own interval; the newest stored snapshot is the fallback.
 func (s *ControlService) riskMetrics(ctx context.Context, userID, accountID uuid.UUID) (*float64, *float64) {
 	if s.accounts != nil {
-		// The account summary is visible to its owner or to an admin, so the
-		// actor has to carry the runtime owner's role.
-		var role string
+		// The account summary is guarded by the account service: the account
+		// must belong to the actor, or the actor must be an admin. The actor
+		// therefore carries the runtime owner's real row, the same fields the
+		// session middleware loads, instead of a hand-built partial user.
+		var user auth.User
 		if err := s.pool.QueryRow(ctx,
-			`SELECT role FROM backtestthis.users WHERE id=$1`, userID).Scan(&role); err == nil {
-			actor := auth.Actor{Kind: auth.KindSession, User: &auth.User{ID: userID, Role: role}}
+			`SELECT id, role, is_allowed FROM backtestthis.users WHERE id=$1`, userID).
+			Scan(&user.ID, &user.Role, &user.IsAllowed); err == nil {
+			actor := auth.Actor{Kind: auth.KindSession, User: &user}
 			summary, err := s.accounts.Summary(ctx, actor, accountID)
 			if err != nil {
 				slog.Warn("live risk metrics refresh failed", "account_id", accountID, "error", err)
@@ -908,16 +918,18 @@ func (s *ControlService) riskMetrics(ctx context.Context, userID, accountID uuid
 // is a position update, never an order: the order path used to book it as an
 // entry and open a second position for the same symbol.
 func (s *ControlService) modifyPosition(ctx context.Context, sig *signalRecord) string {
-	if sig.StopLoss == nil && sig.TakeProfit == nil {
+	if sig.StopLoss == nil && sig.TakeProfit == nil && sig.Action != "move_sl_be" {
 		return s.rejectSignal(ctx, sig, "Сигнал изменения не содержит новых стоп-уровней")
 	}
 	var positionID uuid.UUID
+	var entryPrice float64
 	var stopLoss, takeProfit *float64
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, stop_loss::float8, take_profit::float8
+		SELECT id, entry_price::float8, stop_loss::float8, take_profit::float8
 		FROM backtestthis.positions
 		WHERE strategy_id=$1 AND symbol=$2 AND status='open'
-		ORDER BY opened_at DESC LIMIT 1`, sig.RuntimeID, sig.Symbol).Scan(&positionID, &stopLoss, &takeProfit)
+		ORDER BY opened_at DESC LIMIT 1`, sig.RuntimeID, sig.Symbol).
+		Scan(&positionID, &entryPrice, &stopLoss, &takeProfit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s.rejectSignal(ctx, sig, "Нет открытой позиции для изменения стоп-уровней")
 	}
@@ -928,6 +940,11 @@ func (s *ControlService) modifyPosition(ctx context.Context, sig *signalRecord) 
 	newStopLoss, newTakeProfit := stopLoss, takeProfit
 	if sig.StopLoss != nil {
 		newStopLoss = sig.StopLoss
+	} else if sig.Action == "move_sl_be" {
+		// Breakeven is the position's own entry price, so the breakeven
+		// action arrives without a stop level.
+		breakeven := entryPrice
+		newStopLoss = &breakeven
 	}
 	if sig.TakeProfit != nil {
 		newTakeProfit = sig.TakeProfit

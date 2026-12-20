@@ -159,13 +159,13 @@ func insertAccount(t *testing.T, pool *pgxpool.Pool, owner uuid.UUID, external s
 }
 
 // insertPosition opens one position of the runtime.
-func insertPosition(t *testing.T, pool *pgxpool.Pool, runtimeID uuid.UUID, symbol, side string, qty, entry float64, stopLoss *float64) uuid.UUID {
+func insertPosition(t *testing.T, pool *pgxpool.Pool, runtimeID uuid.UUID, symbol, side string, qty, entry float64, stopLoss, takeProfit *float64) uuid.UUID {
 	t.Helper()
 	var id uuid.UUID
 	err := pool.QueryRow(context.Background(), `
-		INSERT INTO positions (status, symbol, strategy_id, strategy_name, side, qty, entry_price, stop_loss, opened_at)
-		VALUES ('open', $1, $2, 'Live', $3, $4, $5, $6, now()) RETURNING id`,
-		symbol, runtimeID, side, qty, entry, stopLoss).Scan(&id)
+		INSERT INTO positions (status, symbol, strategy_id, strategy_name, side, qty, entry_price, stop_loss, take_profit, opened_at)
+		VALUES ('open', $1, $2, 'Live', $3, $4, $5, $6, $7, now()) RETURNING id`,
+		symbol, runtimeID, side, qty, entry, stopLoss, takeProfit).Scan(&id)
 	if err != nil {
 		t.Fatalf("insert position: %v", err)
 	}
@@ -241,12 +241,14 @@ type fakeControlAccounts struct {
 	summary account.Summary
 	err     error
 	asked   int
+	actor   auth.Actor
 }
 
-func (f *fakeControlAccounts) Summary(_ context.Context, _ auth.Actor, _ uuid.UUID) (account.Summary, error) {
+func (f *fakeControlAccounts) Summary(_ context.Context, actor auth.Actor, _ uuid.UUID) (account.Summary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked++
+	f.actor = actor
 	return f.summary, f.err
 }
 
@@ -254,6 +256,13 @@ func (f *fakeControlAccounts) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.asked
+}
+
+// lastActor is the actor of the newest Summary call.
+func (f *fakeControlAccounts) lastActor() auth.Actor {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.actor
 }
 
 func floatPtr(v float64) *float64 { return &v }
