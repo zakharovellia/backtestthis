@@ -2,8 +2,13 @@ package calendar
 
 import (
 	"context"
-	"fmt"
+	"crypto/rand"
+	"encoding/hex"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,76 +16,43 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const testSchemaSQL = `
-CREATE TABLE exchanges (
-    code     text    PRIMARY KEY,
-    timezone text    NOT NULL,
-    is_24_7  boolean NOT NULL DEFAULT false
-);
-CREATE TABLE trading_sessions (
-    exchange_code text     NOT NULL,
-    weekday       smallint NOT NULL,
-    session_name  text     NOT NULL,
-    start_time    time     NOT NULL,
-    end_time      time     NOT NULL,
-    PRIMARY KEY (exchange_code, weekday, session_name)
-);
-CREATE TABLE special_sessions (
-    exchange_code text     NOT NULL,
-    session_date  date     NOT NULL,
-    session_name  text     NOT NULL,
-    start_time    time,
-    end_time      time,
-    is_closed     boolean  NOT NULL DEFAULT false,
-    PRIMARY KEY (exchange_code, session_date, session_name)
-);
-CREATE TABLE market_holidays (
-    exchange_code text NOT NULL,
-    holiday_date  date NOT NULL,
-    name          text NOT NULL,
-    PRIMARY KEY (exchange_code, holiday_date)
-);
-`
+// calendarDataSQL дополняет стартовые данные sql/backend/*.sql особыми днями,
+// праздником и недельными сессиями с NULL-границей.
+const calendarDataSQL = `
+INSERT INTO special_sessions (exchange_code, session_date, start_time, end_time, is_closed) VALUES
+    ('MOEX', DATE '2026-12-08', '10:00', '14:00', false),
+    ('MOEX', DATE '2026-12-09', NULL, NULL, true);
 
-const testDataSQL = `
-INSERT INTO exchanges (code, timezone, is_24_7) VALUES
-    ('MOEX', 'Europe/Moscow', false),
-    ('CRYPTO', 'UTC', true);
+INSERT INTO market_holidays (exchange_code, holiday_date, holiday_name) VALUES
+    ('MOEX', DATE '2026-12-10', 'Праздник');
 
-INSERT INTO trading_sessions (exchange_code, weekday, session_name, start_time, end_time) VALUES
-    ('MOEX', 1, 'main', '09:50', '23:50');
-
-INSERT INTO special_sessions (exchange_code, session_date, session_name, start_time, end_time, is_closed) VALUES
-    ('MOEX', '2026-12-08', 'short', '10:00', '14:00', false),
-    ('MOEX', '2026-12-09', 'day-off', NULL, NULL, true);
-
-INSERT INTO market_holidays (exchange_code, holiday_date, name) VALUES
-    ('MOEX', '2026-12-10', 'Праздник');
+INSERT INTO trading_sessions (exchange_code, weekday, start_time, end_time) VALUES
+    ('MOEX', 6, NULL, '14:00'),
+    ('MOEX', 7, '10:00', NULL);
 `
 
 func TestLoadCalendar(t *testing.T) {
-	databaseURL := os.Getenv("BT_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("BT_TEST_DATABASE_URL не задан")
-	}
+	databaseURL := testDatabaseURL(t)
 	ctx := context.Background()
-	schema := fmt.Sprintf("calendar_test_%d", time.Now().UnixNano())
+	schema := "streamer_test_" + randHex(t)
 
 	admin, err := pgx.Connect(ctx, databaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = admin.Close(context.Background()) }()
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		_ = admin.Close(context.Background())
+	})
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_, _ = admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-	}()
-	for _, statement := range []string{"SET search_path TO " + schema, testSchemaSQL, testDataSQL} {
-		if _, err := admin.Exec(ctx, statement); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := admin.Exec(ctx, "SET search_path TO "+schema); err != nil {
+		t.Fatal(err)
+	}
+	applyMigrations(t, ctx, admin, schema)
+	if _, err := admin.Exec(ctx, calendarDataSQL); err != nil {
+		t.Fatal(err)
 	}
 
 	config, err := pgxpool.ParseConfig(databaseURL)
@@ -92,48 +64,107 @@ func TestLoadCalendar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 
 	calendar, err := Load(ctx, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	monday, err := time.Parse(time.RFC3339, "2026-12-07T10:00:00+03:00")
+
+	moscow, err := time.LoadLocation("Europe/Moscow")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !calendar.Open("MOEX", monday) {
-		t.Fatal("понедельник 10:00 должен быть открыт")
+	at := func(day int, hour int) time.Time {
+		return time.Date(2026, 12, day, hour, 0, 0, 0, moscow)
 	}
-	if calendar.Open("MOEX", monday.Add(-2*time.Hour)) {
-		t.Fatal("понедельник 08:00 должен быть закрыт")
+
+	if !calendar.Open("MOEX", at(7, 10)) {
+		t.Fatal("понедельник 10:00 внутри утренней сессии")
 	}
-	shortened, err := time.Parse(time.RFC3339, "2026-12-08T12:00:00+03:00")
-	if err != nil {
-		t.Fatal(err)
+	if !calendar.Open("MOEX", at(7, 23)) {
+		t.Fatal("понедельник 23:00 внутри вечерней сессии")
 	}
-	if !calendar.Open("MOEX", shortened) {
+	if calendar.Open("MOEX", at(7, 8)) {
+		t.Fatal("понедельник 08:00 до открытия")
+	}
+	if !calendar.Open("MOEX", at(8, 12)) {
 		t.Fatal("сокращённый день 12:00 должен быть открыт")
 	}
-	if calendar.Open("MOEX", shortened.Add(4*time.Hour)) {
+	if calendar.Open("MOEX", at(8, 16)) {
 		t.Fatal("сокращённый день 16:00 должен быть закрыт")
 	}
-	closed, err := time.Parse(time.RFC3339, "2026-12-09T12:00:00+03:00")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calendar.Open("MOEX", closed) {
+	if calendar.Open("MOEX", at(9, 12)) {
 		t.Fatal("особый закрытый день")
 	}
-	holiday, err := time.Parse(time.RFC3339, "2026-12-10T12:00:00+03:00")
+	if calendar.Open("MOEX", at(10, 12)) {
+		t.Fatal("праздник должен быть закрыт")
+	}
+	if calendar.Open("MOEX", at(12, 12)) {
+		t.Fatal("суббота с NULL-началом недельной сессии должна быть закрыта")
+	}
+	if calendar.Open("MOEX", at(13, 12)) {
+		t.Fatal("воскресенье с NULL-концом недельной сессии должно быть закрыто")
+	}
+
+	sundayUTC := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+	if !calendar.Open("BYBIT", sundayUTC) {
+		t.Fatal("круглосуточная биржа должна быть открыта")
+	}
+}
+
+// testDatabaseURL читает TEST_DATABASE_URL, затем BT_TEST_DATABASE_URL и
+// пропускает тест, если не задан ни один.
+func testDatabaseURL(t *testing.T) string {
+	t.Helper()
+	if url := os.Getenv("TEST_DATABASE_URL"); url != "" {
+		return url
+	}
+	if url := os.Getenv("BT_TEST_DATABASE_URL"); url != "" {
+		return url
+	}
+	t.Skip("TEST_DATABASE_URL не задан")
+	return ""
+}
+
+// applyMigrations накатывает sql/backend/*.sql по возрастанию имени в схему
+// schema, подменяя в тексте имя боевой схемы.
+func applyMigrations(t *testing.T, ctx context.Context, conn *pgx.Conn, schema string) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(repoRoot(t), "sql", "backend", "*.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calendar.Open("MOEX", holiday) {
-		t.Fatal("праздник должен быть закрыт")
+	sort.Strings(files)
+	if len(files) == 0 {
+		t.Fatal("не найдены миграции sql/backend")
 	}
-	sunday := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
-	if !calendar.Open("CRYPTO", sunday) {
-		t.Fatal("круглосуточная биржа должна быть открыта")
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.ReplaceAll(string(raw), "backtestthis", schema)
+		if _, err := conn.Exec(ctx, text); err != nil {
+			t.Fatalf("миграция %s: %v", filepath.Base(file), err)
+		}
 	}
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("не определён путь к тесту")
+	}
+	return filepath.Join(filepath.Dir(file), "..", "..", "..")
+}
+
+func randHex(t *testing.T) string {
+	t.Helper()
+	raw := make([]byte, 4)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(raw)
 }

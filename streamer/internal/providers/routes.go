@@ -4,7 +4,6 @@ package providers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -13,22 +12,18 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
-// Connection — служебное подключение провайдера (user_id IS NULL): настройки
-// из дашборда и расшифрованные секреты.
+// Connection — служебное подключение провайдера (user_id IS NULL) с
+// расшифрованными секретами.
 type Connection struct {
-	ID       uuid.UUID
-	Label    string
-	Settings map[string]string
-	Secrets  map[string]string
+	ID      uuid.UUID
+	Secrets map[string]string
 }
 
-// QuoteRoute — маршрут биржи к поставщику котировок: первый по priority
-// провайдер с активным каналом quotes.
+// QuoteRoute — маршрут биржи к поставщику котировок: приоритетный провайдер с
+// активным ws-каналом quotes и его REST-адресом истории.
 type QuoteRoute struct {
 	Exchange   string
 	Provider   string
-	Priority   int16
-	Protocol   string
 	Endpoint   string
 	HistoryURL string      // REST-адрес истории: Finam открывает по нему JWT-сессию
 	Connection *Connection // nil — канал без служебного подключения
@@ -49,18 +44,15 @@ func LoadQuotes(ctx context.Context, pool *pgxpool.Pool, secrets *vault.Vault) (
 
 	for rows.Next() {
 		var (
-			exchange, provider, protocol, url string
-			priority                          int16
-			historyURL                        *string
-			connectionID                      *uuid.UUID
-			label                             *string
-			settingsRaw                       []byte
-			fieldKey                          *string
-			keyVersion                        *int16
-			nonce, ciphertext                 []byte
+			exchange, provider, url string
+			historyURL              *string
+			connectionID            *uuid.UUID
+			fieldKey                *string
+			keyVersion              *int16
+			nonce, ciphertext       []byte
 		)
-		if err := rows.Scan(&exchange, &provider, &priority, &protocol, &url, &historyURL,
-			&connectionID, &label, &settingsRaw, &fieldKey, &keyVersion, &nonce, &ciphertext); err != nil {
+		if err := rows.Scan(&exchange, &provider, &url, &historyURL,
+			&connectionID, &fieldKey, &keyVersion, &nonce, &ciphertext); err != nil {
 			return nil, fmt.Errorf("providers: маршруты котировок: %w", err)
 		}
 
@@ -69,8 +61,6 @@ func LoadQuotes(ctx context.Context, pool *pgxpool.Pool, secrets *vault.Vault) (
 			route := QuoteRoute{
 				Exchange: exchange,
 				Provider: provider,
-				Priority: priority,
-				Protocol: protocol,
 				Endpoint: url,
 			}
 			if historyURL != nil {
@@ -87,17 +77,8 @@ func LoadQuotes(ctx context.Context, pool *pgxpool.Pool, secrets *vault.Vault) (
 		connection, exists := connections[*connectionID]
 		if !exists {
 			connection = &Connection{
-				ID:       *connectionID,
-				Settings: map[string]string{},
-				Secrets:  map[string]string{},
-			}
-			if label != nil {
-				connection.Label = *label
-			}
-			if len(settingsRaw) > 0 {
-				if err := json.Unmarshal(settingsRaw, &connection.Settings); err != nil {
-					return nil, fmt.Errorf("providers: настройки подключения %s: %w", *connectionID, err)
-				}
+				ID:      *connectionID,
+				Secrets: map[string]string{},
 			}
 			connections[*connectionID] = connection
 		}
@@ -121,30 +102,40 @@ func LoadQuotes(ctx context.Context, pool *pgxpool.Pool, secrets *vault.Vault) (
 	return routes, nil
 }
 
+// quotesQuery выбирает по одному провайдеру на биржу. Провайдер обязан кормить
+// котировки (quote_load) и иметь активный ws-эндпоинт quotes; history-адрес
+// берётся только у того же провайдера и только по REST, иначе секреты одного
+// провайдера ушли бы на чужой хост. Служебное подключение — активное, без
+// пользователя. Порядок одинаков при каждом вызове, поэтому выбор не плавает.
 const quotesQuery = `
 WITH quotes AS (
     SELECT DISTINCT ON (pe.exchange_code)
            pe.exchange_code,
            pe.provider_code,
-           pe.priority,
-           e.protocol,
            e.url,
            h.url AS history_url,
-           pc.id AS connection_id,
-           pc.label,
-           pc.settings
+           pc.id AS connection_id
     FROM provider_exchanges pe
+    JOIN providers p
+      ON p.code = pe.provider_code AND p.quote_load
     JOIN provider_endpoints e
-      ON e.provider_code = pe.provider_code AND e.channel = pe.channel AND e.is_active
+      ON e.provider_code = pe.provider_code
+     AND e.channel = 'quotes'
+     AND e.is_active
+     AND COALESCE(e.protocol, 'ws') = 'ws'
+     AND (left(e.url, 5) = 'ws://' OR left(e.url, 6) = 'wss://')
     LEFT JOIN provider_endpoints h
-      ON h.provider_code = pe.provider_code AND h.channel = 'history' AND h.is_active
+      ON h.provider_code = pe.provider_code
+     AND h.channel = 'history'
+     AND h.is_active
+     AND COALESCE(h.protocol, 'rest') = 'rest'
     LEFT JOIN provider_connections pc
       ON pc.provider_code = pe.provider_code AND pc.user_id IS NULL AND pc.is_active
-    WHERE pe.channel = 'quotes'
-    ORDER BY pe.exchange_code, pe.priority
+    WHERE pe.channel = 'quotes' AND pe.is_active
+    ORDER BY pe.exchange_code, pe.priority, pe.provider_code, pc.created_at, pc.id
 )
-SELECT q.exchange_code, q.provider_code, q.priority, q.protocol, q.url, q.history_url,
-       q.connection_id, q.label, q.settings,
+SELECT q.exchange_code, q.provider_code, q.url, q.history_url,
+       q.connection_id,
        s.field_key, s.key_version, s.nonce, s.ciphertext
 FROM quotes q
 LEFT JOIN provider_connection_secrets s ON s.connection_id = q.connection_id

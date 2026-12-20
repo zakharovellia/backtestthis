@@ -198,7 +198,7 @@ func (a *App) backfill(ctx context.Context, adapter provider.Adapter, sub provid
 	if !ok {
 		return
 	}
-	from, err := a.gapStart(ctx, sub.Symbol)
+	from, err := a.gapStart(ctx, sub)
 	if err != nil {
 		a.options.Log.Warn("догон: не удалось найти начало пропуска", "symbol", sub.Symbol, "error", err)
 		return
@@ -225,14 +225,14 @@ func (a *App) backfill(ctx context.Context, adapter provider.Adapter, sub provid
 
 // gapStart — первая недостающая минута: максимум последней минуты в quotes и
 // в окне live:bars плюс минута; без данных — горизонт GapLookback.
-func (a *App) gapStart(ctx context.Context, symbol string) (time.Time, error) {
+func (a *App) gapStart(ctx context.Context, sub providers.Subscription) (time.Time, error) {
 	var latest time.Time
-	if last, ok, err := providers.LastQuoteMinute(ctx, a.options.Pool, symbol); err != nil {
+	if last, ok, err := providers.LastQuoteMinute(ctx, a.options.Pool, sub.SymbolID); err != nil {
 		return time.Time{}, err
 	} else if ok && last.After(latest) {
 		latest = last
 	}
-	if last, ok, err := a.options.Pipeline.LastBar(ctx, symbol); err != nil {
+	if last, ok, err := a.options.Pipeline.LastBar(ctx, sub.Symbol); err != nil {
 		return time.Time{}, err
 	} else if ok && last.After(latest) {
 		latest = last
