@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -15,58 +14,97 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// runColumnsQualified prefixes every column of runColumns with one relation
-// alias. UPDATE ... FROM ... RETURNING sees both relations, so an
-// unqualified id there is ambiguous.
-func runColumnsQualified(alias string) string {
-	columns := make([]string, 0, 16)
-	for _, column := range strings.Split(runColumns, ",") {
-		columns = append(columns, alias+"."+strings.TrimSpace(column))
+// runColumnsQualified and jobColumnsQualified prefix every column of one
+// relation with its alias. A join returning both relations needs the
+// qualification: an unqualified id would be ambiguous.
+func runColumnsQualified(alias string) string { return qualifyColumns(runColumns, alias) }
+
+func jobColumnsQualified(alias string) string { return qualifyColumns(jobColumns, alias) }
+
+func qualifyColumns(columns, alias string) string {
+	qualified := make([]string, 0, 16)
+	for _, column := range strings.Split(columns, ",") {
+		qualified = append(qualified, alias+"."+strings.TrimSpace(column))
 	}
-	return strings.Join(columns, ", ")
+	return strings.Join(qualified, ", ")
 }
 
-// The statements that move runs between the queue and the executor: claim a
-// pending run, and recover one whose lease expired.
-var (
-	claimSQL = `
-		WITH due AS (
-			SELECT id FROM job_runs
-			WHERE status = 'pending'
-			ORDER BY scheduled_for NULLS FIRST, created_at
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE job_runs r SET
-			status = 'running',
-			started_at = now(),
-			worker_id = $1,
-			heartbeat_at = now(),
-			lease_until = now() + $3::interval
-		FROM due
-		WHERE r.id = due.id
+// The statements that move runs between the queue and the executor: claim
+// the next pending run together with its job, and recover the runs whose
+// lease expired. Both lock with SKIP LOCKED so concurrent executors never
+// block on the row another one holds.
+var claimNextSQL = `
+	WITH due AS (
+		SELECT id FROM job_runs
+		WHERE status = 'pending'
+		ORDER BY scheduled_for NULLS FIRST, created_at
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	)
+	UPDATE job_runs r SET
+		status = 'running',
+		started_at = now(),
+		worker_id = $1,
+		heartbeat_at = now(),
+		lease_until = now() + $2::interval
+	FROM due, scheduled_jobs j
+	WHERE r.id = due.id AND j.id = r.job_id
+	RETURNING ` + runColumnsQualified("r") + `, ` + jobColumnsQualified("j")
 
-		RETURNING ` + runColumnsQualified("r")
+// recoverLimit bounds one recovery sweep: a crashed fleet must not hold
+// row locks on unbounded work at once.
+const recoverLimit = 100
 
-	reclaimSQL = `
-		WITH stale AS (
-			SELECT id FROM job_runs
-			WHERE status = 'running' AND coalesce(lease_until, heartbeat_at) < now()
-			ORDER BY coalesce(lease_until, heartbeat_at)
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE job_runs r SET
-			status = 'pending',
-			worker_id = NULL,
-			heartbeat_at = NULL,
-			lease_until = NULL,
-			started_at = NULL,
-			attempt = r.attempt + 1
-		FROM stale
-		WHERE r.id = stale.id
-		RETURNING ` + runColumnsQualified("r")
-)
+const recoverSQL = `
+	WITH stale AS (
+		SELECT r.id,
+			r.attempt >= j.max_attempts AS exhausted,
+			j.job_type,
+			'аренда прогона истекла, попытки исчерпаны (' || r.attempt || ' из ' || j.max_attempts || ')' AS message
+		FROM job_runs r
+		JOIN scheduled_jobs j ON j.id = r.job_id
+		WHERE r.status = 'running'
+			AND (r.lease_until < now()
+				OR (r.lease_until IS NULL AND coalesce(r.heartbeat_at, r.started_at, r.created_at) < now()))
+		ORDER BY coalesce(r.lease_until, r.heartbeat_at, r.started_at, r.created_at)
+		LIMIT $1
+		FOR UPDATE OF r SKIP LOCKED
+	)
+	UPDATE job_runs r SET
+		status = CASE WHEN stale.exhausted THEN 'error' ELSE 'pending' END,
+		finished_at = CASE WHEN stale.exhausted THEN now() ELSE r.finished_at END,
+		lease_until = NULL,
+		error = CASE WHEN stale.exhausted THEN stale.message ELSE r.error END,
+		error_details = CASE WHEN stale.exhausted
+			THEN jsonb_build_object('code', 'attempts_exhausted', 'job_type', stale.job_type, 'message', stale.message)
+			ELSE r.error_details END,
+		worker_id = CASE WHEN stale.exhausted THEN r.worker_id ELSE NULL END,
+		heartbeat_at = CASE WHEN stale.exhausted THEN r.heartbeat_at ELSE NULL END,
+		started_at = CASE WHEN stale.exhausted THEN r.started_at ELSE NULL END,
+		attempt = CASE WHEN stale.exhausted THEN r.attempt ELSE r.attempt + 1 END
+	FROM stale
+	WHERE r.id = stale.id
+	RETURNING r.status`
+
+// scanClaimedRun reads one claim row: every run column followed by every job
+// column, the order of both RETURNING lists.
+func scanClaimedRun(row pgx.Row) (ClaimedRun, error) {
+	var claimed ClaimedRun
+	err := row.Scan(
+		&claimed.Run.ID, &claimed.Run.JobID, &claimed.Run.Status, &claimed.Run.Trigger, &claimed.Run.Attempt,
+		&claimed.Run.ScheduledFor, &claimed.Run.StartedAt, &claimed.Run.FinishedAt, &claimed.Run.Error,
+		&claimed.Run.Result, &claimed.Run.Progress, &claimed.Run.Checkpoint, &claimed.Run.ErrorDetails,
+		&claimed.Run.WorkerID, &claimed.Run.HeartbeatAt, &claimed.Run.LeaseUntil, &claimed.Run.CreatedAt,
+		&claimed.Job.ID, &claimed.Job.Name, &claimed.Job.Description, &claimed.Job.JobType, &claimed.Job.Enabled,
+		&claimed.Job.IsSystem, &claimed.Job.ScheduleKind, &claimed.Job.CronExpr, &claimed.Job.Timezone,
+		&claimed.Job.IntervalSeconds, &claimed.Job.RunAt, &claimed.Job.OverlapPolicy, &claimed.Job.MisfirePolicy,
+		&claimed.Job.TimeoutSeconds, &claimed.Job.MaxAttempts, &claimed.Job.Params, &claimed.Job.NextRunAt,
+		&claimed.Job.LastRunAt, &claimed.Job.DeletedAt, &claimed.Job.CreatedAt, &claimed.Job.UpdatedAt)
+	if err != nil {
+		return ClaimedRun{}, err
+	}
+	return claimed, nil
+}
 
 // ClaimedRun is a run the executor now owns together with the job definition
 // it must execute. The job row is a snapshot: a concurrent edit of the job
@@ -124,32 +162,35 @@ func (s *PgStore) EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, err
 		if err != nil {
 			return nil, err
 		}
-		var inserted Run
 		var lastRunAt *time.Time
 		if fire {
-			inserted, err = insertRunRow(ctx, tx, Run{
+			inserted, err := insertRunRow(ctx, tx, Run{
 				JobID:        job.ID,
 				Status:       RunPending,
 				Trigger:      TriggerSchedule,
 				Attempt:      1,
 				ScheduledFor: job.NextRunAt,
 			}, true)
-			// An active run means the previous slot is still executing: this
-			// slot is dropped, and next_run_at still advances so the job does
-			// not spin on the same slot.
-			if err != nil && !errors.Is(err, ErrActiveRun) {
+			switch {
+			case errors.Is(err, ErrActiveRun) && job.ScheduleKind == KindOnce:
+				// An active run holds the overlap slot; the once job keeps its
+				// slot and fires on a later sweep instead of being disabled away.
+				continue
+			case errors.Is(err, ErrActiveRun):
+				// The previous slot is still executing: this slot is dropped, and
+				// next_run_at still advances so the job does not spin on it.
+			case err != nil:
 				return nil, err
+			default:
+				lastRunAt = inserted.ScheduledFor
+				fired = append(fired, job)
 			}
-			lastRunAt = runInsertedAt(inserted, err)
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE scheduled_jobs SET next_run_at = $2, enabled = $3, last_run_at = coalesce($4, last_run_at),
 			updated_at = now()
 			WHERE id = $1`, job.ID, next, enabled, lastRunAt); err != nil {
 			return nil, err
-		}
-		if inserted.ID != uuid.Nil {
-			fired = append(fired, job)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -158,131 +199,49 @@ func (s *PgStore) EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, err
 	return fired, nil
 }
 
-// runInsertedAt returns the run's scheduled slot as the job's last_run_at,
-// or nil when the slot was skipped for overlap.
-func runInsertedAt(run Run, err error) *time.Time {
-	if err != nil || run.ScheduledFor == nil {
-		return nil
+// ClaimNextRun marks the oldest pending run as running for workerID and
+// returns it with its job definition. A concurrent claimer skips the row
+// this one locked, so two executors never own the same run. No pending run
+// reports false.
+func (s *PgStore) ClaimNextRun(ctx context.Context, workerID string, lease time.Duration) (ClaimedRun, bool, error) {
+	claimed, err := scanClaimedRun(s.pool.QueryRow(ctx, claimNextSQL, workerID, lease.String()))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ClaimedRun{}, false, nil
 	}
-	return run.ScheduledFor
+	if err != nil {
+		return ClaimedRun{}, false, err
+	}
+	return claimed, true, nil
 }
 
-// nextScheduleAfter computes the next_run_at of a job whose slot is being
-// handled and reports whether that slot fires at all, plus whether the job
-// stays enabled. A once job has no next slot and is disabled.
-//
-// Firing is capped at one run per sweep: whatever the policy, the next slot
-// lands strictly after now, so a long gap cannot produce a burst of runs.
-// The policy decides whether a gap of more than one slot still fires the one
-// catch-up run: run_once does, skip drops it.
-func nextScheduleAfter(job *Job, now time.Time) (next *time.Time, fire, enabled bool, err error) {
-	if job.ScheduleKind == KindOnce {
-		return nil, true, false, nil
-	}
-	from := now
-	next, err = ComputeNextRun(job.ScheduleKind, job.CronExpr, job.Timezone, job.IntervalSeconds, job.RunAt, nil, &from)
+// RecoverStaleRuns returns the runs whose lease expired to pending so the
+// next claim picks them up, and bumps their attempt counter: the checkpoint
+// still holds, so the next executor resumes instead of restarting. A run
+// that already spent its last attempt is finished as an error instead of
+// being requeued forever. Recovery counts what the one batched sweep did.
+func (s *PgStore) RecoverStaleRuns(ctx context.Context) (Recovery, error) {
+	rows, err := s.pool.Query(ctx, recoverSQL, recoverLimit)
 	if err != nil {
-		return nil, false, true, fmt.Errorf("reschedule %s: %w", job.Name, err)
-	}
-	fire = true
-	if job.MisfirePolicy == MisfireSkip && job.NextRunAt != nil {
-		// The slot right after the missed one: when it is already in the past,
-		// more than one slot was missed and skip drops the whole window.
-		afterMissed, err := ComputeNextRun(job.ScheduleKind, job.CronExpr, job.Timezone,
-			job.IntervalSeconds, job.RunAt, job.NextRunAt, &from)
-		if err == nil && afterMissed != nil && !afterMissed.After(now) {
-			fire = false
-		}
-	}
-	return next, fire, true, nil
-}
-
-// ClaimRuns marks up to limit pending runs as running for workerID and
-// returns them with their job definitions, oldest slot first. A concurrent
-// claimer skips the rows this one locked, so two executors never own the
-// same run.
-func (s *PgStore) ClaimRuns(ctx context.Context, workerID string, limit int, lease time.Duration) ([]ClaimedRun, error) {
-	rows, err := s.pool.Query(ctx, claimSQL, workerID, limit, lease.String())
-	if err != nil {
-		return nil, err
-	}
-	runs := []Run{}
-	for rows.Next() {
-		run, err := scanRun(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		runs = append(runs, run)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	return s.withJobs(ctx, runs)
-}
-
-// RecoverStaleRuns returns runs whose lease expired to pending, so the next
-// claim picks them up, and bumps their attempt counter. A run returned here
-// was owned by an executor that died: its checkpoint still holds, so the
-// handler resumes instead of restarting.
-func (s *PgStore) RecoverStaleRuns(ctx context.Context, limit int) ([]ClaimedRun, error) {
-	rows, err := s.pool.Query(ctx, reclaimSQL, limit)
-	if err != nil {
-		return nil, err
-	}
-	runs := []Run{}
-	for rows.Next() {
-		run, err := scanRun(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		runs = append(runs, run)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	return s.withJobs(ctx, runs)
-}
-
-// withJobs attaches the job definition to every run.
-func (s *PgStore) withJobs(ctx context.Context, runs []Run) ([]ClaimedRun, error) {
-	if len(runs) == 0 {
-		return []ClaimedRun{}, nil
-	}
-	ids := make([]uuid.UUID, 0, len(runs))
-	for _, run := range runs {
-		ids = append(ids, run.JobID)
-	}
-	rows, err := s.pool.Query(ctx, `SELECT `+jobColumns+` FROM scheduled_jobs WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return nil, err
+		return Recovery{}, err
 	}
 	defer rows.Close()
-	byID := map[uuid.UUID]Job{}
+	recovery := Recovery{}
 	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
-			return nil, err
+		var status string
+		if err := rows.Scan(&status); err != nil {
+			return Recovery{}, err
 		}
-		byID[job.ID] = job
+		switch status {
+		case RunPending:
+			recovery.Requeued++
+		case RunError:
+			recovery.Exhausted++
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return Recovery{}, err
 	}
-	claimed := make([]ClaimedRun, 0, len(runs))
-	for _, run := range runs {
-		job, ok := byID[run.JobID]
-		if !ok {
-			return nil, fmt.Errorf("run %s references a missing job %s", run.ID, run.JobID)
-		}
-		claimed = append(claimed, ClaimedRun{Run: run, Job: job})
-	}
-	return claimed, nil
+	return recovery, nil
 }
 
 // Heartbeat renews the lease of one owned run and reports whether the run
@@ -304,9 +263,9 @@ type ProgressUpdate struct {
 	Checkpoint json.RawMessage
 }
 
-// SaveProgress writes progress and checkpoint of an owned running run and
-// reports whether the executor still owns it.
-func (s *PgStore) SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, update ProgressUpdate) (bool, error) {
+// SaveProgress writes progress and checkpoint of an owned running run,
+// renews its lease, and reports whether the executor still owns it.
+func (s *PgStore) SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration, update ProgressUpdate) (bool, error) {
 	progress, checkpoint := update.Progress, update.Checkpoint
 	if len(progress) == 0 {
 		progress = json.RawMessage(`{}`)
@@ -315,8 +274,10 @@ func (s *PgStore) SaveProgress(ctx context.Context, runID uuid.UUID, workerID st
 		checkpoint = json.RawMessage(`{}`)
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE job_runs SET progress = $3::jsonb, checkpoint = $4::jsonb, heartbeat_at = now()
-		WHERE id = $1 AND worker_id = $2 AND status = 'running'`, runID, workerID, string(progress), string(checkpoint))
+		UPDATE job_runs SET progress = $3::jsonb, checkpoint = $4::jsonb, heartbeat_at = now(),
+			lease_until = now() + $5::interval
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'`, runID, workerID, string(progress), string(checkpoint),
+		lease.String())
 	if err != nil {
 		return false, err
 	}

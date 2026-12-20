@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -346,4 +347,60 @@ func TestPgListRunsFilterPaginationTotal(t *testing.T) {
 	if total != 3 || len(runs) != 0 {
 		t.Errorf("offset past the end total %d len %d, want 3/0", total, len(runs))
 	}
+}
+
+func TestPgInsertRunInheritsCheckpoint(t *testing.T) {
+	store, pool := newPgStore(t)
+	ctx := context.Background()
+	job, err := store.InsertJob(ctx, intervalJob("resumed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+		Checkpoint: json.RawMessage(`{"processed":5}`),
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'error', finished_at = now() WHERE id = $1`, previous.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, "inherited checkpoint", next.Checkpoint, json.RawMessage(`{"processed":5}`))
+}
+
+func TestPgInsertRunSeedsEmptyCheckpointAfterCancelled(t *testing.T) {
+	store, pool := newPgStore(t)
+	ctx := context.Background()
+	job, err := store.InsertJob(ctx, intervalJob("cancelled-only"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+		Checkpoint: json.RawMessage(`{"processed":7}`),
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, "checkpoint after only a cancelled run", next.Checkpoint, json.RawMessage(`{}`))
 }

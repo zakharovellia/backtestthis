@@ -146,3 +146,50 @@ func TestComputeNextRunErrors(t *testing.T) {
 		t.Error("unknown kind accepted")
 	}
 }
+
+func TestComputeNextRunNilArguments(t *testing.T) {
+	now := time.Now()
+	expr := "0 0 3 * * *"
+	tz := "Europe/Moscow"
+	runAt := now.Add(time.Hour)
+	cases := []struct {
+		name string
+		call func() (*time.Time, error)
+	}{
+		{"nil now", func() (*time.Time, error) {
+			return scheduler.ComputeNextRun(scheduler.KindOnce, nil, nil, nil, &runAt, nil, nil)
+		}},
+		{"nil cron expression", func() (*time.Time, error) {
+			return scheduler.ComputeNextRun(scheduler.KindCron, nil, &tz, nil, nil, nil, &now)
+		}},
+		{"nil timezone", func() (*time.Time, error) {
+			return scheduler.ComputeNextRun(scheduler.KindCron, &expr, nil, nil, nil, nil, &now)
+		}},
+		{"nil interval", func() (*time.Time, error) {
+			return scheduler.ComputeNextRun(scheduler.KindInterval, nil, nil, nil, nil, nil, &now)
+		}},
+		{"nil run_at", func() (*time.Time, error) {
+			return scheduler.ComputeNextRun(scheduler.KindOnce, nil, nil, nil, nil, nil, &now)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.call(); err == nil {
+				t.Error("nil argument accepted; want an error instead of a panic")
+			}
+		})
+	}
+}
+
+func TestDecodeQuoteParamsRejectsHugeDepth(t *testing.T) {
+	if _, err := scheduler.DecodeQuoteParams(json.RawMessage(`{"depth_days":36501}`)); err == nil {
+		t.Error("depth_days above the cap accepted")
+	}
+	params, err := scheduler.DecodeQuoteParams(json.RawMessage(`{"depth_days":36500}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params.DepthDays != 36500 {
+		t.Errorf("depth_days %d, want the cap itself accepted", params.DepthDays)
+	}
+}

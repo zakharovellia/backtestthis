@@ -171,8 +171,10 @@ func (s *Service) SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) (J
 	if enabled {
 		now := time.Now().UTC()
 		if job.ScheduleKind != KindOnce || job.RunAt == nil || !job.RunAt.After(now) {
+			// From now, not last_run_at: re-enabling a long-paused job must
+			// schedule the next slot in the future, never replay the pause.
 			if next, err := ComputeNextRun(job.ScheduleKind, job.CronExpr, job.Timezone,
-				job.IntervalSeconds, job.RunAt, job.LastRunAt, &now); err == nil {
+				job.IntervalSeconds, job.RunAt, nil, &now); err == nil {
 				job.NextRunAt = next
 			}
 		} else {
@@ -209,7 +211,11 @@ func (s *Service) RunNow(ctx context.Context, id uuid.UUID) (Run, error) {
 	if err != nil {
 		return Run{}, err
 	}
-	s.wakeFor(ctx, job, "run_triggered")
+	// Wake on any maintenance type, enabled or not: a manual run of a paused
+	// job is still pending work the executor must pick up.
+	if IsMaintenanceJobType(job.JobType) {
+		s.wake(ctx, "run_triggered:"+job.JobType)
+	}
 	return run, nil
 }
 

@@ -34,6 +34,11 @@ const (
 // params do not set one.
 const DefaultQuoteDepthDays = 30
 
+// MaxQuoteDepthDays caps the lookback a quote load may request: a hundred
+// years of daily history, far past anything the exchanges serve, so the cap
+// only catches a bad request before it reaches a handler.
+const MaxQuoteDepthDays = 36500
+
 // QuoteParams is the decoded params object of a quote-load job.
 // Symbols empty means every instrument of the provider's exchanges.
 type QuoteParams struct {
@@ -82,6 +87,9 @@ func DecodeQuoteParams(raw json.RawMessage) (QuoteParams, error) {
 	}
 	if params.DepthDays <= 0 {
 		params.DepthDays = DefaultQuoteDepthDays
+	}
+	if params.DepthDays > MaxQuoteDepthDays {
+		return QuoteParams{}, fmt.Errorf("depth_days не может превышать %d", MaxQuoteDepthDays)
 	}
 	return params, nil
 }

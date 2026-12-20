@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,7 +222,7 @@ func TestPgEnqueueDueRunsDisablesExpiredOnceJob(t *testing.T) {
 	}
 }
 
-func TestPgClaimRunsIsAtomicAcrossWorkers(t *testing.T) {
+func TestPgClaimNextRunIsAtomicAcrossWorkers(t *testing.T) {
 	store, _ := newPgExecutorStore(t)
 	ctx := t.Context()
 	for i := 0; i < 6; i++ {
@@ -247,18 +248,21 @@ func TestPgClaimRunsIsAtomicAcrossWorkers(t *testing.T) {
 		go func(claimer *scheduler.PgStore, worker string) {
 			defer wg.Done()
 			<-start
-			claimed, err := claimer.ClaimRuns(ctx, worker, 10, time.Minute)
-			if err != nil {
-				t.Errorf("claim: %v", err)
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			for _, claim := range claimed {
+			for {
+				claim, ok, err := claimer.ClaimNextRun(ctx, worker, time.Minute)
+				if err != nil {
+					t.Errorf("claim: %v", err)
+					return
+				}
+				if !ok {
+					return
+				}
+				mu.Lock()
 				if owner, taken := owned[claim.Run.ID]; taken {
 					t.Errorf("run %s claimed by both %s and %s", claim.Run.ID, owner, worker)
 				}
 				owned[claim.Run.ID] = worker
+				mu.Unlock()
 			}
 		}(claimer, worker)
 	}
@@ -304,7 +308,7 @@ func newPgExecutorStoreFrom(t *testing.T, _ *scheduler.PgStore) (*scheduler.PgSt
 	return scheduler.NewPgStore(pool), pool
 }
 
-func TestPgClaimRunsTakesOldestPendingFirst(t *testing.T) {
+func TestPgClaimNextRunTakesOldestPendingFirst(t *testing.T) {
 	store, _ := newPgExecutorStore(t)
 	ctx := t.Context()
 	job := seedDueJob(t, store, "ordered", scheduler.QuoteFinam)
@@ -317,21 +321,29 @@ func TestPgClaimRunsTakesOldestPendingFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.InsertRun(ctx, scheduler.Run{
+	second, err := store.InsertRun(ctx, scheduler.Run{
 		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule,
 		Attempt: 1, ScheduledFor: &newer,
-	}, false); err != nil {
-		t.Fatal(err)
-	}
-	claimed, err := store.ClaimRuns(ctx, "worker", 1, time.Minute)
+	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(claimed) != 1 || claimed[0].Run.ID != first.ID {
-		t.Fatalf("claimed %d runs, want the oldest slot %s", len(claimed), first.ID)
+	claim, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if claimed[0].Job.JobType != scheduler.QuoteFinam {
-		t.Errorf("claim carries job type %q", claimed[0].Job.JobType)
+	if !ok || claim.Run.ID != first.ID {
+		t.Fatalf("first claim ok=%v run %s, want the oldest slot %s", ok, claim.Run.ID, first.ID)
+	}
+	if claim.Job.JobType != scheduler.QuoteFinam {
+		t.Errorf("claim carries job type %q", claim.Job.JobType)
+	}
+	next, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute)
+	if err != nil || !ok || next.Run.ID != second.ID {
+		t.Fatalf("second claim ok=%v run %s err=%v, want %s", ok, next.Run.ID, err, second.ID)
+	}
+	if _, ok, err := store.ClaimNextRun(ctx, "worker", time.Minute); err != nil || ok {
+		t.Errorf("claim on an empty queue ok=%v err=%v, want false", ok, err)
 	}
 }
 
@@ -345,9 +357,8 @@ func TestPgHeartbeatKeepsOwnershipAndRefusesForeignRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := store.ClaimRuns(ctx, "owner", 1, time.Minute)
-	if err != nil || len(claimed) != 1 {
-		t.Fatalf("claim: %v %v", claimed, err)
+	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	if ok, err := store.Heartbeat(ctx, run.ID, "owner", 2*time.Minute); err != nil || !ok {
 		t.Fatalf("owner heartbeat ok=%v err=%v", ok, err)
@@ -374,7 +385,7 @@ func TestPgHeartbeatRefusesCancelledRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ClaimRuns(ctx, "owner", 1, time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.CancelRun(ctx, run.ID); err != nil {
@@ -399,17 +410,17 @@ func TestPgSaveProgressAndFinishRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ClaimRuns(ctx, "owner", 1, time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	progress := json.RawMessage(`{"total_instruments":3,"processed_instruments":1,"candles_loaded":120,"current_symbol":"BTC"}`)
 	checkpoint := json.RawMessage(`{"processed":1,"candles":120}`)
-	if ok, err := store.SaveProgress(ctx, run.ID, "owner", scheduler.ProgressUpdate{
+	if ok, err := store.SaveProgress(ctx, run.ID, "owner", time.Minute, scheduler.ProgressUpdate{
 		Progress: progress, Checkpoint: checkpoint,
 	}); err != nil || !ok {
 		t.Fatalf("save progress ok=%v err=%v", ok, err)
 	}
-	if ok, err := store.SaveProgress(ctx, run.ID, "stranger", scheduler.ProgressUpdate{Progress: progress}); err != nil || ok {
+	if ok, err := store.SaveProgress(ctx, run.ID, "stranger", time.Minute, scheduler.ProgressUpdate{Progress: progress}); err != nil || ok {
 		t.Errorf("foreign progress ok=%v err=%v, want refused", ok, err)
 	}
 
@@ -447,11 +458,11 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ClaimRuns(ctx, "dead", 1, time.Minute); err != nil {
-		t.Fatal(err)
+	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute); err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
 	}
 	// The dead executor saved a checkpoint before it died.
-	if ok, err := store.SaveProgress(ctx, run.ID, "dead", scheduler.ProgressUpdate{
+	if ok, err := store.SaveProgress(ctx, run.ID, "dead", time.Minute, scheduler.ProgressUpdate{
 		Progress: json.RawMessage(`{"processed_instruments":2}`), Checkpoint: json.RawMessage(`{"processed":2,"candles":40}`),
 	}); err != nil || !ok {
 		t.Fatalf("seed checkpoint ok=%v err=%v", ok, err)
@@ -463,28 +474,32 @@ func TestPgRecoverStaleRunsReturnsThemToPending(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recovered, err := store.RecoverStaleRuns(ctx, 10)
+	recovery, err := store.RecoverStaleRuns(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recovered) != 1 || recovered[0].Run.ID != run.ID {
-		t.Fatalf("recovered %v, want the stale run", recovered)
+	if recovery.Requeued != 1 || recovery.Exhausted != 0 {
+		t.Fatalf("recovery %+v, want the stale run requeued", recovery)
 	}
-	if recovered[0].Run.Status != scheduler.RunPending || recovered[0].Run.WorkerID != nil {
-		t.Errorf("recovered run %+v, want pending and unowned", recovered[0].Run)
+	recovered, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if recovered[0].Run.Attempt != 2 {
-		t.Errorf("attempt %d, want 2", recovered[0].Run.Attempt)
+	if recovered.Status != scheduler.RunPending || recovered.WorkerID != nil {
+		t.Errorf("recovered run %+v, want pending and unowned", recovered)
+	}
+	if recovered.Attempt != 2 {
+		t.Errorf("attempt %d, want 2", recovered.Attempt)
 	}
 
 	// The checkpoint survives recovery, so the rerun resumes.
-	claimed, err := store.ClaimRuns(ctx, "healthy", 1, time.Minute)
-	if err != nil || len(claimed) != 1 {
-		t.Fatalf("reclaim: %v %v", claimed, err)
+	claimed, ok, err := store.ClaimNextRun(ctx, "healthy", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("reclaim ok=%v err=%v", ok, err)
 	}
-	assertJSONEqual(t, "checkpoint", claimed[0].Run.Checkpoint, json.RawMessage(`{"processed":2,"candles":40}`))
-	if claimed[0].Run.WorkerID == nil || *claimed[0].Run.WorkerID != "healthy" {
-		t.Errorf("worker %v, want healthy", claimed[0].Run.WorkerID)
+	assertJSONEqual(t, "checkpoint", claimed.Run.Checkpoint, json.RawMessage(`{"processed":2,"candles":40}`))
+	if claimed.Run.WorkerID == nil || *claimed.Run.WorkerID != "healthy" {
+		t.Errorf("worker %v, want healthy", claimed.Run.WorkerID)
 	}
 }
 
@@ -497,15 +512,15 @@ func TestPgRecoverStaleRunsLeavesLiveLeasesAlone(t *testing.T) {
 	}, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ClaimRuns(ctx, "live-worker", 1, time.Minute); err != nil {
+	if _, _, err := store.ClaimNextRun(ctx, "live-worker", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := store.RecoverStaleRuns(ctx, 10)
+	recovery, err := store.RecoverStaleRuns(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recovered) != 0 {
-		t.Errorf("recovered %v, want no live lease touched", recovered)
+	if recovery.Requeued != 0 || recovery.Exhausted != 0 {
+		t.Errorf("recovery %+v, want no live lease touched", recovery)
 	}
 }
 
@@ -663,5 +678,187 @@ func TestPgEnqueueDueRunsRecordsLastRunAt(t *testing.T) {
 	}
 	if !refreshed.LastRunAt.Equal(*job.NextRunAt) {
 		t.Errorf("last_run_at %v, want the fired slot %v", refreshed.LastRunAt, job.NextRunAt)
+	}
+}
+
+func TestPgEnqueueDueRunsInheritsCheckpoint(t *testing.T) {
+	store, pool := newPgExecutorStore(t)
+	ctx := t.Context()
+	job := seedDueJob(t, store, "inherits", scheduler.QuoteHyperliquid)
+	previous, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+		Checkpoint: json.RawMessage(`{"processed":4,"candles":80}`),
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'success', finished_at = now() WHERE id = $1`, previous.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	fired, err := store.EnqueueDueRuns(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fired) != 1 || fired[0].ID != job.ID {
+		t.Fatalf("fired %v, want the due job", fired)
+	}
+	runs, _, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		if run.Trigger == scheduler.TriggerSchedule {
+			assertJSONEqual(t, "scheduled checkpoint", run.Checkpoint, json.RawMessage(`{"processed":4,"candles":80}`))
+			return
+		}
+	}
+	t.Fatal("the sweep enqueued no scheduled run")
+}
+
+func TestPgEnqueueDueRunsKeepsOnceJobWhileActiveRun(t *testing.T) {
+	store, pool := newPgExecutorStore(t)
+	ctx := t.Context()
+	runAt := time.Now().UTC().Add(-time.Minute)
+	job, err := store.InsertJob(ctx, scheduler.Job{
+		Name: "once-behind-run", JobType: scheduler.QuoteFinam, Enabled: true, ScheduleKind: scheduler.KindOnce,
+		RunAt: &runAt, OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
+		TimeoutSeconds: 300, MaxAttempts: 3, Params: json.RawMessage(`{}`), NextRunAt: &runAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunRunning, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fired, err := store.EnqueueDueRuns(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fired) != 0 {
+		t.Fatalf("fired %v, want the slot deferred behind the active run", fired)
+	}
+	refreshed, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refreshed.Enabled || refreshed.NextRunAt == nil || !refreshed.NextRunAt.Equal(*job.NextRunAt) {
+		t.Errorf("job enabled=%v next_run_at=%v, want the slot kept for a later sweep", refreshed.Enabled, refreshed.NextRunAt)
+	}
+
+	// Once the active run ends, the kept slot fires on the next sweep.
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'success', finished_at = now() WHERE id = $1`, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	fired, err = store.EnqueueDueRuns(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fired) != 1 || fired[0].ID != job.ID {
+		t.Fatalf("fired %v, want the deferred once job", fired)
+	}
+	refreshed, err = store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Enabled || refreshed.NextRunAt != nil {
+		t.Errorf("once job enabled=%v next_run_at=%v after firing, want disabled", refreshed.Enabled, refreshed.NextRunAt)
+	}
+}
+
+func TestPgRecoverStaleRunsExhaustsMaxAttempts(t *testing.T) {
+	store, pool := newPgExecutorStore(t)
+	ctx := t.Context()
+	job := seedDueJob(t, store, "exhausted", scheduler.QuoteBybit)
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule, Attempt: job.MaxAttempts,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimNextRun(ctx, "dead", time.Minute); err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET lease_until = now() - interval '1 minute' WHERE id = $1`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	recovery, err := store.RecoverStaleRuns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovery.Exhausted != 1 || recovery.Requeued != 0 {
+		t.Fatalf("recovery %+v, want the last attempt exhausted", recovery)
+	}
+
+	failed, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != scheduler.RunError || failed.FinishedAt == nil {
+		t.Errorf("run %+v, want error with finished_at", failed)
+	}
+	if failed.LeaseUntil != nil {
+		t.Errorf("lease %v, want cleared", failed.LeaseUntil)
+	}
+	if failed.Error == nil || !strings.Contains(*failed.Error, "попытки исчерпаны") {
+		t.Errorf("error %v, want the exhaustion message", failed.Error)
+	}
+	if failed.WorkerID == nil || *failed.WorkerID != "dead" || failed.StartedAt == nil || failed.HeartbeatAt == nil {
+		t.Errorf("run %+v, want the dead owner's fields preserved", failed)
+	}
+	if failed.Attempt != job.MaxAttempts {
+		t.Errorf("attempt %d, want %d", failed.Attempt, job.MaxAttempts)
+	}
+	var details struct {
+		Code    string `json:"code"`
+		JobType string `json:"job_type"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(failed.ErrorDetails, &details); err != nil {
+		t.Fatalf("error_details %s: %v", failed.ErrorDetails, err)
+	}
+	if details.Code != "attempts_exhausted" || details.JobType != scheduler.QuoteBybit || details.Message == "" {
+		t.Errorf("error_details %+v, want code attempts_exhausted for %s", details, scheduler.QuoteBybit)
+	}
+}
+
+func TestPgSaveProgressExtendsLease(t *testing.T) {
+	store, pool := newPgExecutorStore(t)
+	ctx := t.Context()
+	job := seedDueJob(t, store, "lease-renewed", scheduler.QuoteFinam)
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimNextRun(ctx, "owner", time.Minute); err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	// A near-expired lease, as a long handler leaves it between heartbeats.
+	if _, err := pool.Exec(ctx,
+		`UPDATE job_runs SET lease_until = now() + interval '5 seconds' WHERE id = $1`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := store.SaveProgress(ctx, run.ID, "owner", time.Hour, scheduler.ProgressUpdate{
+		Progress: json.RawMessage(`{"candles_loaded":1}`),
+	}); err != nil || !ok {
+		t.Fatalf("save progress ok=%v err=%v", ok, err)
+	}
+	renewed, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed.LeaseUntil == nil || !renewed.LeaseUntil.After(time.Now().UTC().Add(30*time.Minute)) {
+		t.Errorf("lease %v, want it extended by the progress write", renewed.LeaseUntil)
 	}
 }

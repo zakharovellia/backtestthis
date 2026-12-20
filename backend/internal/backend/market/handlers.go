@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/timeframe"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
@@ -20,10 +21,10 @@ const maxBars = 10000
 // intervalSeconds is the bucket width of an interval; 1min and 1D are
 // stored at exactly that width, derived intervals aggregate over it.
 func intervalSeconds(interval string) int64 {
-	if interval == "1min" {
+	if interval == string(timeframe.Minute) {
 		return 60
 	}
-	if interval == "1D" {
+	if interval == string(timeframe.Daily) {
 		return 86400
 	}
 	step, _ := IntervalStep(interval)
@@ -214,7 +215,7 @@ func (h *Handlers) Quotes(w http.ResponseWriter, r *http.Request) {
 	}
 	interval := query.Get("interval")
 	if interval == "" {
-		interval = "1min"
+		interval = string(timeframe.Minute)
 	}
 	if !KnownInterval(interval) {
 		web.Error(w, http.StatusUnprocessableEntity, "Неизвестный интервал: "+interval)
@@ -258,7 +259,7 @@ func (h *Handlers) LastQuote(w http.ResponseWriter, r *http.Request) {
 	}
 	interval := query.Get("interval")
 	if interval == "" {
-		interval = "1min"
+		interval = string(timeframe.Minute)
 	}
 	if !KnownInterval(interval) {
 		web.Error(w, http.StatusUnprocessableEntity, "Неизвестный интервал: "+interval)

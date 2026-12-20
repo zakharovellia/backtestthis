@@ -25,17 +25,23 @@ type Store interface {
 	CancelRun(ctx context.Context, id uuid.UUID) (Run, error)
 }
 
-// ExecutorStore is the store surface the maintenance executor needs beyond
-// the API's: enqueueing due work, claiming runs, and holding their lease.
-// PgStore implements both halves over the same tables.
+// ExecutorStore is the maintenance executor's store surface: the due-work
+// sweep, one-run claims under a lease, and the ownership-checked writes of a
+// running run.
 type ExecutorStore interface {
-	Store
 	EnqueueDueRuns(ctx context.Context, now time.Time) ([]Job, error)
-	ClaimRuns(ctx context.Context, workerID string, limit int, lease time.Duration) ([]ClaimedRun, error)
-	RecoverStaleRuns(ctx context.Context, limit int) ([]ClaimedRun, error)
+	ClaimNextRun(ctx context.Context, workerID string, lease time.Duration) (ClaimedRun, bool, error)
+	RecoverStaleRuns(ctx context.Context) (Recovery, error)
 	Heartbeat(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration) (bool, error)
-	SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, update ProgressUpdate) (bool, error)
+	SaveProgress(ctx context.Context, runID uuid.UUID, workerID string, lease time.Duration, update ProgressUpdate) (bool, error)
 	FinishRun(ctx context.Context, runID uuid.UUID, workerID string, outcome RunOutcome) (bool, error)
+}
+
+// Recovery counts what one stale-lease sweep did: runs put back in the queue
+// and runs that already spent their last attempt.
+type Recovery struct {
+	Requeued  int
+	Exhausted int
 }
 
 const jobColumns = `id, name, description, job_type, enabled, is_system, schedule_kind, cron_expr, timezone,
@@ -58,6 +64,11 @@ type PgStore struct {
 func NewPgStore(pool *pgxpool.Pool) *PgStore {
 	return &PgStore{pool: pool}
 }
+
+var (
+	_ Store         = (*PgStore)(nil)
+	_ ExecutorStore = (*PgStore)(nil)
+)
 
 // ListJobs reads every non-deleted job with its last run, system first,
 // then by lower(name).
@@ -244,25 +255,33 @@ func (s *PgStore) InsertRun(ctx context.Context, run Run, forbidOverlap bool) (R
 }
 
 // insertRunRow inserts the run; with checkActive set, no row returns when
-// the job already has a pending or running run.
+// the job already has a pending or running run. A run with no checkpoint of
+// its own inherits the latest finished non-cancelled run's cursor, so a new
+// attempt resumes where the previous one stopped; with no such run the {}
+// default stays. Progress, result, error, worker_id, and the lease fields
+// keep their defaults until an executor claims and writes the run.
 func insertRunRow(ctx context.Context, db querier, run Run, checkActive bool) (Run, error) {
-	// progress, checkpoint and result keep their column defaults; error,
-	// worker_id, and the lease fields stay empty until an executor claims the
-	// run.
-	query := `
-		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING ` + runColumns
 	args := []any{run.JobID, run.Status, run.Trigger, run.Attempt, run.ScheduledFor}
+	checkpoint := `coalesce((
+			SELECT previous.checkpoint FROM job_runs previous
+			WHERE previous.job_id = $1 AND previous.status IN ('success', 'error', 'timeout')
+			ORDER BY previous.created_at DESC, previous.id DESC
+			LIMIT 1), '{}'::jsonb)`
+	if len(run.Checkpoint) > 0 {
+		checkpoint = `$6::jsonb`
+		args = append(args, string(run.Checkpoint))
+	}
+	query := `
+		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for, checkpoint)
+		SELECT $1, $2, $3, $4, $5, ` + checkpoint
 	if checkActive {
-		query = `
-		INSERT INTO job_runs (job_id, status, "trigger", attempt, scheduled_for)
-		SELECT $1, $2, $3, $4, $5
+		query += `
 		WHERE NOT EXISTS (
 			SELECT 1 FROM job_runs WHERE job_id = $1 AND status IN ('pending', 'running')
-		)
-		RETURNING ` + runColumns
+		)`
 	}
+	query += `
+		RETURNING ` + runColumns
 	row := db.QueryRow(ctx, query, args...)
 	inserted, err := scanRun(row)
 	if errors.Is(err, pgx.ErrNoRows) {

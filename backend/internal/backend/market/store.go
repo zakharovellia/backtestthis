@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/timeframe"
 )
 
 // ErrNotFound says the symbol is not in the catalog.
@@ -303,12 +305,12 @@ func timeOfDay(value pgtype.Time) time.Duration {
 // OneMinute reads minute bars between the inclusive bounds. The read walks
 // the index in chunks, never in one unbounded query.
 func (s *PgStore) OneMinute(ctx context.Context, symbolID uuid.UUID, from, to time.Time) ([]Bar, error) {
-	return s.readBars(ctx, symbolID, "1min", from, to)
+	return s.readBars(ctx, symbolID, string(timeframe.Minute), from, to)
 }
 
 // Daily reads stored daily bars between the inclusive bounds.
 func (s *PgStore) Daily(ctx context.Context, symbolID uuid.UUID, from, to time.Time) ([]Bar, error) {
-	return s.readBars(ctx, symbolID, "1D", from, to)
+	return s.readBars(ctx, symbolID, string(timeframe.Daily), from, to)
 }
 
 func (s *PgStore) readBars(ctx context.Context, symbolID uuid.UUID, interval string, from, to time.Time) ([]Bar, error) {

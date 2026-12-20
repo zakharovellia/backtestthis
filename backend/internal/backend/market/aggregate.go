@@ -3,6 +3,8 @@ package market
 import (
 	"sort"
 	"time"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/timeframe"
 )
 
 // Interval steps of the intervals the DB does not store: they aggregate
@@ -18,12 +20,14 @@ var derivedSteps = map[string]time.Duration{
 }
 
 // Intervals lists every interval FetchQuotes accepts, in API order.
-var Intervals = []string{"1min", "3min", "5min", "15min", "30min", "1h", "2h", "4h", "1D"}
+var Intervals = []string{
+	string(timeframe.Minute), "3min", "5min", "15min", "30min", "1h", "2h", "4h", string(timeframe.Daily),
+}
 
 // KnownInterval reports whether the API accepts the interval.
 func KnownInterval(interval string) bool {
 	switch interval {
-	case "1min", "1D":
+	case string(timeframe.Minute), string(timeframe.Daily):
 		return true
 	}
 	_, ok := derivedSteps[interval]
