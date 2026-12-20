@@ -33,3 +33,20 @@ func TestParsePoolConfigHonoursExplicitMaxConns(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePoolConfigIgnoresParamSubstringInPassword(t *testing.T) {
+	for name, url := range map[string]string{
+		"url password": "postgres://user:my_pool_max_conns_secret@localhost:5432/backtestthis",
+		"dsn password": "host=localhost user=postgres password=pool_max_conns dbname=backtestthis",
+	} {
+		t.Run(name, func(t *testing.T) {
+			config, err := parsePoolConfig(url, "backtestthis")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if config.MaxConns < minPoolConns {
+				t.Errorf("MaxConns %d, want floor %d preserved", config.MaxConns, minPoolConns)
+			}
+		})
+	}
+}

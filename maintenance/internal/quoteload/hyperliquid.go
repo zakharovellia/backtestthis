@@ -67,6 +67,9 @@ type hyperliquidCandle struct {
 // candle converts one row, dropping the rows with a malformed price: inventing
 // a price from a broken field would be worse than missing the bar.
 func (c hyperliquidCandle) candle() (Candle, bool) {
+	if c.Start <= 0 {
+		return Candle{}, false
+	}
 	open, ok := parseFloat(strings.TrimSpace(c.Open))
 	if !ok {
 		return Candle{}, false
@@ -87,17 +90,18 @@ func (c hyperliquidCandle) candle() (Candle, bool) {
 	if !ok {
 		return Candle{}, false
 	}
-	if open <= 0 || high <= 0 || low <= 0 || closePrice <= 0 || volume < 0 {
-		return Candle{}, false
-	}
-	return Candle{
+	candle := Candle{
 		Time:   time.UnixMilli(c.Start).UTC(),
 		Open:   open,
 		High:   high,
 		Low:    low,
 		Close:  closePrice,
 		Volume: volume,
-	}, true
+	}
+	if !validCandle(candle) {
+		return Candle{}, false
+	}
+	return candle, true
 }
 
 // hyperliquidUniverse is the cached meta answer: the active instruments and

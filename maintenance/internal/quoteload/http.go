@@ -181,7 +181,7 @@ type client struct {
 func newClient(name string, interval time.Duration, httpClient *http.Client) *client {
 	defaults := RetryPolicy{}.withDefaults()
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 2 * defaults.InflightTimeout}
+		httpClient = &http.Client{}
 	}
 	return &client{
 		http:  httpClient,
@@ -247,7 +247,7 @@ func (c *client) once(ctx context.Context, build func(ctx context.Context) (*htt
 		return nil, c.attemptError(ctx, attemptCtx, err)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, responseLimit))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
 	if err != nil {
 		return nil, c.attemptError(ctx, attemptCtx, err)
 	}
@@ -263,6 +263,9 @@ func (c *client) once(ctx context.Context, build func(ctx context.Context) (*htt
 			}
 		}
 		return nil, status
+	}
+	if len(raw) > responseLimit {
+		return nil, fmt.Errorf("%w: ответ %s превышает лимит %d байт", ErrRefused, c.name, responseLimit)
 	}
 	return raw, nil
 }

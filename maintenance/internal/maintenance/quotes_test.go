@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -287,5 +288,20 @@ func TestQuoteHandlerClearsTheCheckpointAfterAPass(t *testing.T) {
 	}
 	if got := reporter.lastProgress(); got.CandlesLoaded != 3 {
 		t.Errorf("progress %+v, want the candles of the finished pass kept", got)
+	}
+}
+
+func TestQuoteHandlerPreservesDeadlineExceededWhenCancelledByTimeout(t *testing.T) {
+	loader := newFakeQuoteLoader("bybit", "AAA")
+	handler := maintenance.NewQuoteHandler(scheduler.QuoteBybit, loader)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Millisecond))
+	defer cancel()
+	reporter := &recordReporter{cancelled: true}
+
+	_, err := handler.Run(ctx,
+		quoteJobContext(t, scheduler.QuoteBybit, `{"symbols":[],"depth_mode":"days","depth_days":7}`),
+		reporter)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error %v, want context.DeadlineExceeded preserved over context.Canceled", err)
 	}
 }

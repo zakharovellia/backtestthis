@@ -159,38 +159,33 @@ func (l *Loader) loadTimeframe(ctx context.Context, instrument Instrument, tf Ti
 
 // span is one range of instants to load, oldest-first bounds: [from, to].
 // bounded marks a span that has a known floor, so the walk must reach it even
-// across empty pages; an unbounded span instead ends when the exchange runs out
-// of history, which a run of empty answers reveals.
+// across empty pages; forward walks from from up to to so the fresh head
+// advances max(datetime) contiguously without leaving an interior hole if cut
+// short.
 type span struct {
 	from, to time.Time
 	bounded  bool
+	forward  bool
 }
 
 // missingRanges is the part of the target range the quotes table does not hold
 // yet: the fresh head above the newest stored candle, then the older tail below
 // the oldest one. Without stored rows the whole target range is missing.
-//
-// A resumed walk caps the top of whichever range the cursor sits in, so it
-// continues exactly where the stored page stopped and never re-reads the stored
-// span between the head and the tail. A resume inside the head still walks the
-// tail afterwards: the head is cheap, and leaving current data behind matters
-// more than one extra pass over a deep history. A cursor below a narrowed floor
-// over an empty store starts over, so the whole [floor, ceiling] is checked.
 func missingRanges(bounds Bounds, floor, ceiling time.Time, bounded bool,
 	step time.Duration, resume *time.Time) []span {
-	if !bounds.Exists && bounded && resume != nil && resume.Before(floor) {
-		resume = nil
-	}
-	headTop := ceiling
-	if resume != nil && resume.Before(headTop) {
-		headTop = *resume
-	}
 	if !bounds.Exists {
-		return single(span{from: floor, to: headTop, bounded: bounded})
+		if bounded && resume != nil && resume.Before(floor) {
+			resume = nil
+		}
+		top := ceiling
+		if resume != nil && resume.Before(top) {
+			top = *resume
+		}
+		return single(span{from: floor, to: top, bounded: bounded})
 	}
 	ranges := []span{}
-	if head := bounds.Newest.Add(step); !head.After(headTop) {
-		ranges = append(ranges, span{from: head, to: headTop, bounded: true})
+	if head := bounds.Newest.Add(step); !head.After(ceiling) {
+		ranges = append(ranges, span{from: head, to: ceiling, bounded: true, forward: true})
 	}
 	if bounded && !bounds.Oldest.After(floor) {
 		return ranges
@@ -210,11 +205,19 @@ func single(candidate span) []span {
 	return []span{candidate}
 }
 
-// walk reads one range backwards in windows that never exceed the interval's
-// candle limit, and stores every page as it arrives. It reports whether the range
-// finished and the instant the last stored page reached.
+// finalReportGrace keeps page retries from overrunning the run deadline when a
+// walk budget is active, leaving room to publish the resume cursor cleanly.
+const finalReportGrace = 15 * time.Second
+
+// walk reads one range in windows that never exceed the interval's candle
+// limit, storing every page as it arrives. A forward span walks up from
+// target.from to target.to; a backward span walks down from target.to to
+// target.from.
 func (l *Loader) walk(ctx context.Context, instrument Instrument, tf Timeframe, spec IntervalSpec,
 	target span, ceiling time.Time, report Reporter) (bool, int64, error) {
+	if target.forward {
+		return l.walkForward(ctx, instrument, tf, spec, target, ceiling, report)
+	}
 	step := tf.Step()
 	reach := time.Duration(spec.Limit-1) * step
 	to := target.to
@@ -234,9 +237,12 @@ func (l *Loader) walk(ctx context.Context, instrument Instrument, tf Timeframe, 
 		if from.Before(target.from) {
 			from = target.from
 		}
-		candles, err := l.source.Candles(ctx, CandlesRequest{
+		candles, timedOut, err := l.fetchPage(ctx, CandlesRequest{
 			Instrument: instrument, Timeframe: tf, From: from, To: to, Limit: spec.Limit,
 		})
+		if timedOut {
+			return false, reached, nil
+		}
 		if err != nil {
 			return false, reached, err
 		}
@@ -272,6 +278,76 @@ func (l *Loader) walk(ctx context.Context, instrument Instrument, tf Timeframe, 
 		}
 		to = from.Add(-step)
 	}
+}
+
+func (l *Loader) walkForward(ctx context.Context, instrument Instrument, tf Timeframe, spec IntervalSpec,
+	target span, ceiling time.Time, report Reporter) (bool, int64, error) {
+	step := tf.Step()
+	reach := time.Duration(spec.Limit-1) * step
+	from := target.from
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, 0, err
+		}
+		if report.Cancelled() {
+			return false, 0, ErrCancelled
+		}
+		if l.outOfTime(ctx) {
+			return false, 0, nil
+		}
+		to := truncate(from.Add(reach), step)
+		if to.After(target.to) {
+			to = target.to
+		}
+		candles, timedOut, err := l.fetchPage(ctx, CandlesRequest{
+			Instrument: instrument, Timeframe: tf, From: from, To: to, Limit: spec.Limit,
+		})
+		if timedOut {
+			return false, 0, nil
+		}
+		if err != nil {
+			return false, 0, err
+		}
+		closed := closedCandles(candles, tf, ceiling)
+		if len(closed) > 0 {
+			stored, err := l.store.UpsertCandles(ctx, instrument.ID, tf, closed)
+			if err != nil {
+				return false, 0, err
+			}
+			if stored > 0 {
+				if !report.Report(stored, instrument.Symbol, &Cursor{Timeframe: tf}) {
+					return false, 0, ErrCancelled
+				}
+			}
+		}
+		if to.Equal(target.to) {
+			return true, 0, nil
+		}
+		from = to.Add(step)
+	}
+}
+
+func (l *Loader) fetchPage(ctx context.Context, req CandlesRequest) ([]Candle, bool, error) {
+	if l.budget <= 0 {
+		candles, err := l.source.Candles(ctx, req)
+		return candles, false, err
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		candles, err := l.source.Candles(ctx, req)
+		return candles, false, err
+	}
+	cutoff := deadline.Add(-finalReportGrace)
+	if !time.Now().Before(cutoff) {
+		return nil, true, nil
+	}
+	pageCtx, cancel := context.WithDeadline(ctx, cutoff)
+	defer cancel()
+	candles, err := l.source.Candles(pageCtx, req)
+	if err != nil && ctx.Err() == nil && pageCtx.Err() != nil {
+		return nil, true, nil
+	}
+	return candles, false, err
 }
 
 // emptyPageLimit is how many consecutive empty answers end a backward walk.
@@ -343,7 +419,7 @@ func (l *Loader) resolve(ctx context.Context, symbol string) (Instrument, error)
 func closedCandles(candles []Candle, tf Timeframe, ceiling time.Time) []Candle {
 	closed := make([]Candle, 0, len(candles))
 	for _, candle := range candles {
-		if candle.Time.IsZero() {
+		if !validCandle(candle) {
 			continue
 		}
 		if tf != Daily {

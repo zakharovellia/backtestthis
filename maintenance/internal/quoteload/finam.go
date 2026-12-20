@@ -103,11 +103,10 @@ type Finam struct {
 	creds  Credentials
 	now    func() time.Time
 
-	mu       sync.Mutex
-	base     string
-	secret   string
-	jwt      string
-	jwtUntil time.Time
+	mu         sync.Mutex
+	lastSecret string
+	jwt        string
+	jwtUntil   time.Time
 }
 
 // NewFinam builds the Finam client over its credentials and HTTP client.
@@ -282,17 +281,18 @@ func finamCandle(bar finamBar) (Candle, bool) {
 	if bar.Volume != nil {
 		volume, _ = parseFloat(bar.Volume.Value)
 	}
-	if open <= 0 || high <= 0 || low <= 0 || closePrice <= 0 || volume < 0 {
-		return Candle{}, false
-	}
-	return Candle{
+	candle := Candle{
 		Time:   stamp.UTC(),
 		Open:   open,
 		High:   high,
 		Low:    low,
 		Close:  closePrice,
 		Volume: volume,
-	}, true
+	}
+	if !validCandle(candle) {
+		return Candle{}, false
+	}
+	return candle, true
 }
 
 // errFinamUnauthorized marks the API's 401 answer. It wraps ErrRefused, so a
@@ -304,7 +304,7 @@ var errFinamUnauthorized = fmt.Errorf("%w: сессия Finam истекла", E
 // leaves scrubbed of the connection secret and the session JWT, because it
 // lands in the run row and the logs.
 func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any) error {
-	base, secret, err := f.credentials(ctx)
+	base, err := endpointOf(ctx, f.creds, finamProvider, "history")
 	if err != nil {
 		return err
 	}
@@ -312,15 +312,15 @@ func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any)
 	if query != nil {
 		address += "?" + query.Encode()
 	}
-	jwt, err := f.session(ctx, base, secret)
+	jwt, secret, err := f.session(ctx, base)
 	if err != nil {
 		return err
 	}
 	err = f.client.jsonGet(ctx, address, map[string]string{"Authorization": "Bearer " + jwt}, dst)
-	firstJWT := jwt
+	firstJWT, firstSecret := jwt, secret
 	if unauthorizedAnswer(err) {
 		f.forgetSession()
-		jwt, err = f.session(ctx, base, secret)
+		jwt, secret, err = f.session(ctx, base)
 		if err != nil {
 			return err
 		}
@@ -329,7 +329,7 @@ func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any)
 	if err == nil {
 		return nil
 	}
-	return sanitize(f.classify(err), secret, firstJWT, jwt)
+	return sanitize(f.classify(err), firstSecret, secret, firstJWT, jwt)
 }
 
 // unauthorizedAnswer reports whether the answer is the API's 401.
@@ -356,17 +356,15 @@ func (*Finam) classify(err error) error {
 	return err
 }
 
-// credentials resolves and caches the endpoint URL and the API token.
-func (f *Finam) credentials(ctx context.Context) (base, secret string, err error) {
+// session returns a cached JWT or opens a new one from the current service
+// secret, so a rotated or corrected token takes effect without restarting the
+// container.
+func (f *Finam) session(ctx context.Context, base string) (string, string, error) {
 	f.mu.Lock()
-	base, secret = f.base, f.secret
+	jwt, secret, until := f.jwt, f.lastSecret, f.jwtUntil
 	f.mu.Unlock()
-	if base != "" && secret != "" {
-		return base, secret, nil
-	}
-	base, err = endpointOf(ctx, f.creds, finamProvider, "history")
-	if err != nil {
-		return "", "", err
+	if jwt != "" && f.now().Before(until) {
+		return jwt, secret, nil
 	}
 	secret, ok, err := f.creds.ServiceSecret(ctx, finamProvider, "token")
 	if err != nil {
@@ -376,32 +374,18 @@ func (f *Finam) credentials(ctx context.Context) (base, secret string, err error
 		return "", "", fmt.Errorf("%w: у провайдера %s нет служебного подключения с секретом token",
 			ErrNotConfigured, finamProvider)
 	}
-	f.mu.Lock()
-	f.base, f.secret = base, secret
-	f.mu.Unlock()
-	return base, secret, nil
-}
-
-// session returns a cached JWT or opens a new one.
-func (f *Finam) session(ctx context.Context, base, secret string) (string, error) {
-	f.mu.Lock()
-	jwt, until := f.jwt, f.jwtUntil
-	f.mu.Unlock()
-	if jwt != "" && f.now().Before(until) {
-		return jwt, nil
-	}
 	var opened finamSession
 	payload := map[string]string{"secret": secret}
 	if err := f.client.jsonPost(ctx, joinURL(base, "/v1/sessions"), payload, nil, &opened); err != nil {
-		return "", fmt.Errorf("%w: сессия Finam: %v", ErrNotConfigured, sanitize(err, secret))
+		return "", "", fmt.Errorf("%w: сессия Finam: %v", ErrNotConfigured, sanitize(err, secret))
 	}
 	if opened.Token == "" {
-		return "", fmt.Errorf("%w: Finam не выдал токен сессии", ErrNotConfigured)
+		return "", "", fmt.Errorf("%w: Finam не выдал токен сессии", ErrNotConfigured)
 	}
 	f.mu.Lock()
-	f.jwt, f.jwtUntil = opened.Token, f.now().Add(finamSessionTTL)
+	f.jwt, f.lastSecret, f.jwtUntil = opened.Token, secret, f.now().Add(finamSessionTTL)
 	f.mu.Unlock()
-	return opened.Token, nil
+	return opened.Token, secret, nil
 }
 
 // forgetSession drops the cached JWT after the API reports it expired.

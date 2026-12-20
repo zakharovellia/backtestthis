@@ -214,7 +214,7 @@ func (s *PgStore) DeleteJob(ctx context.Context, id uuid.UUID) error {
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE job_runs
-		SET status = 'cancelled', finished_at = now()
+		SET status = 'cancelled', finished_at = now(), lease_until = NULL
 		WHERE job_id = $1 AND status IN ('pending', 'running')`, id); err != nil {
 		return err
 	}
@@ -265,7 +265,12 @@ func (s *PgStore) InsertRun(ctx context.Context, run Run, forbidOverlap bool) (R
 func insertRunRow(ctx context.Context, db querier, run Run, checkActive bool) (Run, error) {
 	args := []any{run.JobID, run.Status, run.Trigger, run.Attempt, run.ScheduledFor}
 	checkpoint := `coalesce((
-			SELECT previous.checkpoint FROM job_runs previous
+			SELECT CASE
+				WHEN coalesce(previous.error_details->>'code', '') IN ('attempts_exhausted', 'handler_panic')
+					THEN '{}'::jsonb
+				ELSE previous.checkpoint
+			END
+			FROM job_runs previous
 			WHERE previous.job_id = $1 AND previous.status IN ('success', 'error', 'timeout')
 			ORDER BY previous.created_at DESC, previous.id DESC
 			LIMIT 1), '{}'::jsonb)`

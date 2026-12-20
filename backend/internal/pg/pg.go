@@ -51,10 +51,15 @@ func parsePoolConfig(url, schema string) (*pgxpool.Config, error) {
 // hasMaxConnsParam reports whether the connection string pins
 // pool_max_conns, in a URL query or a keyword/value DSN.
 func hasMaxConnsParam(raw string) bool {
-	if parsed, err := neturl.Parse(raw); err == nil && parsed.Query().Has("pool_max_conns") {
-		return true
+	if parsed, err := neturl.Parse(raw); err == nil && (parsed.Scheme == "postgres" || parsed.Scheme == "postgresql") {
+		return parsed.Query().Has("pool_max_conns")
 	}
-	// A keyword/value DSN (host=... pool_max_conns=5) has no query string
-	// for net/url to see.
-	return strings.Contains(raw, "pool_max_conns")
+	// A keyword/value DSN (host=... pool_max_conns=5) has no URL scheme.
+	for _, field := range strings.Fields(raw) {
+		key, _, ok := strings.Cut(field, "=")
+		if ok && key == "pool_max_conns" {
+			return true
+		}
+	}
+	return false
 }

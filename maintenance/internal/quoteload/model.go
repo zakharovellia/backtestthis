@@ -58,6 +58,18 @@ type Candle struct {
 	Volume float64
 }
 
+// validCandle reports whether a parsed bar has a post-epoch timestamp,
+// positive prices, non-negative volume, and consistent OHLC bounds.
+func validCandle(c Candle) bool {
+	if !c.Time.After(time.Unix(0, 0)) {
+		return false
+	}
+	if c.Open <= 0 || c.High <= 0 || c.Low <= 0 || c.Close <= 0 || c.Volume < 0 {
+		return false
+	}
+	return c.High >= max(c.Open, c.Close, c.Low) && c.Low <= min(c.Open, c.Close, c.High)
+}
+
 // Instrument is the catalog identity of one instrument: the symbols row plus
 // the provider mapping that names it at the exchange.
 type Instrument struct {

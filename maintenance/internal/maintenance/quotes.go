@@ -61,7 +61,7 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 	instruments, err := h.loader.Instruments(ctx, params)
 	if err != nil {
 		if report.Cancelled() {
-			return nil, context.Canceled
+			return nil, stopReason(ctx)
 		}
 		return nil, fmt.Errorf("инструменты %s: %w", h.loader.Provider(), err)
 	}
@@ -84,26 +84,26 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 		state.symbol = instruments[0]
 	}
 	if !state.publish() {
-		return nil, context.Canceled
+		return nil, stopReason(ctx)
 	}
 
 	for index := state.processed; index < len(instruments); index++ {
 		if report.Cancelled() {
-			return nil, context.Canceled
+			return nil, stopReason(ctx)
 		}
 		state.symbol = instruments[index]
 		next, err := h.loader.Load(ctx, state.symbol, params, state.bars, state)
 		switch {
 		case err == nil:
 		case errors.Is(err, context.Canceled), errors.Is(err, quoteload.ErrCancelled):
-			return nil, context.Canceled
+			return nil, stopReason(ctx)
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, quoteload.ErrNotConfigured):
 			return nil, fmt.Errorf("%s: %w", state.symbol, err)
 		default:
 			state.fail(state.symbol, err)
 			state.advance(index)
 			if !state.publish() {
-				return nil, context.Canceled
+				return nil, stopReason(ctx)
 			}
 			continue
 		}
@@ -111,13 +111,13 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 			state.bars = next
 			state.message = "продолжение загрузки " + state.symbol + " в следующем прогоне"
 			if !state.publish() {
-				return nil, context.Canceled
+				return nil, stopReason(ctx)
 			}
 			return state.result(), nil
 		}
 		state.advance(index)
 		if !state.publish() {
-			return nil, context.Canceled
+			return nil, stopReason(ctx)
 		}
 	}
 
@@ -143,6 +143,16 @@ func (s *quoteRun) Report(candles int, _ string, cursor *quoteload.Cursor) bool 
 
 // Cancelled reports whether the run must stop.
 func (s *quoteRun) Cancelled() bool { return s.report.Cancelled() }
+
+// stopReason returns the context error when the run context ended (preserving
+// DeadlineExceeded on a true timeout), and context.Canceled when the stop came
+// from a lost lease or an admin cancellation.
+func stopReason(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.Canceled
+}
 
 // quoteRun is the handler's live state of one run. The counters are
 // per-run: they describe what this attempt has done, not what the job has

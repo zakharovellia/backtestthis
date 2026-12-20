@@ -212,7 +212,7 @@ func bybitCandle(row []string) (Candle, bool) {
 		return Candle{}, false
 	}
 	start, err := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
-	if err != nil {
+	if err != nil || start <= 0 {
 		return Candle{}, false
 	}
 	values := make([]float64, 0, 5)
@@ -223,15 +223,16 @@ func bybitCandle(row []string) (Candle, bool) {
 		}
 		values = append(values, value)
 	}
-	if values[0] <= 0 || values[1] <= 0 || values[2] <= 0 || values[3] <= 0 || values[4] < 0 {
-		return Candle{}, false
-	}
-	return Candle{
+	candle := Candle{
 		Time:   time.UnixMilli(start).UTC(),
 		Open:   values[0],
 		High:   values[1],
 		Low:    values[2],
 		Close:  values[3],
 		Volume: values[4],
-	}, true
+	}
+	if !validCandle(candle) {
+		return Candle{}, false
+	}
+	return candle, true
 }

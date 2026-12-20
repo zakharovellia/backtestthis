@@ -404,3 +404,74 @@ func TestPgInsertRunSeedsEmptyCheckpointAfterCancelled(t *testing.T) {
 	}
 	assertJSONEqual(t, "checkpoint after only a cancelled run", next.Checkpoint, json.RawMessage(`{}`))
 }
+
+func TestPgInsertRunResetsPoisonCheckpointAfterExhaustionOrPanic(t *testing.T) {
+	store, pool := newPgStore(t)
+	ctx := context.Background()
+	for _, code := range []string{"attempts_exhausted", "handler_panic"} {
+		job, err := store.InsertJob(ctx, intervalJob("poison-"+code))
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlier, err := store.InsertRun(ctx, scheduler.Run{
+			JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule, Attempt: 1,
+			Checkpoint: json.RawMessage(`{"symbol":"POISON"}`),
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE job_runs SET status = 'success', finished_at = now() WHERE id = $1`, earlier.ID); err != nil {
+			t.Fatal(err)
+		}
+		poisoned, err := store.InsertRun(ctx, scheduler.Run{
+			JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule, Attempt: 3,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE job_runs SET status = 'error', finished_at = now(),
+				error_details = jsonb_build_object('code', $2::text)
+			WHERE id = $1`, poisoned.ID, code); err != nil {
+			t.Fatal(err)
+		}
+
+		next, err := store.InsertRun(ctx, scheduler.Run{
+			JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerSchedule, Attempt: 1,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertJSONEqual(t, "checkpoint after "+code, next.Checkpoint, json.RawMessage(`{}`))
+	}
+}
+
+func TestPgDeleteJobClearsActiveRunLease(t *testing.T) {
+	store, _ := newPgStore(t)
+	ctx := context.Background()
+	job, err := store.InsertJob(ctx, intervalJob("delete-clears-lease"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.InsertRun(ctx, scheduler.Run{
+		JobID: job.ID, Status: scheduler.RunPending, Trigger: scheduler.TriggerManual, Attempt: 1,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimNextRun(ctx, "worker-1", time.Minute, nil); err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	if err := store.DeleteJob(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != scheduler.RunCancelled || cancelled.LeaseUntil != nil {
+		t.Errorf("deleted job run status=%q lease_until=%v, want cancelled with nil lease",
+			cancelled.Status, cancelled.LeaseUntil)
+	}
+}

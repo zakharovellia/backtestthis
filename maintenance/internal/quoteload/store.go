@@ -100,9 +100,18 @@ func (s *PgStore) Instrument(ctx context.Context, provider, symbol string) (Inst
 		`SELECT s.id, s.exchange_code, s.symbol, s.type, m.external_symbol, m.external_market
 		FROM symbols s
 		JOIN symbol_provider_mappings m ON m.symbol_id = s.id
-		WHERE m.provider_code = $1 AND m.is_active AND m.symbol_id = s.id
-			AND (s.symbol = $2 OR m.external_symbol = $2)
-		ORDER BY (m.external_symbol = $2) DESC, (s.symbol = $2) DESC, m.valid_from DESC, m.id DESC
+		WHERE m.provider_code = $1 AND m.is_active
+			AND (
+				(m.external_market IS NOT NULL AND upper(m.external_symbol || '@' || m.external_market) = upper($2))
+				OR s.symbol = $2
+				OR m.external_symbol = $2
+			)
+		ORDER BY
+			(m.external_market IS NOT NULL AND upper(m.external_symbol || '@' || m.external_market) = upper($2)) DESC,
+			(m.external_symbol = $2) DESC,
+			(s.symbol = $2) DESC,
+			m.valid_from DESC,
+			m.id DESC
 		LIMIT 1`, provider, symbol).
 		Scan(&instrument.ID, &instrument.Exchange, &instrument.Symbol, &kind,
 			&instrument.ExternalSymbol, &market)

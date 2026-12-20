@@ -851,3 +851,133 @@ func TestHyperliquidResolveFindsTheCoinCaseInsensitively(t *testing.T) {
 		t.Errorf("meta calls %d, want the first fetch and the miss refresh", metas.Load())
 	}
 }
+
+func TestFinamPicksUpUpdatedSecretWithoutRestart(t *testing.T) {
+	var currentSecret atomic.Value
+	currentSecret.Store("typo-token")
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body["secret"] {
+			case "good-token":
+				_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-good"})
+			case "rotated-token":
+				_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-rotated"})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"code":16,"message":"bad secret"}`))
+			}
+		case "/v1/instruments/SBER@MISX/bars":
+			if r.Header.Get("Authorization") != "Bearer jwt-good" &&
+				r.Header.Get("Authorization") != "Bearer jwt-rotated" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if currentSecret.Load().(string) == "rotated-token" &&
+				r.Header.Get("Authorization") == "Bearer jwt-good" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"symbol": "SBER@MISX", "bars": []any{}})
+		}
+	})
+	creds := dynamicCredentials{url: server.URL, secret: func() string { return currentSecret.Load().(string) }}
+	client := quoteload.NewFinam(creds, server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 2, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
+	req := quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
+	}
+
+	if _, err := client.Candles(t.Context(), req); !errors.Is(err, quoteload.ErrNotConfigured) {
+		t.Fatalf("error %v, want bad token reported as ErrNotConfigured", err)
+	}
+
+	currentSecret.Store("good-token")
+	if _, err := client.Candles(t.Context(), req); err != nil {
+		t.Fatalf("after fixing token in store: %v", err)
+	}
+
+	currentSecret.Store("rotated-token")
+	if _, err := client.Candles(t.Context(), req); err != nil {
+		t.Fatalf("after rotating token mid-process: %v", err)
+	}
+}
+
+type dynamicCredentials struct {
+	url    string
+	secret func() string
+}
+
+func (d dynamicCredentials) Endpoint(_ context.Context, _, _ string) (string, bool, error) {
+	return d.url, true, nil
+}
+
+func (d dynamicCredentials) ServiceSecret(_ context.Context, _, _ string) (string, bool, error) {
+	return d.secret(), true, nil
+}
+
+func TestCandleParsersDropEpochTimestampsAndInvertedBars(t *testing.T) {
+	bybitSrv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"symbol": "BTCUSDT",
+				"list": [][]string{
+					{"0", "10", "11", "9", "10.5", "1", "10"},
+					{"-60000", "10", "11", "9", "10.5", "1", "10"},
+					{"1797000000000", "10", "8", "9", "10.5", "1", "10"},
+					{"1797000060000", "10", "11", "9", "10.5", "1", "10"},
+				},
+			},
+		})
+	})
+	bybit := quoteload.NewBybit(credsFor("bybit", bybitSrv.URL, ""), bybitSrv.Client())
+	candles, err := bybit.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Hour), To: clockAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candles) != 1 || !candles[0].Time.Equal(time.UnixMilli(1797000060000).UTC()) {
+		t.Fatalf("bybit candles %+v, want only the valid bar kept", candles)
+	}
+
+	hlSrv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"t": 0, "o": "10", "h": "11", "l": "9", "c": "10.5", "v": "1"},
+			{"t": 1797000000000, "o": "12", "h": "11", "l": "9", "c": "10.5", "v": "1"},
+			{"t": 1797000060000, "o": "10", "h": "11", "l": "9", "c": "10.5", "v": "1"},
+		})
+	})
+	hl := quoteload.NewHyperliquid(credsFor("hyperliquid", hlSrv.URL, ""), hlSrv.Client())
+	candles, err = hl.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTC"},
+		Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Hour), To: clockAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candles) != 1 || !candles[0].Time.Equal(time.UnixMilli(1797000060000).UTC()) {
+		t.Fatalf("hyperliquid candles %+v, want only the valid bar kept", candles)
+	}
+}
+
+func TestOversizedResponseIsRefusedExplicitly(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		chunk := strings.Repeat("a", 64<<10)
+		for written := 0; written <= 32<<20; written += len(chunk) {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+		}
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	_, err := client.Instruments(t.Context())
+	if !errors.Is(err, quoteload.ErrRefused) || !strings.Contains(err.Error(), "превышает лимит") {
+		t.Fatalf("error %v, want explicit oversized-response refusal", err)
+	}
+}

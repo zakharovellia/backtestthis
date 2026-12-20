@@ -282,3 +282,26 @@ func TestPgStoreServiceSecretOpensTheSealedToken(t *testing.T) {
 		t.Errorf("secret %q, want the decrypted token", secret)
 	}
 }
+
+func TestPgStoreInstrumentMatchesFinamTickerWithMIC(t *testing.T) {
+	store, _ := newPgStore(t)
+	ctx := t.Context()
+	if _, err := store.EnsureInstruments(ctx, "finam", []quoteload.Instrument{
+		{Exchange: "MOEX", Symbol: "SBER", ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+		{Exchange: "MOEX", Symbol: "SBERF", ExternalSymbol: "SBERF", ExternalMarket: "RTSX"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for query, wantMarket := range map[string]string{
+		"SBER@MISX":  "MISX",
+		"SBERF@RTSX": "RTSX",
+	} {
+		got, ok, err := store.Instrument(ctx, "finam", query)
+		if err != nil || !ok {
+			t.Fatalf("Instrument(%q): ok=%v err=%v", query, ok, err)
+		}
+		if got.ExternalMarket != wantMarket {
+			t.Errorf("Instrument(%q) market %q, want %q", query, got.ExternalMarket, wantMarket)
+		}
+	}
+}

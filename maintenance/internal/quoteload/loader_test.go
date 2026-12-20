@@ -606,6 +606,63 @@ func TestLoaderUnboundedWalkStillStopsOnTheSecondEmptyPage(t *testing.T) {
 	}
 }
 
+func TestLoaderInterruptedHeadWalkLeavesNoInteriorHole(t *testing.T) {
+	source := windowSource("test", bybitSpec, now.Add(-30*24*time.Hour))
+	loader, store := newTestLoader(source)
+	id := mustEnsure(t, store, "test", "AAA")
+
+	seed(store, id, now.Add(-10*24*time.Hour), now.Add(-5*24*time.Hour))
+	cursor, err := loader.Load(t.Context(), "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 10},
+		nil, &fakeReporter{stopAfter: 2})
+	if !errors.Is(err, quoteload.ErrCancelled) || cursor == nil {
+		t.Fatalf("interrupted head load: %v %+v", err, cursor)
+	}
+
+	if _, err := loader.Load(t.Context(), "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 10},
+		cursor, &fakeReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	held := map[time.Time]bool{}
+	for _, candle := range store.stored(id, quoteload.Minute) {
+		held[candle.Time] = true
+	}
+	for at := now.Add(-10 * 24 * time.Hour); !at.After(now.Add(-time.Minute)); at = at.Add(time.Minute) {
+		if !held[at] {
+			t.Fatalf("interior hole left at %s after resuming an interrupted head walk", at)
+		}
+	}
+}
+
+func TestLoaderStalledPageNearDeadlineStopsWithAResumeCursor(t *testing.T) {
+	source := windowSource("test", bybitSpec, now.Add(-30*24*time.Hour))
+	inner := source.candles
+	calls := 0
+	source.candles = func(ctx context.Context, req quoteload.CandlesRequest) ([]quoteload.Candle, error) {
+		calls++
+		if calls == 2 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return inner(ctx, req)
+	}
+	store := newFakeStore()
+	loader := quoteload.NewLoader(source, store).WithClock(fakeClock(now)).WithBudget(20 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second+80*time.Millisecond)
+	defer cancel()
+	cursor, err := loader.Load(ctx, "AAA",
+		scheduler.QuoteParams{DepthMode: scheduler.DepthDays, DepthDays: 3},
+		nil, &fakeReporter{})
+	if err != nil {
+		t.Fatalf("error %v, want a clean budget stop before the run deadline", err)
+	}
+	if cursor == nil || cursor.Timeframe != quoteload.Minute {
+		t.Fatalf("cursor %+v, want a resumable minute cursor", cursor)
+	}
+}
+
 // mustEnsure writes one instrument into the fake catalog and returns its id.
 func mustEnsure(t *testing.T, store *fakeStore, provider, symbol string) [16]byte {
 	t.Helper()
