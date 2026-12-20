@@ -71,6 +71,7 @@ type decimal struct {
 }
 
 func (d *decimal) UnmarshalJSON(data []byte) error {
+	*d = decimal{}
 	raw := bytes.TrimSpace(data)
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil

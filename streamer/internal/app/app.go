@@ -19,67 +19,137 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/watch"
 )
 
-// Options — зависимости приложения.
+const (
+	// DefaultReload — период перечитывания календаря бирж и маршрутов.
+	DefaultReload = 5 * time.Minute
+
+	defaultPoll         = 2 * time.Second
+	defaultFillRetryMin = time.Second
+	defaultFillRetryMax = 30 * time.Second
+	writeTimeout        = 5 * time.Second
+)
+
+// Options — зависимости приложения. Нулевые Poll, Reload, FillRetryMin,
+// FillRetryMax, Dialer и Adapters заменяются штатными значениями.
 type Options struct {
-	Pool        *pgxpool.Pool
-	Redis       *redis.Client
-	Secrets     *vault.Vault
-	Pipeline    *pipeline.Pipeline
-	Log         *slog.Logger
-	Poll        time.Duration
-	WatchTTL    time.Duration
-	GapLookback time.Duration
+	Pool         *pgxpool.Pool
+	Redis        *redis.Client
+	Secrets      *vault.Vault
+	Pipeline     pipeline.Writer
+	Log          *slog.Logger
+	Poll         time.Duration
+	WatchTTL     time.Duration
+	GapLookback  time.Duration
+	Reload       time.Duration
+	FillRetryMin time.Duration
+	FillRetryMax time.Duration
+	Adapters     map[string]provider.Adapter
+	Dialer       provider.Dialer
 }
 
 // App раз в Poll перечитывает открытые графики и приводит набор потоков
 // котировок к желаемому: новым инструментам открывает соединение, исчезнувшим
-// закрывает, сессионные биржи слушает только в торговые часы.
+// закрывает, сессионные биржи слушает только в торговые часы. Раз в Reload
+// перечитывает календарь и маршруты.
 type App struct {
 	options  Options
 	calendar *calendar.Calendar
 	routes   []providers.QuoteRoute
+	warned   map[string]bool
 	streams  map[string]*running
 }
 
+// running — поток инструмента: подписка, адаптер, догон истории и сокет.
 type running struct {
-	sub          providers.Subscription
-	adapter      provider.Adapter
-	backfilled   bool
-	streamCancel context.CancelFunc
+	sub     providers.Subscription
+	adapter provider.Adapter
+
+	wake       chan struct{}
+	fillCancel context.CancelFunc
+	fillDone   chan struct{}
+
+	socketCancel context.CancelFunc
+	socketDone   chan struct{}
 }
 
-func (r *running) stopStream() {
-	if r.streamCancel != nil {
-		r.streamCancel()
-		r.streamCancel = nil
+// notifyFill будит догон истории, не блокируя вызывающего.
+func (r *running) notifyFill() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
 	}
 }
 
-// New собирает приложение.
+// stopSocket закрывает сокет и ждёт его горутину; Run рвёт соединение сразу по
+// отмене контекста, поэтому ожидание короткое.
+func (r *running) stopSocket() {
+	if r.socketCancel == nil {
+		return
+	}
+	r.socketCancel()
+	<-r.socketDone
+	r.socketCancel = nil
+	r.socketDone = nil
+}
+
+// stop гасит и сокет, и догон, гарантируя отсутствие перекрывающихся писателей
+// Redis по символу.
+func (r *running) stop() {
+	r.stopSocket()
+	if r.fillCancel == nil {
+		return
+	}
+	r.fillCancel()
+	<-r.fillDone
+	r.fillCancel = nil
+	r.fillDone = nil
+}
+
+// New собирает приложение. Адаптеры создаются один раз на процесс, поэтому все
+// символы Finam делят один кэш JWT-сессии.
 func New(options Options) *App {
 	if options.Log == nil {
 		options.Log = slog.Default()
 	}
-	return &App{options: options, streams: map[string]*running{}}
+	if options.Poll <= 0 {
+		options.Poll = defaultPoll
+	}
+	if options.Reload <= 0 {
+		options.Reload = DefaultReload
+	}
+	if options.FillRetryMin <= 0 {
+		options.FillRetryMin = defaultFillRetryMin
+	}
+	if options.FillRetryMax <= 0 {
+		options.FillRetryMax = defaultFillRetryMax
+	}
+	if options.Dialer == nil {
+		options.Dialer = provider.DefaultDialer()
+	}
+	if options.Adapters == nil {
+		client := provider.NewHTTPClient()
+		options.Adapters = map[string]provider.Adapter{
+			"bybit":       provider.NewBybit(client),
+			"hyperliquid": provider.NewHyperliquid(client),
+			"finam":       provider.NewFinam(client),
+		}
+	}
+	return &App{
+		options: options,
+		warned:  map[string]bool{},
+		streams: map[string]*running{},
+	}
 }
 
 // Run работает до отмены контекста.
 func (a *App) Run(ctx context.Context) error {
-	tradingCalendar, err := calendar.Load(ctx, a.options.Pool)
-	if err != nil {
+	if err := a.reload(ctx); err != nil {
 		return err
 	}
-	a.calendar = tradingCalendar
-
-	routes, err := providers.LoadQuotes(ctx, a.options.Pool, a.options.Secrets)
-	if err != nil {
-		return err
-	}
-	a.routes = routes
-	a.options.Log.Info("настройки загружены", "routes", len(routes))
-
-	ticker := time.NewTicker(a.options.Poll)
-	defer ticker.Stop()
+	poll := time.NewTicker(a.options.Poll)
+	defer poll.Stop()
+	reload := time.NewTicker(a.options.Reload)
+	defer reload.Stop()
 	for {
 		if err := a.refresh(ctx); err != nil && ctx.Err() == nil {
 			a.options.Log.Warn("обновление подписок не удалось", "error", err)
@@ -88,9 +158,30 @@ func (a *App) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			a.stopAll()
 			return nil
-		case <-ticker.C:
+		case <-poll.C:
+		case <-reload.C:
+			if err := a.reload(ctx); err != nil && ctx.Err() == nil {
+				a.options.Log.Warn("перезагрузка настроек не удалась", "error", err)
+			}
 		}
 	}
+}
+
+// reload перечитывает календарь и маршруты. Ошибка оставляет прежние данные
+// нетронутыми, кроме старта: первый вызов обязан их загрузить.
+func (a *App) reload(ctx context.Context) error {
+	tradingCalendar, err := calendar.Load(ctx, a.options.Pool)
+	if err != nil {
+		return err
+	}
+	routes, err := providers.LoadQuotes(ctx, a.options.Pool, a.options.Secrets)
+	if err != nil {
+		return err
+	}
+	a.calendar = tradingCalendar
+	a.routes = routes
+	a.options.Log.Info("настройки загружены", "routes", len(routes))
+	return nil
 }
 
 // refresh приводит набор потоков к активным подпискам.
@@ -103,151 +194,176 @@ func (a *App) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	desired := make(map[string]providers.Subscription, len(subscriptions))
-	for _, sub := range subscriptions {
-		desired[sub.Symbol] = sub
+	for _, code := range unsupportedOnce(a.warned, subscriptions, a.supported) {
+		a.options.Log.Warn("провайдер не поддерживается", "provider", code)
 	}
-
-	for symbol, current := range a.streams {
-		if _, ok := desired[symbol]; ok {
-			continue
+	supported := make([]providers.Subscription, 0, len(subscriptions))
+	for _, sub := range subscriptions {
+		if a.supported(sub.Provider) {
+			supported = append(supported, sub)
 		}
-		current.stopStream()
-		delete(a.streams, symbol)
-		a.options.Log.Info("подписка закрыта", "symbol", symbol)
 	}
 	now := time.Now()
-	for symbol, sub := range desired {
-		current, ok := a.streams[symbol]
-		if ok && !sameSubscription(current.sub, sub) {
-			current.stopStream()
-			ok = false
-		}
-		if !ok {
-			adapter, supported := adapterFor(sub.Provider)
-			if !supported {
-				a.options.Log.Warn("провайдер не поддерживается", "provider", sub.Provider, "symbol", symbol)
-				continue
-			}
-			current = &running{sub: sub, adapter: adapter}
-			a.streams[symbol] = current
-		}
-		if !current.backfilled {
-			current.backfilled = true
-			go a.backfill(ctx, current.adapter, sub)
-		}
-		a.syncStream(ctx, symbol, current, now)
+	open := func(exchange string) bool { return a.calendar.Open(exchange, now) }
+	for _, act := range reconcileStep(a.streams, supported, open) {
+		a.apply(ctx, act)
 	}
 	return nil
 }
 
-// syncStream держит поток инструмента в соответствии с календарём биржи.
-func (a *App) syncStream(ctx context.Context, symbol string, current *running, now time.Time) {
-	open := a.calendar.Open(current.sub.Exchange, now)
-	switch {
-	case open && current.streamCancel == nil:
+// supported — есть ли адаптер провайдера.
+func (a *App) supported(providerCode string) bool {
+	_, ok := a.options.Adapters[providerCode]
+	return ok
+}
+
+// apply выполняет одно решение сверки.
+func (a *App) apply(ctx context.Context, act action) {
+	switch act.kind {
+	case actStopStream:
+		current, ok := a.streams[act.symbol]
+		if !ok {
+			return
+		}
+		current.stop()
+		delete(a.streams, act.symbol)
+		a.options.Log.Info("подписка закрыта", "symbol", act.symbol)
+	case actStartStream:
+		current := &running{
+			sub:     act.sub,
+			adapter: a.options.Adapters[act.sub.Provider],
+			wake:    make(chan struct{}, 1),
+		}
+		current.wake <- struct{}{}
+		fillCtx, fillCancel := context.WithCancel(ctx)
+		current.fillCancel = fillCancel
+		current.fillDone = make(chan struct{})
+		a.streams[act.symbol] = current
+		go func() {
+			defer close(current.fillDone)
+			a.fillLoop(fillCtx, current.adapter, current.sub, current.wake)
+		}()
+		a.options.Log.Info("подписка открыта", "symbol", act.symbol, "provider", act.sub.Provider)
+	case actOpenSocket:
+		current, ok := a.streams[act.symbol]
+		if !ok {
+			return
+		}
 		streamCtx, cancel := context.WithCancel(ctx)
-		current.streamCancel = cancel
+		current.socketCancel = cancel
+		current.socketDone = make(chan struct{})
 		stream := provider.NewStream(provider.StreamConfig{
 			Adapter: current.adapter,
 			Sub:     current.sub,
-			Handler: a.handler(symbol),
-			Dialer:  provider.DefaultDialer(),
-			Log:     a.options.Log.With("provider", current.sub.Provider, "symbol", symbol),
+			Handler: a.handler(act.symbol),
+			OnOpen:  current.notifyFill,
+			Dialer:  a.options.Dialer,
+			Log:     a.options.Log.With("provider", current.sub.Provider, "symbol", act.symbol),
 		})
-		go stream.Run(streamCtx)
-		a.options.Log.Info("подписка открыта",
-			"symbol", symbol, "provider", current.sub.Provider, "external", current.sub.ExternalSymbol)
-	case !open && current.streamCancel != nil:
-		current.stopStream()
+		go func() {
+			defer close(current.socketDone)
+			stream.Run(streamCtx)
+		}()
+		a.options.Log.Info("поток открыт",
+			"symbol", act.symbol, "provider", current.sub.Provider, "external", current.sub.ExternalSymbol)
+	case actCloseSocket:
+		current, ok := a.streams[act.symbol]
+		if !ok {
+			return
+		}
+		current.stopSocket()
 		a.options.Log.Info("сессия биржи закрыта, поток остановлен",
-			"symbol", symbol, "exchange", current.sub.Exchange)
+			"symbol", act.symbol, "exchange", current.sub.Exchange)
 	}
 }
 
+// stopAll гасит все потоки, дожидаясь их горутин до возврата из Run.
 func (a *App) stopAll() {
 	for symbol, current := range a.streams {
-		current.stopStream()
+		current.stop()
 		delete(a.streams, symbol)
 	}
 }
 
-// handler пишет минуты инструмента в Redis.
+// handler пишет минуты инструмента в Redis, ограничивая запись контекстом
+// потока: остановка потока отменяет незавершённую запись.
 func (a *App) handler(symbol string) provider.Handler {
-	return func(_ context.Context, tick model.Tick) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return func(ctx context.Context, tick model.Tick) {
+		writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 		defer cancel()
-		if err := a.options.Pipeline.Push(ctx, symbol, tick); err != nil {
+		if err := a.options.Pipeline.Push(writeCtx, symbol, tick); err != nil {
 			a.options.Log.Warn("запись минуты не удалась", "error", err)
 		}
 	}
 }
 
-func sameSubscription(current, next providers.Subscription) bool {
-	return current.Provider == next.Provider &&
-		current.ExternalSymbol == next.ExternalSymbol &&
-		current.ExternalMarket == next.ExternalMarket &&
-		current.Route.Endpoint == next.Route.Endpoint &&
-		current.Route.HistoryURL == next.Route.HistoryURL
+// fillLoop ждёт сигнала и догоняет пропуск, повторяя неудачу с нарастающей
+// паузой до успеха или отмены контекста.
+func (a *App) fillLoop(ctx context.Context, adapter provider.Adapter, sub providers.Subscription, wake <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		}
+		backoff := a.options.FillRetryMin
+		for {
+			err := a.fill(ctx, adapter, sub)
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			a.options.Log.Warn("догон не удался", "symbol", sub.Symbol, "error", err, "retry", backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, a.options.FillRetryMax)
+		}
+	}
 }
 
-// backfill закрывает пропуск между последней известной минутой инструмента и
+// fill закрывает пропуск между последней известной минутой инструмента и
 // текущей: читает историю провайдера и кладёт минуты в окно live:bars.
-func (a *App) backfill(ctx context.Context, adapter provider.Adapter, sub providers.Subscription) {
-	from, err := a.gapStart(ctx, sub)
+func (a *App) fill(ctx context.Context, adapter provider.Adapter, sub providers.Subscription) error {
+	from, to, err := a.gapBounds(ctx, sub)
 	if err != nil {
-		a.options.Log.Warn("догон: не удалось найти начало пропуска", "symbol", sub.Symbol, "error", err)
-		return
+		return err
 	}
-	to := model.MinuteStart(time.Now())
 	if !from.Before(to) {
-		return
+		return nil
 	}
 	bars, err := adapter.History(ctx, sub, from, to)
 	if err != nil {
-		a.options.Log.Warn("догон не удался", "symbol", sub.Symbol, "error", err)
-		return
+		return err
 	}
 	for _, bar := range bars {
 		if err := a.options.Pipeline.Append(ctx, sub.Symbol, bar); err != nil {
-			a.options.Log.Warn("догон: запись не удалась", "symbol", sub.Symbol, "error", err)
-			return
+			return err
 		}
 	}
 	if len(bars) > 0 {
 		a.options.Log.Info("пропуск закрыт", "symbol", sub.Symbol, "bars", len(bars), "from", from, "to", to)
 	}
+	return nil
 }
 
-// gapStart — первая недостающая минута: максимум последней минуты в quotes и
-// в окне live:bars плюс минута; без данных — горизонт GapLookback.
-func (a *App) gapStart(ctx context.Context, sub providers.Subscription) (time.Time, error) {
-	var latest time.Time
-	if last, ok, err := providers.LastQuoteMinute(ctx, a.options.Pool, sub.SymbolID); err != nil {
-		return time.Time{}, err
-	} else if ok && last.After(latest) {
-		latest = last
+// gapBounds читает последние минуты quotes и live:bars и выбирает границы
+// недостающего окна.
+func (a *App) gapBounds(ctx context.Context, sub providers.Subscription) (time.Time, time.Time, error) {
+	lastQuote, hasQuote, err := providers.LastQuoteMinute(ctx, a.options.Pool, sub.SymbolID)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
 	}
-	if last, ok, err := a.options.Pipeline.LastBar(ctx, sub.Symbol); err != nil {
-		return time.Time{}, err
-	} else if ok && last.After(latest) {
-		latest = last
+	lastBar, hasBar, err := a.options.Pipeline.LastBar(ctx, sub.Symbol)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
 	}
-	if latest.IsZero() {
-		return model.MinuteStart(time.Now().Add(-a.options.GapLookback)), nil
-	}
-	return latest.Add(time.Minute), nil
-}
-
-func adapterFor(providerCode string) (provider.Adapter, bool) {
-	switch providerCode {
-	case "hyperliquid":
-		return provider.NewHyperliquid(nil), true
-	case "bybit":
-		return provider.NewBybit(nil), true
-	case "finam":
-		return provider.NewFinam(nil), true
-	default:
-		return nil, false
-	}
+	from, to := gapRange(time.Now(), a.options.GapLookback, lastQuote, hasQuote, lastBar, hasBar)
+	return from, to, nil
 }
