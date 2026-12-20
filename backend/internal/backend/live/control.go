@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/runtimeclient"
@@ -68,12 +69,20 @@ type OrderResult struct {
 // ErrBrokerNotConfigured marks a fail-closed live order.
 var ErrBrokerNotConfigured = errors.New("адаптер брокера не подключён")
 
+// ControlAccounts refreshes the metrics the Risk Gate needs. Snapshots are
+// written only when a browser opens the dashboard, so the live loop asks the
+// account service directly instead of waiting for one.
+type ControlAccounts interface {
+	Summary(ctx context.Context, actor auth.Actor, id uuid.UUID) (account.Summary, error)
+}
+
 // ControlConfig wires the live control service.
 type ControlConfig struct {
 	Pool     *pgxpool.Pool
 	Redis    *redis.Client
 	Runtime  *runtimeclient.Client
 	Catalog  market.Store
+	Accounts ControlAccounts // optional: Risk Gate metrics without a dashboard
 	Telegram TelegramConfig
 	Broker   Broker
 	Tick     time.Duration
@@ -86,6 +95,8 @@ type ControlService struct {
 	redis    *redis.Client
 	runtime  *runtimeclient.Client
 	resolver market.SymbolResolver
+	accounts ControlAccounts
+	watches  *RedisLive
 	tg       TelegramConfig
 	broker   Broker
 	http     *http.Client
@@ -101,13 +112,20 @@ func NewControl(cfg ControlConfig) *ControlService {
 	if cfg.Telegram.APIBase == "" {
 		cfg.Telegram.APIBase = "https://api.telegram.org"
 	}
-	return &ControlService{
+	svc := &ControlService{
 		pool: cfg.Pool, redis: cfg.Redis, runtime: cfg.Runtime,
-		resolver: market.SymbolResolver{Store: cfg.Catalog},
+		// The active-only catalog view keeps a delisted instrument out of a
+		// new live strategy.
+		resolver: market.SymbolResolver{Store: activeCatalog{cfg.Catalog}},
+		accounts: cfg.Accounts,
 		tg:       cfg.Telegram, broker: cfg.Broker,
 		http: &http.Client{Timeout: 15 * time.Second},
 		tick: cfg.Tick, now: time.Now,
 	}
+	if cfg.Redis != nil {
+		svc.watches = NewRedis(cfg.Redis)
+	}
+	return svc
 }
 
 // WithBroker overrides the broker adapter, for tests or future integrations.
@@ -329,17 +347,31 @@ func (s *ControlService) card(ctx context.Context, id uuid.UUID) (liveCard, erro
 	return c, nil
 }
 
+// ownedRuntime loads the live strategy when the actor may control it and
+// answers ErrNotFound otherwise. An unowned row (user_id IS NULL) is nobody's
+// strategy: it used to pass the check and let any trader through, so it is
+// treated as missing, like a foreign one.
+func (s *ControlService) ownedRuntime(ctx context.Context, user auth.User, id uuid.UUID) error {
+	var owner *uuid.UUID
+	err := s.pool.QueryRow(ctx, `SELECT user_id FROM backtestthis.strategy_runtime WHERE id=$1`, id).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if owner == nil || (*owner != user.ID && user.Role != "admin") {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *ControlService) StopLive(ctx context.Context, actor auth.Actor, id uuid.UUID) (liveCard, error) {
 	user, err := requireTraderActor(actor)
 	if err != nil {
 		return liveCard{}, err
 	}
-	var owner *uuid.UUID
-	err = s.pool.QueryRow(ctx, `SELECT user_id FROM backtestthis.strategy_runtime WHERE id=$1`, id).Scan(&owner)
-	if errors.Is(err, pgx.ErrNoRows) || (owner != nil && *owner != user.ID && user.Role != "admin") {
-		return liveCard{}, ErrNotFound
-	}
-	if err != nil {
+	if err := s.ownedRuntime(ctx, user, id); err != nil {
 		return liveCard{}, err
 	}
 	_, err = s.pool.Exec(ctx, `UPDATE backtestthis.strategy_runtime SET status='stopped', paused=false, requires_manual=false, updated_at=now() WHERE id=$1`, id)
@@ -358,12 +390,7 @@ func (s *ControlService) UpdateMode(ctx context.Context, actor auth.Actor, id uu
 	if err != nil {
 		return liveCard{}, err
 	}
-	var owner *uuid.UUID
-	err = s.pool.QueryRow(ctx, `SELECT user_id FROM backtestthis.strategy_runtime WHERE id=$1`, id).Scan(&owner)
-	if errors.Is(err, pgx.ErrNoRows) || (owner != nil && *owner != user.ID && user.Role != "admin") {
-		return liveCard{}, ErrNotFound
-	}
-	if err != nil {
+	if err := s.ownedRuntime(ctx, user, id); err != nil {
 		return liveCard{}, err
 	}
 	_, err = s.pool.Exec(ctx, `UPDATE backtestthis.strategy_runtime SET execution_mode=$2, updated_at=now() WHERE id=$1`, id, normalized)
@@ -721,6 +748,11 @@ func (s *ControlService) executeSignal(ctx context.Context, sig *signalRecord) s
 			}
 		}
 	}
+	// A stop-level change is a position update, never an order: routing it
+	// through the order path used to open a second position for it.
+	if sig.Action == "modify_sl_tp" {
+		return s.modifyPosition(ctx, sig)
+	}
 	// Risk gate limits.
 	if maxPositions != nil && sig.Action == "enter" {
 		var open int
@@ -732,11 +764,7 @@ func (s *ControlService) executeSignal(ctx context.Context, sig *signalRecord) s
 			return s.rejectSignal(ctx, sig, fmt.Sprintf("Достигнут лимит открытых позиций (%d)", *maxPositions))
 		}
 	}
-	var equity *float64
-	var dayPnl *float64
-	_ = s.pool.QueryRow(ctx, `
-		SELECT equity::float8, day_pnl::float8 FROM backtestthis.account_snapshots
-		WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, *accountID).Scan(&equity, &dayPnl)
+	equity, dayPnl := s.riskMetrics(ctx, userID, *accountID)
 	if maxDailyLoss != nil && equity != nil && *equity > 0 && dayPnl != nil && *dayPnl < 0 {
 		lossPct := -(*dayPnl) / *equity * 100
 		if lossPct >= *maxDailyLoss {
@@ -846,6 +874,74 @@ func (s *ControlService) executeSignal(ctx context.Context, sig *signalRecord) s
 	return fmt.Sprintf("✅ Заявка исполнена: %s %s %.4f по %.4f", sig.Action, sig.Symbol, qty, fill)
 }
 
+// riskMetrics answers the equity and day PnL the Risk Gate limits read.
+// account_snapshots are written only when a browser opens the dashboard, so a
+// strategy with nobody watching got an empty (or hours old) snapshot and the
+// daily-loss gate could not trip. With an account reader wired the metrics
+// come from the account service, which refreshes them and stores a snapshot on
+// its own interval; the newest stored snapshot is the fallback.
+func (s *ControlService) riskMetrics(ctx context.Context, userID, accountID uuid.UUID) (*float64, *float64) {
+	if s.accounts != nil {
+		// The account summary is visible to its owner or to an admin, so the
+		// actor has to carry the runtime owner's role.
+		var role string
+		if err := s.pool.QueryRow(ctx,
+			`SELECT role FROM backtestthis.users WHERE id=$1`, userID).Scan(&role); err == nil {
+			actor := auth.Actor{Kind: auth.KindSession, User: &auth.User{ID: userID, Role: role}}
+			summary, err := s.accounts.Summary(ctx, actor, accountID)
+			if err != nil {
+				slog.Warn("live risk metrics refresh failed", "account_id", accountID, "error", err)
+			} else {
+				return summary.Equity, summary.DayPnl
+			}
+		}
+	}
+	var equity *float64
+	var dayPnl *float64
+	_ = s.pool.QueryRow(ctx, `
+		SELECT equity::float8, day_pnl::float8 FROM backtestthis.account_snapshots
+		WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, accountID).Scan(&equity, &dayPnl)
+	return equity, dayPnl
+}
+
+// modifyPosition applies a stop-level change to the open position. A stop move
+// is a position update, never an order: the order path used to book it as an
+// entry and open a second position for the same symbol.
+func (s *ControlService) modifyPosition(ctx context.Context, sig *signalRecord) string {
+	if sig.StopLoss == nil && sig.TakeProfit == nil {
+		return s.rejectSignal(ctx, sig, "Сигнал изменения не содержит новых стоп-уровней")
+	}
+	var positionID uuid.UUID
+	var stopLoss, takeProfit *float64
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, stop_loss::float8, take_profit::float8
+		FROM backtestthis.positions
+		WHERE strategy_id=$1 AND symbol=$2 AND status='open'
+		ORDER BY opened_at DESC LIMIT 1`, sig.RuntimeID, sig.Symbol).Scan(&positionID, &stopLoss, &takeProfit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s.rejectSignal(ctx, sig, "Нет открытой позиции для изменения стоп-уровней")
+	}
+	if err != nil {
+		return "❌ Ошибка чтения позиции: " + err.Error()
+	}
+	// A signal carries only the levels it changes; the other one stays as is.
+	newStopLoss, newTakeProfit := stopLoss, takeProfit
+	if sig.StopLoss != nil {
+		newStopLoss = sig.StopLoss
+	}
+	if sig.TakeProfit != nil {
+		newTakeProfit = sig.TakeProfit
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE backtestthis.positions SET stop_loss=$2, take_profit=$3 WHERE id=$1`,
+		positionID, newStopLoss, newTakeProfit); err != nil {
+		return "❌ Ошибка изменения позиции: " + err.Error()
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE backtestthis.live_signals SET status='executed', resolved_at=now() WHERE id=$1`, sig.ID)
+	s.journal(ctx, "event", &sig.RuntimeID, &sig.Symbol, fmt.Sprintf("Стоп-уровни %s %s изменены", sig.Side, sig.Symbol))
+	return fmt.Sprintf("✅ Стоп-уровни обновлены: %s", sig.Symbol)
+}
+
 func (s *ControlService) rejectSignal(ctx context.Context, sig *signalRecord, detail string) string {
 	_, _ = s.pool.Exec(ctx, `UPDATE backtestthis.live_signals SET status='rejected', error=$2, resolved_at=now() WHERE id=$1`, sig.ID, detail)
 	s.journal(ctx, "event", &sig.RuntimeID, &sig.Symbol, fmt.Sprintf("Сигнал %s %s отклонён Risk Gate: %s", sig.Action, sig.Symbol, detail))
@@ -890,16 +986,21 @@ func timeframeSecs(tf string) (int64, error) {
 	return 0, fmt.Errorf("неизвестный таймфрейм %s", tf)
 }
 
-// Tick expires stale confirmations and evaluates active strategies.
+// Tick expires stale confirmations, keeps the streamer feeding the symbols of
+// the active strategies, and evaluates every running strategy. One failing
+// runtime never stops the rest: the errors are collected and answered
+// together after the loop.
 func (s *ControlService) Tick(ctx context.Context) error {
 	s.expireSignals(ctx)
+	s.keepWatch(ctx)
 	rows, err := s.pool.Query(ctx, `
 		SELECT sr.id, sr.user_id, sr.name, sr.version_hash, sr.account_id, sr.execution_mode,
 		       sr.timeframe, sr.params, sr.instruments, sr.last_bar_at,
 		       sr.confirm_ttl_seconds, sr.max_slippage_pct, u.telegram_chat_id
 		FROM backtestthis.strategy_runtime sr
 		JOIN backtestthis.users u ON u.id = sr.user_id
-		WHERE sr.status = 'running' AND sr.paused = false AND sr.version_hash IS NOT NULL`)
+		WHERE sr.status = 'running' AND sr.paused = false AND sr.version_hash IS NOT NULL
+		ORDER BY sr.created_at, sr.id`)
 	if err != nil {
 		return err
 	}
@@ -932,13 +1033,65 @@ func (s *ControlService) Tick(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	var errs []error
 	for _, r := range list {
 		if err := s.tickRuntime(ctx, r.id, r.userID, r.name, r.versionHash, r.accountID, r.mode,
 			r.timeframe, r.params, r.instruments, r.lastBar, r.confirmTTL, r.telegramChatID); err != nil {
 			slog.Warn("live runtime tick failed", "runtime_id", r.id, "error", err)
+			errs = append(errs, fmt.Errorf("runtime %s: %w", r.id, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// keepWatch renews the streamer:watch marks of every active strategy. The
+// streamer keeps a symbol subscribed only while its mark is fresh, and the
+// marks of a browser stream are renewed by that stream itself; without this a
+// running strategy stopped receiving quotes as soon as nobody had the
+// dashboard open. A failed renewal is only a log line: the next tick retries.
+func (s *ControlService) keepWatch(ctx context.Context) {
+	if s.watches == nil {
+		return
+	}
+	symbols, err := s.activeSymbols(ctx)
+	if err != nil {
+		slog.Warn("live watch keepalive query failed", "error", err)
+		return
+	}
+	if len(symbols) == 0 {
+		return
+	}
+	at := s.now().Unix()
+	marks := make(map[string]int64, len(symbols))
+	for _, symbol := range symbols {
+		marks[symbol] = at
+	}
+	if err := s.watches.Watch(ctx, marks); err != nil {
+		logRedisFailure("streamer:watch keepalive", err)
+	}
+}
+
+// activeSymbols lists the symbols carried by the running and paused
+// strategies, deduplicated.
+func (s *ControlService) activeSymbols(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT item ->> 'symbol'
+		FROM backtestthis.strategy_runtime sr
+		CROSS JOIN LATERAL jsonb_array_elements(sr.instruments) item
+		WHERE sr.status IN ('running', 'paused') AND COALESCE(item ->> 'symbol', '') <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	symbols := []string{}
+	for rows.Next() {
+		var symbol string
+		if err := rows.Scan(&symbol); err != nil {
+			return nil, err
+		}
+		symbols = append(symbols, symbol)
+	}
+	return symbols, rows.Err()
 }
 
 func (s *ControlService) tickRuntime(
@@ -972,6 +1125,7 @@ func (s *ControlService) tickRuntime(
 	}
 	now := s.now().UTC()
 	changed := false
+	var errs []error
 	for _, inst := range instruments {
 		tf := defaultTF
 		if inst.Timeframe != nil && strings.TrimSpace(*inst.Timeframe) != "" {
@@ -1014,22 +1168,38 @@ func (s *ControlService) tickRuntime(
 			"now":          now.Format(time.RFC3339),
 		})
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
+			continue
 		}
 		var resp struct {
 			Bar struct {
-				Close float64 `json:"close"`
+				Datetime string  `json:"datetime"`
+				Close    float64 `json:"close"`
 			} `json:"bar"`
 			Actions []json.RawMessage `json:"actions"`
 		}
 		if err := json.Unmarshal(raw, &resp); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
+			continue
+		}
+		// The runtime answers with the last bar it has, not with the bar the
+		// wall clock expects: while the exchange is closed that bar stays the
+		// same for hours. Its own timestamp decides whether there is anything
+		// new, so a stale bar neither re-fires the same actions under a
+		// fabricated bar time nor moves the cursor past bars nobody traded.
+		barUnix, err := barTimeUnix(resp.Bar.Datetime)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
+			continue
+		}
+		if barUnix <= cursors[inst.Symbol] {
+			continue
 		}
 		for i, actionRaw := range resp.Actions {
-			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, lastClosed, i, actionRaw, resp.Bar.Close,
+			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, barUnix, i, actionRaw, resp.Bar.Close,
 				position, confirmTTL, telegramChatID)
 		}
-		cursors[inst.Symbol] = lastClosed
+		cursors[inst.Symbol] = barUnix
 		changed = true
 	}
 	if changed {
@@ -1040,7 +1210,18 @@ func (s *ControlService) tickRuntime(
 	}
 	_ = userID
 	_ = accountID
-	return nil
+	return errors.Join(errs...)
+}
+
+// barTimeUnix parses the runtime's bar datetime. An empty or broken datetime
+// is an error: without it the cursor would have to come from the wall clock,
+// which is exactly the stale-bar bug.
+func barTimeUnix(datetime string) (int64, error) {
+	parsed, err := time.Parse(time.RFC3339, datetime)
+	if err != nil {
+		return 0, fmt.Errorf("runtime вернул некорректное время бара %q", datetime)
+	}
+	return parsed.Unix(), nil
 }
 
 func (s *ControlService) handleAction(

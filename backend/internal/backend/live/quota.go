@@ -57,28 +57,31 @@ func (r *RedisLive) Watch(ctx context.Context, symbols map[string]int64) error {
 	return r.rdb.HSet(ctx, watchKey, fields).Err()
 }
 
+// claimSlotScript prunes the stale entries, reads the remaining count, and
+// claims one slot only while the user is under the limit. The three steps
+// live in one script because as separate commands they interleave: two
+// connections can both see room for one more slot and both claim it, so the
+// user ends up above the quota.
+var claimSlotScript = redis.NewScript(`
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then
+	return 0
+end
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+return 1
+`)
+
 // ClaimQuotaSlot prunes stale entries, answers the quota verdict, and
-// claims the slot with an expiry score. The prunes keep working after a
-// crashed stream: every claim sweeps what is older than now.
+// claims the slot with an expiry score, all in one atomic script. The
+// prunes keep working after a crashed stream: every claim sweeps what is
+// older than now.
 func (r *RedisLive) ClaimQuotaSlot(ctx context.Context, user string, now time.Time, ttl time.Duration, slot string, max int) (bool, error) {
-	key := quotaKeyPrefix + user
-	if err := r.rdb.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now.Unix(), 10)).Err(); err != nil {
-		return false, err
-	}
-	count, err := r.rdb.ZCard(ctx, key).Result()
+	claimed, err := claimSlotScript.Run(ctx, r.rdb, []string{quotaKeyPrefix + user},
+		now.Unix(), max, now.Add(ttl).Unix(), slot).Int()
 	if err != nil {
 		return false, err
 	}
-	if int(count) >= max {
-		return false, nil
-	}
-	if err := r.rdb.ZAdd(ctx, key, redis.Z{
-		Score:  float64(now.Add(ttl).Unix()),
-		Member: slot,
-	}).Err(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return claimed == 1, nil
 }
 
 // RefreshQuotaSlot renews one claimed slot's expiry score.
