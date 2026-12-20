@@ -1,6 +1,6 @@
 # Образ Rust runtime: один бинарник для ролей runtime-api и runtime-worker.
 # Контекст сборки — корень репозитория.
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ cmake pkg-config ca-certificates \
