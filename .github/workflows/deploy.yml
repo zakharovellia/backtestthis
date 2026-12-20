@@ -1,4 +1,4 @@
-name: Build and deploy
+name: Build images
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -43,9 +43,6 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Тег образа
-        id: tag
-        run: echo "value=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -53,47 +50,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}:${{ steps.tag.outputs.value }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}:${{ github.ref_name }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}:latest
           cache-from: type=gha,scope=${{ matrix.component.name }}
           cache-to: type=gha,scope=${{ matrix.component.name }},mode=max
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Тег образа
-        id: tag
-        run: echo "value=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - name: Деплой по SSH
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          TAG: ${{ steps.tag.outputs.value }}
-          SHA: ${{ github.sha }}
-        run: |
-          if [ -z "$DEPLOY_HOST" ]; then
-            echo "DEPLOY_HOST не задан, деплой пропущен. Нужны секреты DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY."
-            exit 0
-          fi
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
-          chmod 600 "$HOME/.ssh/id_ed25519"
-          ssh-keyscan -H "$DEPLOY_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
-          ssh "$DEPLOY_USER@$DEPLOY_HOST" bash -s <<REMOTE
-          set -e
-          cd /opt/backtestthis
-          git fetch --quiet origin main
-          git reset --hard $SHA
-          test -f .env || { echo "нет /opt/backtestthis/.env, заполни его по deploy/README.md"; exit 1; }
-          grep -Eq '^PROVIDER_SECRETS_KEY=[^[:space:]]+' .env || { echo "в /opt/backtestthis/.env не заполнен PROVIDER_SECRETS_KEY, см. deploy/README.md"; exit 1; }
-          ! grep -Eq '^PROVIDER_SECRETS_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=[[:space:]]*$' .env || { echo "в /opt/backtestthis/.env оставлен отладочный PROVIDER_SECRETS_KEY, см. deploy/README.md"; exit 1; }
-          grep -Eq '^POSTGRES_PASSWORD=[^[:space:]]+' .env || { echo "в /opt/backtestthis/.env не заполнен POSTGRES_PASSWORD, см. deploy/README.md"; exit 1; }
-          TAG=$TAG docker compose pull --quiet
-          TAG=$TAG docker compose up -d --remove-orphans
-          code=\$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://127.0.0.1:3000/api/AuthMe)
-          [ "\$code" = "401" ] || { echo "проверка живости не прошла: \$code"; exit 1; }
-          echo "развёрнут $TAG"
-          REMOTE

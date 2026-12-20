@@ -1,0 +1,12 @@
+[Unit]
+Description=Deploy latest release images of backtestthis and code418
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/backtestthis-release-sync.sh
+TimeoutStartSec=1200

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check GitHub release tags every minute and deploy new images
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Persistent=true
+Unit=backtestthis-release-sync.service
+
+[Install]
+WantedBy=timers.target
