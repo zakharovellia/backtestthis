@@ -12,7 +12,6 @@ func TestLastQuoteMinute(t *testing.T) {
 	env := setupTestEnv(t)
 	ctx := context.Background()
 
-	// SBER: последняя 1min в 09:59, но 1D в 23:00 — учитываться не должна.
 	last, ok, err := LastQuoteMinute(ctx, env.pool, uuid.MustParse(sberSymbolID))
 	if err != nil || !ok {
 		t.Fatalf("последняя минута SBER: %v, %v", ok, err)
@@ -21,7 +20,6 @@ func TestLastQuoteMinute(t *testing.T) {
 		t.Fatalf("последняя минута SBER: %s", last)
 	}
 
-	// BTCUSDT: другой symbol_id изолирован от SBER.
 	last, ok, err = LastQuoteMinute(ctx, env.pool, uuid.MustParse(btcSymbolID))
 	if err != nil || !ok {
 		t.Fatalf("последняя минута BTCUSDT: %v, %v", ok, err)

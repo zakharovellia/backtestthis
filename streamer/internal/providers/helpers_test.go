@@ -22,7 +22,6 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
-// Идентификаторы фикстур совпадают с testDataSQL через Sprintf.
 const (
 	sberSymbolID = "aaaaaaaa-0000-0000-0000-000000000001"
 	btcSymbolID  = "aaaaaaaa-0000-0000-0000-000000000002"
@@ -31,10 +30,6 @@ const (
 	dualSymbolID = "aaaaaaaa-0000-0000-0000-000000000005"
 )
 
-// testDataSQL дополняет стартовые данные sql/backend/*.sql строками, на
-// которых проверяются границы боевой схемы: выключенный провайдер, приоритет
-// больше int16, NULL-протокол, HTTP-адрес в ws-канале, равные приоритеты и
-// несколько активных маппингов одного символа.
 var testDataSQL = fmt.Sprintf(`
 INSERT INTO exchanges (code, timezone, is_24_7) VALUES
     ('QUOTEOFF', 'UTC', true),
@@ -108,8 +103,6 @@ type testEnv struct {
 	vault *vault.Vault
 }
 
-// testDatabaseURL читает TEST_DATABASE_URL, затем BT_TEST_DATABASE_URL и
-// пропускает тест, если не задан ни один.
 func testDatabaseURL(t *testing.T) string {
 	t.Helper()
 	if url := os.Getenv("TEST_DATABASE_URL"); url != "" {
@@ -122,8 +115,6 @@ func testDatabaseURL(t *testing.T) string {
 	return ""
 }
 
-// setupTestEnv поднимает временную схему streamer_test_<rand>, накатывает в неё
-// боевые миграции sql/backend/*.sql и добавляет фикстуры.
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	databaseURL := testDatabaseURL(t)
@@ -157,8 +148,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// settings содержит нестроковые значения: пакет не читает их и не должен
-	// падать на разборе.
 	if _, err := admin.Exec(ctx,
 		`INSERT INTO provider_connections (id, user_id, provider_code, label, settings, is_active)
 		 VALUES ($1, NULL, 'finam', 'Finam служебное', '{"retries":3,"enabled":true}', true)`,
@@ -188,8 +177,6 @@ func setupTestEnv(t *testing.T) *testEnv {
 	return &testEnv{pool: pool, vault: secrets}
 }
 
-// applyMigrations накатывает sql/backend/*.sql по возрастанию имени в схему
-// schema, подменяя в тексте имя боевой схемы.
 func applyMigrations(t *testing.T, ctx context.Context, conn *pgx.Conn, schema string) {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join(repoRoot(t), "sql", "backend", "*.sql"))

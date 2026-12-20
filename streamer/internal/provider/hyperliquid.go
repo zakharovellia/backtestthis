@@ -88,8 +88,6 @@ func (c hyperliquidCandle) bar() (model.Bar, bool) {
 	}, true
 }
 
-// hyperliquidCodec следит за перекатом минуты: когда приходит кадр новой
-// минуты, предыдущая досылается закрытой, если её ещё не закрыли.
 type hyperliquidCodec struct {
 	prev       model.Bar
 	has        bool

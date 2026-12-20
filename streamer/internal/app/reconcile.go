@@ -10,7 +10,6 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
-// actionKind — шаг сверки подписок.
 type actionKind int
 
 const (
@@ -20,16 +19,12 @@ const (
 	actCloseSocket
 )
 
-// action — приказ привести поток символа к желаемому состоянию.
 type action struct {
 	kind   actionKind
 	symbol string
 	sub    providers.Subscription
 }
 
-// reconcileStep сравнивает живые потоки с желаемыми подписками и выдаёт
-// упорядоченные действия: исчезнувшие потоки закрываются, изменившиеся
-// перезапускаются, сокет следует за календарём биржи. Чистая функция без I/O.
 func reconcileStep(running map[string]*running, desired []providers.Subscription, open func(exchange string) bool) []action {
 	wanted := make(map[string]providers.Subscription, len(desired))
 	for _, sub := range desired {
@@ -64,7 +59,6 @@ func reconcileStep(running map[string]*running, desired []providers.Subscription
 	return actions
 }
 
-// sortedSymbols — символы потоков в устойчивом порядке.
 func sortedSymbols(running map[string]*running) []string {
 	symbols := make([]string, 0, len(running))
 	for symbol := range running {
@@ -74,8 +68,6 @@ func sortedSymbols(running map[string]*running) []string {
 	return symbols
 }
 
-// sameSubscription — подписка не менялась: тот же инструмент, маршрут и
-// служебное подключение с теми же секретами.
 func sameSubscription(a, b providers.Subscription) bool {
 	return a.SymbolID == b.SymbolID &&
 		a.Exchange == b.Exchange &&
@@ -87,8 +79,6 @@ func sameSubscription(a, b providers.Subscription) bool {
 		sameConnection(a.Route.Connection, b.Route.Connection)
 }
 
-// sameConnection сравнивает служебные подключения: смена секрета (например,
-// протухший токен Finam) обязана перезапустить поток.
 func sameConnection(a, b *providers.Connection) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -96,9 +86,6 @@ func sameConnection(a, b *providers.Connection) bool {
 	return a.ID == b.ID && maps.Equal(a.Secrets, b.Secrets)
 }
 
-// unsupportedOnce выдаёт код неподдерживаемого провайдера один раз, пока он
-// присутствует в подписках, и забывает его при исчезновении. warned меняется
-// на месте.
 func unsupportedOnce(warned map[string]bool, subs []providers.Subscription, supported func(string) bool) []string {
 	present := map[string]bool{}
 	for _, sub := range subs {
@@ -124,9 +111,6 @@ func unsupportedOnce(warned map[string]bool, subs []providers.Subscription, supp
 	return fresh
 }
 
-// gapRange — границы недостающего окна минут. to — начало текущей минуты,
-// floor — горизонт lookback, урезанный окном хранения live:bars: старые минуты
-// всё равно не переживают подрезку, и тянуть их из истории бессмысленно.
 func gapRange(now time.Time, lookback time.Duration, lastQuote time.Time, hasQuote bool, lastBar time.Time, hasBar bool) (from, to time.Time) {
 	to = model.MinuteStart(now)
 	floor := model.MinuteStart(to.Add(-min(lookback, pipeline.Retention)))

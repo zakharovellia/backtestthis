@@ -102,11 +102,6 @@ func LoadQuotes(ctx context.Context, pool *pgxpool.Pool, secrets *vault.Vault) (
 	return routes, nil
 }
 
-// quotesQuery выбирает по одному провайдеру на биржу. Провайдер обязан кормить
-// котировки (quote_load) и иметь активный ws-эндпоинт quotes; history-адрес
-// берётся только у того же провайдера и только по REST, иначе секреты одного
-// провайдера ушли бы на чужой хост. Служебное подключение — активное, без
-// пользователя. Порядок одинаков при каждом вызове, поэтому выбор не плавает.
 const quotesQuery = `
 WITH quotes AS (
     SELECT DISTINCT ON (pe.exchange_code)

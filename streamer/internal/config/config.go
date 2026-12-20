@@ -128,8 +128,6 @@ func str(name, def string) string {
 	return def
 }
 
-// trimmed читает значение и убирает обрамляющие пробелы там, где они не значат
-// ничего: адреса и имя схемы приходят из env с лишними пробелами.
 func trimmed(name, def string) string {
 	return strings.TrimSpace(str(name, def))
 }

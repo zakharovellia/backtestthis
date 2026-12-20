@@ -16,8 +16,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// calendarDataSQL дополняет стартовые данные sql/backend/*.sql особыми днями,
-// праздником и недельными сессиями с NULL-границей.
 const calendarDataSQL = `
 INSERT INTO special_sessions (exchange_code, session_date, start_time, end_time, is_closed) VALUES
     ('MOEX', DATE '2026-12-08', '10:00', '14:00', false),
@@ -113,8 +111,6 @@ func TestLoadCalendar(t *testing.T) {
 	}
 }
 
-// testDatabaseURL читает TEST_DATABASE_URL, затем BT_TEST_DATABASE_URL и
-// пропускает тест, если не задан ни один.
 func testDatabaseURL(t *testing.T) string {
 	t.Helper()
 	if url := os.Getenv("TEST_DATABASE_URL"); url != "" {
@@ -127,8 +123,6 @@ func testDatabaseURL(t *testing.T) string {
 	return ""
 }
 
-// applyMigrations накатывает sql/backend/*.sql по возрастанию имени в схему
-// schema, подменяя в тексте имя боевой схемы.
 func applyMigrations(t *testing.T, ctx context.Context, conn *pgx.Conn, schema string) {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join(repoRoot(t), "sql", "backend", "*.sql"))

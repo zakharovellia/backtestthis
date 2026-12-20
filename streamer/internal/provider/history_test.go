@@ -236,8 +236,6 @@ func TestFinamHistory(t *testing.T) {
 	}
 }
 
-// TestFinamHistoryRefreshesExpiredSession proves a 401 drops the cached JWT,
-// mints a new one, and repeats the request once.
 func TestFinamHistoryRefreshesExpiredSession(t *testing.T) {
 	from := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	to := from.Add(2 * time.Minute)
@@ -277,8 +275,6 @@ func TestFinamHistoryRefreshesExpiredSession(t *testing.T) {
 	}
 }
 
-// TestFinamHistoryScrubsSecretAndJWT proves a reflected secret or token never
-// escapes in a History error.
 func TestFinamHistoryScrubsSecretAndJWT(t *testing.T) {
 	const secret = "conn-secret-xyz"
 	const jwt = "jwt-secret-abc"

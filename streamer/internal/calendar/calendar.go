@@ -135,8 +135,6 @@ func duration(value pgtype.Time) time.Duration {
 	return time.Duration(value.Microseconds) * time.Microsecond
 }
 
-// sessionWindow переводит nullable-времена сессии в окно. NULL-граница означает
-// отсутствие сессии: без неё окно вышло бы нулевым и открыло бы весь день.
 func sessionWindow(start, end pgtype.Time) (window, bool) {
 	if !start.Valid || !end.Valid {
 		return window{}, false

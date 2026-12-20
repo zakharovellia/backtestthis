@@ -59,7 +59,6 @@ type App struct {
 	streams  map[string]*running
 }
 
-// running — поток инструмента: подписка, адаптер, догон истории и сокет.
 type running struct {
 	sub     providers.Subscription
 	adapter provider.Adapter
@@ -72,7 +71,6 @@ type running struct {
 	socketDone   chan struct{}
 }
 
-// notifyFill будит догон истории, не блокируя вызывающего.
 func (r *running) notifyFill() {
 	select {
 	case r.wake <- struct{}{}:
@@ -80,8 +78,6 @@ func (r *running) notifyFill() {
 	}
 }
 
-// stopSocket закрывает сокет и ждёт его горутину; Run рвёт соединение сразу по
-// отмене контекста, поэтому ожидание короткое.
 func (r *running) stopSocket() {
 	if r.socketCancel == nil {
 		return
@@ -92,8 +88,6 @@ func (r *running) stopSocket() {
 	r.socketDone = nil
 }
 
-// stop гасит и сокет, и догон, гарантируя отсутствие перекрывающихся писателей
-// Redis по символу.
 func (r *running) stop() {
 	r.stopSocket()
 	if r.fillCancel == nil {
@@ -167,8 +161,6 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
-// reload перечитывает календарь и маршруты. Ошибка оставляет прежние данные
-// нетронутыми, кроме старта: первый вызов обязан их загрузить.
 func (a *App) reload(ctx context.Context) error {
 	tradingCalendar, err := calendar.Load(ctx, a.options.Pool)
 	if err != nil {
@@ -211,13 +203,11 @@ func (a *App) refresh(ctx context.Context) error {
 	return nil
 }
 
-// supported — есть ли адаптер провайдера.
 func (a *App) supported(providerCode string) bool {
 	_, ok := a.options.Adapters[providerCode]
 	return ok
 }
 
-// apply выполняет одно решение сверки.
 func (a *App) apply(ctx context.Context, act action) {
 	switch act.kind {
 	case actStopStream:
@@ -277,7 +267,6 @@ func (a *App) apply(ctx context.Context, act action) {
 	}
 }
 
-// stopAll гасит все потоки, дожидаясь их горутин до возврата из Run.
 func (a *App) stopAll() {
 	for symbol, current := range a.streams {
 		current.stop()
@@ -285,8 +274,6 @@ func (a *App) stopAll() {
 	}
 }
 
-// handler пишет минуты инструмента в Redis, ограничивая запись контекстом
-// потока: остановка потока отменяет незавершённую запись.
 func (a *App) handler(symbol string) provider.Handler {
 	return func(ctx context.Context, tick model.Tick) {
 		writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
@@ -297,8 +284,6 @@ func (a *App) handler(symbol string) provider.Handler {
 	}
 }
 
-// fillLoop ждёт сигнала и догоняет пропуск, повторяя неудачу с нарастающей
-// паузой до успеха или отмены контекста.
 func (a *App) fillLoop(ctx context.Context, adapter provider.Adapter, sub providers.Subscription, wake <-chan struct{}) {
 	for {
 		select {
@@ -328,8 +313,6 @@ func (a *App) fillLoop(ctx context.Context, adapter provider.Adapter, sub provid
 	}
 }
 
-// fill закрывает пропуск между последней известной минутой инструмента и
-// текущей: читает историю провайдера и кладёт минуты в окно live:bars.
 func (a *App) fill(ctx context.Context, adapter provider.Adapter, sub providers.Subscription) error {
 	from, to, err := a.gapBounds(ctx, sub)
 	if err != nil {
@@ -353,8 +336,6 @@ func (a *App) fill(ctx context.Context, adapter provider.Adapter, sub providers.
 	return nil
 }
 
-// gapBounds читает последние минуты quotes и live:bars и выбирает границы
-// недостающего окна.
 func (a *App) gapBounds(ctx context.Context, sub providers.Subscription) (time.Time, time.Time, error) {
 	lastQuote, hasQuote, err := providers.LastQuoteMinute(ctx, a.options.Pool, sub.SymbolID)
 	if err != nil {

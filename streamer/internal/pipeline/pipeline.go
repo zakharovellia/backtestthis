@@ -65,7 +65,7 @@ func (p *Pipeline) Push(ctx context.Context, symbol string, tick model.Tick) err
 	}
 	pipe := p.redis.TxPipeline()
 	pipe.Set(ctx, openKey, snapshot, ClosedTTL)
-	trimWindow(ctx, pipe, model.BarsKey(symbol), entry)
+	replaceBarAndTrim(ctx, pipe, model.BarsKey(symbol), entry)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("pipeline: закрытая минута %s: %w", symbol, err)
 	}
@@ -80,7 +80,7 @@ func (p *Pipeline) Append(ctx context.Context, symbol string, bar model.Bar) err
 		return err
 	}
 	pipe := p.redis.TxPipeline()
-	trimWindow(ctx, pipe, model.BarsKey(symbol), entry)
+	replaceBarAndTrim(ctx, pipe, model.BarsKey(symbol), entry)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("pipeline: live:bars %s: %w", symbol, err)
 	}
@@ -99,7 +99,6 @@ func (p *Pipeline) LastBar(ctx context.Context, symbol string) (time.Time, bool,
 	return time.Unix(int64(members[0].Score), 0).UTC(), true, nil
 }
 
-// barEntry — параметры одной минуты в окне live:bars.
 type barEntry struct {
 	member   []byte
 	score    float64
@@ -107,8 +106,6 @@ type barEntry struct {
 	cutoff   string
 }
 
-// entry готовит свечу к записи: сериализует её, считает score и границу
-// подрезки окна.
 func (p *Pipeline) entry(symbol string, bar model.Bar) (barEntry, error) {
 	member, err := json.Marshal(bar)
 	if err != nil {
@@ -123,9 +120,7 @@ func (p *Pipeline) entry(symbol string, bar model.Bar) (barEntry, error) {
 	}, nil
 }
 
-// trimWindow заменяет минуту с тем же score и подрезает окно до Retention:
-// старый и новый член с одинаковым score иначе остались бы оба.
-func trimWindow(ctx context.Context, pipe redis.Pipeliner, key string, entry barEntry) {
+func replaceBarAndTrim(ctx context.Context, pipe redis.Pipeliner, key string, entry barEntry) {
 	pipe.ZRemRangeByScore(ctx, key, entry.scoreStr, entry.scoreStr)
 	pipe.ZAdd(ctx, key, redis.Z{Score: entry.score, Member: entry.member})
 	pipe.ZRemRangeByScore(ctx, key, "-inf", entry.cutoff)

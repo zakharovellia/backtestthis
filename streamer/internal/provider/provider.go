@@ -62,9 +62,6 @@ func NewHTTPClient() *http.Client {
 	return &http.Client{Timeout: 30 * time.Second}
 }
 
-// decimal — строгое число JSON. Провайдеры отдают цену строкой, числом или
-// обёрткой Finam {"value":"12.3"}; пустое значение остаётся !ok, а битый
-// синтаксис, NaN, Inf или отрицательное число роняют разбор.
 type decimal struct {
 	value float64
 	ok    bool
@@ -119,7 +116,6 @@ func (d *decimal) set(raw string) error {
 	return nil
 }
 
-// price — цена свечи; отсутствующая или нулевая цена не превращается в 0.0.
 func (d decimal) price() (float64, bool) {
 	if !d.ok || d.value <= 0 {
 		return 0, false
@@ -127,7 +123,6 @@ func (d decimal) price() (float64, bool) {
 	return d.value, true
 }
 
-// volume — объём свечи; отсутствующее значение даёт 0.
 func (d decimal) volume() float64 {
 	if !d.ok {
 		return 0
@@ -135,7 +130,6 @@ func (d decimal) volume() float64 {
 	return d.value
 }
 
-// parsePositiveFloat читает цену из строки REST-ответа.
 func parsePositiveFloat(raw string) (float64, bool) {
 	value, ok := parseNonNegativeFloat(raw)
 	if !ok || value <= 0 {
@@ -144,7 +138,6 @@ func parsePositiveFloat(raw string) (float64, bool) {
 	return value, true
 }
 
-// parseNonNegativeFloat читает неотрицательное число из строки.
 func parseNonNegativeFloat(raw string) (float64, bool) {
 	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
@@ -153,8 +146,6 @@ func parseNonNegativeFloat(raw string) (float64, bool) {
 	return value, true
 }
 
-// filterAndSortBars оставляет свечи в полуоткрытом диапазоне [from, to) и
-// сортирует их по возрастанию времени.
 func filterAndSortBars(bars []model.Bar, from, to time.Time) []model.Bar {
 	filtered := make([]model.Bar, 0, len(bars))
 	for _, bar := range bars {
@@ -183,8 +174,6 @@ func marshalNoEscape(value any) []byte {
 	return bytes.TrimRight(buf.Bytes(), "\n")
 }
 
-// statusError — ответ с не-2xx кодом; тело сохраняется, чтобы вызывающий мог
-// узнать документированный отказ, а лог получил контекст.
 type statusError struct {
 	Code int
 	Body string
@@ -197,10 +186,8 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("статус %d: %s", e.Code, e.Body)
 }
 
-// statusBodyLimit — сколько рун тела ошибки оставляем в сообщении.
 const statusBodyLimit = 256
 
-// clipBody обрезает тело ответа, чтобы сообщение об ошибке осталось читаемым.
 func clipBody(payload []byte) string {
 	text := strings.TrimSpace(string(payload))
 	runes := []rune(text)
@@ -210,8 +197,6 @@ func clipBody(payload []byte) string {
 	return text
 }
 
-// httpJSON выполняет HTTP-запрос и разбирает JSON-ответ. Не-2xx отдаётся
-// *statusError, чтобы вызывающий мог отличить протухшую сессию от отказа.
 func httpJSON(ctx context.Context, client *http.Client, method, address string, body []byte, headers map[string]string, dst any) error {
 	var reader io.Reader
 	if body != nil {

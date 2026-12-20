@@ -80,12 +80,10 @@ func (s *Stream) Run(ctx context.Context) {
 	}
 }
 
-// nextBackoff удваивает паузу до предела.
 func nextBackoff(backoff time.Duration) time.Duration {
 	return min(backoff*2, maxBackoff)
 }
 
-// jittered разводит паузы в [0.5*backoff, 1.5*backoff), не выходя за предел.
 func jittered(backoff time.Duration) time.Duration {
 	pause := time.Duration(float64(backoff) * (0.5 + rand.Float64()))
 	if pause > maxBackoff {
@@ -108,8 +106,6 @@ func (s *Stream) runOnce(ctx context.Context) error {
 		wmu       sync.Mutex
 		closeOnce sync.Once
 	)
-	// Все записи в сокет и Close проходят через wmu, поэтому ping никогда не
-	// гонится за закрытием или за кадром подписки.
 	closeConn := func() {
 		wmu.Lock()
 		defer wmu.Unlock()
@@ -127,7 +123,6 @@ func (s *Stream) runOnce(ctx context.Context) error {
 		return conn.WriteMessage(websocket.TextMessage, frame)
 	}
 
-	// Отмена контекста рвёт сокет сразу, иначе ReadMessage висел бы до readWait.
 	stopWatch := context.AfterFunc(ctx, closeConn)
 	defer stopWatch()
 	defer closeConn()
@@ -194,8 +189,6 @@ func (s *Stream) runOnce(ctx context.Context) error {
 	return nil
 }
 
-// ping шлёт прикладной keep-alive до конца соединения. Отказ записи рвёт
-// сокет сразу: полуоткрытое соединение иначе ждало бы readWait.
 func (s *Stream) ping(ctx context.Context, done <-chan struct{}, frame []byte, write func([]byte) error, closeConn func()) {
 	ticker := time.NewTicker(s.cfg.PingEvery)
 	defer ticker.Stop()

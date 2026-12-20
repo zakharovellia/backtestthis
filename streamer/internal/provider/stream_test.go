@@ -98,8 +98,6 @@ func TestStreamSubscribesDeliversTicksAndCallsOnOpen(t *testing.T) {
 	}
 }
 
-// TestStreamCancelExitsWhilePeerHoldsSilentSocket proves the context watcher
-// closes the socket, so a silent peer cannot hold ReadMessage until readWait.
 func TestStreamCancelExitsWhilePeerHoldsSilentSocket(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	release := make(chan struct{})
@@ -154,8 +152,6 @@ func TestStreamCancelExitsWhilePeerHoldsSilentSocket(t *testing.T) {
 	}
 }
 
-// TestStreamReconnectsWhenReadWaitExpires proves an idle silent peer trips the
-// read deadline and the stream reconnects.
 func TestStreamReconnectsWhenReadWaitExpires(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	release := make(chan struct{})
@@ -206,8 +202,6 @@ func TestStreamReconnectsWhenReadWaitExpires(t *testing.T) {
 	}
 }
 
-// TestStreamReconnectsOnRefusal proves a subscription refusal frame surfaces as
-// a codec error and drives a reconnect.
 func TestStreamReconnectsOnRefusal(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	tests := []struct {
@@ -282,8 +276,6 @@ func TestStreamReconnectsOnRefusal(t *testing.T) {
 	}
 }
 
-// TestStreamPingFailureClosesConn drives the ping goroutine's failure path
-// directly: a failed keep-alive write must close the socket and return at once.
 func TestStreamPingFailureClosesConn(t *testing.T) {
 	stream := NewStream(StreamConfig{PingEvery: 5 * time.Millisecond, Log: quietLogger()})
 	closed := make(chan struct{})

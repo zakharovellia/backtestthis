@@ -13,8 +13,6 @@ var envNames = []string{
 	"STREAMER_POLL_SECONDS", "STREAMER_WATCH_TTL_SECONDS", "STREAMER_GAP_LOOKBACK_SECONDS",
 }
 
-// clearEnv убирает переменные на время теста, чтобы значения хоста не влияли
-// на проверку умолчаний.
 func clearEnv(t *testing.T, names ...string) {
 	t.Helper()
 	for _, name := range names {

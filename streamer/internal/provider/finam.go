@@ -67,7 +67,6 @@ func (f *Finam) Open(ctx context.Context, sub providers.Subscription) (Session, 
 // Ping — Finam не требует прикладного keep-alive.
 func (*Finam) Ping() []byte { return nil }
 
-// finamCredentials достаёт адрес REST и секрет token служебного подключения.
 func finamCredentials(sub providers.Subscription) (base, secret string, err error) {
 	connection := sub.Route.Connection
 	if connection == nil {
@@ -84,12 +83,8 @@ func finamCredentials(sub providers.Subscription) (base, secret string, err erro
 	return base, secret, nil
 }
 
-// finamCacheKey — ключ кэша сессии: адрес REST и секрет подключения.
 func finamCacheKey(base, secret string) string { return base + "\x00" + secret }
 
-// session возвращает закэшированный JWT или открывает новый. Мьютекс
-// удерживается и на время открытия, поэтому параллельные символы делят один
-// токен вместо гонки за сессией.
 func (f *Finam) session(ctx context.Context, base, secret string) (string, error) {
 	key := finamCacheKey(base, secret)
 	f.mu.Lock()
@@ -105,7 +100,6 @@ func (f *Finam) session(ctx context.Context, base, secret string) (string, error
 	return jwt, nil
 }
 
-// mintSession открывает JWT-сессию по секрету служебного подключения.
 func (f *Finam) mintSession(ctx context.Context, base, secret string) (string, error) {
 	var parsed struct {
 		Token string `json:"token"`
@@ -120,14 +114,12 @@ func (f *Finam) mintSession(ctx context.Context, base, secret string) (string, e
 	return parsed.Token, nil
 }
 
-// forget роняет закэшированный JWT после отказа API или кадра ошибки.
 func (f *Finam) forget(base, secret string) {
 	f.mu.Lock()
 	delete(f.sessions, finamCacheKey(base, secret))
 	f.mu.Unlock()
 }
 
-// finamSubscribe подписывается на минутки инструмента; токен сессии едет в кадре.
 func finamSubscribe(sub providers.Subscription, jwt string) []byte {
 	return marshalNoEscape(map[string]any{
 		"action": "subscribe",
@@ -196,8 +188,6 @@ func (bar finamBar) value() (model.Bar, bool) {
 	}, true
 }
 
-// finamCodec разбирает кадры; на кадре ошибки роняет кэш токена, чтобы поток
-// переподключился и выписал свежий JWT.
 type finamCodec struct {
 	finam  *Finam
 	base   string
@@ -227,7 +217,6 @@ func (c *finamCodec) Read(frame []byte, _ time.Time) ([]model.Tick, error) {
 	return ticks, nil
 }
 
-// finamRefusal возвращает текст отказа кадра без bars, иначе пустую строку.
 func finamRefusal(parsed finamFrame) string {
 	if len(parsed.Bars) > 0 {
 		return ""
@@ -297,15 +286,11 @@ func (f *Finam) getBars(ctx context.Context, address, jwt string) (finamFrame, e
 	return response, err
 }
 
-// unauthorized сообщает, что ответ — 401 API.
 func unauthorized(err error) bool {
 	var status *statusError
 	return errors.As(err, &status) && status.Code == http.StatusUnauthorized
 }
 
-// scrub вычищает секреты из текста ошибки, сохраняя исходную цепочку для
-// errors.Is и errors.As: ошибки попадают в логи, и отражённый секрет не должен
-// утечь туда.
 func scrub(err error, secrets ...string) error {
 	if err == nil {
 		return nil
@@ -324,7 +309,6 @@ func scrub(err error, secrets ...string) error {
 	return &scrubbedError{err: err, text: text}
 }
 
-// scrubbedError — вычищенная ошибка, сохраняющая исходную для errors.Is/As.
 type scrubbedError struct {
 	err  error
 	text string

@@ -92,6 +92,34 @@ func TestLoadQuotes(t *testing.T) {
 	}
 }
 
+func TestLoadQuotesNeverBindsForeignHistoryHost(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO providers (code, name, quote_load) VALUES ('foreignhist', 'ForeignHist', true);
+		INSERT INTO provider_endpoints (provider_code, channel, protocol, url, is_active) VALUES
+		    ('foreignhist', 'history', 'rest', 'https://foreign.example', true);
+		INSERT INTO provider_exchanges (exchange_code, channel, provider_code, priority, is_active) VALUES
+		    ('MOEX', 'history', 'foreignhist', 1, true);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	routes, err := LoadQuotes(ctx, env.pool, env.vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range routes {
+		if route.Exchange == "MOEX" {
+			if route.Provider != "finam" || route.HistoryURL != "https://api.finam.ru" {
+				t.Fatalf("MOEX получил чужой адрес истории: %+v", route)
+			}
+			return
+		}
+	}
+	t.Fatal("маршрут MOEX не найден")
+}
+
 func TestLoadQuotesDeterministic(t *testing.T) {
 	env := setupTestEnv(t)
 	ctx := context.Background()

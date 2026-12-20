@@ -273,8 +273,6 @@ func TestDecimalRejectsBadNumbers(t *testing.T) {
 	}
 }
 
-// TestFinamSharesOneSessionAcrossSymbols proves concurrent Open and History
-// calls on one connection mint exactly one session JWT.
 func TestFinamSharesOneSessionAcrossSymbols(t *testing.T) {
 	var posts int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -333,7 +331,6 @@ func TestFinamOpenRejectsMissingCredentials(t *testing.T) {
 	}
 }
 
-// TestFinamOpenScrubsSecret proves a reflected secret never escapes in an error.
 func TestFinamOpenScrubsSecret(t *testing.T) {
 	const secret = "conn-secret-xyz"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
