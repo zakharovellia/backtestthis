@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -21,20 +22,24 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
+const startupTimeout = 10 * time.Second
+
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	level := &slog.LevelVar{}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
-	if err := run(logger); err != nil {
+	if err := run(logger, level); err != nil {
 		logger.Error("streamer остановлен", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(logger *slog.Logger, level *slog.LevelVar) error {
 	cfg, err := config.FromEnv()
 	if err != nil {
 		return err
 	}
+	level.Set(cfg.LogLevel)
 	secrets, err := vault.NewFromBase64(cfg.SecretsKey)
 	if err != nil {
 		return err
@@ -53,7 +58,7 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
-	if err := pool.Ping(ctx); err != nil {
+	if err := pingWithTimeout(ctx, pool.Ping); err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
 
@@ -63,7 +68,9 @@ func run(logger *slog.Logger) error {
 		DB:       cfg.Redis.DB,
 	})
 	defer func() { _ = redisClient.Close() }()
-	if err := redisClient.Ping(ctx).Err(); err != nil {
+	if err := pingWithTimeout(ctx, func(pingCtx context.Context) error {
+		return redisClient.Ping(pingCtx).Err()
+	}); err != nil {
 		return fmt.Errorf("redis: %w", err)
 	}
 
@@ -88,4 +95,10 @@ func run(logger *slog.Logger) error {
 		GapLookback: cfg.GapLookback,
 	})
 	return application.Run(ctx)
+}
+
+func pingWithTimeout(ctx context.Context, ping func(context.Context) error) error {
+	pingCtx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
+	return ping(pingCtx)
 }

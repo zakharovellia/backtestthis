@@ -21,8 +21,9 @@ type Subscription struct {
 
 // Resolve сопоставляет тикеры каталога с маршрутами: активный символ и его
 // активный маппинг на провайдера, который кормит биржу котировками. Для одного
-// символа берётся первый маппинг в детерминированном порядке запроса, остальные
-// отбрасываются: иначе при нескольких маппингах выбор плавал бы между опросами.
+// symbol_id берётся первый маппинг в детерминированном порядке запроса
+// (самый свежий valid_from), а одноимённые тикеры разных бирж возвращаются оба,
+// чтобы неподдерживаемый маршрут одной биржи не заслонил рабочую биржу.
 func Resolve(ctx context.Context, pool *pgxpool.Pool, routes []QuoteRoute, symbols []string) ([]Subscription, error) {
 	if len(symbols) == 0 {
 		return nil, nil
@@ -39,7 +40,7 @@ func Resolve(ctx context.Context, pool *pgxpool.Pool, routes []QuoteRoute, symbo
 	}
 
 	var subscriptions []Subscription
-	seen := make(map[string]bool)
+	seen := make(map[uuid.UUID]bool)
 	for rows.Next() {
 		var symbolID uuid.UUID
 		var symbol, exchange, provider, externalSymbol string
@@ -51,10 +52,10 @@ func Resolve(ctx context.Context, pool *pgxpool.Pool, routes []QuoteRoute, symbo
 		if !ok || route.Provider != provider {
 			continue
 		}
-		if seen[symbol] {
+		if seen[symbolID] {
 			continue
 		}
-		seen[symbol] = true
+		seen[symbolID] = true
 		subscription := Subscription{
 			SymbolID:       symbolID,
 			Symbol:         symbol,

@@ -67,7 +67,10 @@ func (c *Calendar) Open(exchangeCode string, at time.Time) bool {
 	since := sinceMidnight(local)
 
 	today, todayClosed := ex.dayWindows(local)
-	if !todayClosed && openToday(today, since) {
+	if todayClosed {
+		return false
+	}
+	if openToday(today, since) {
 		return true
 	}
 	// Сессия могла начаться вчера и длиться после полуночи.
@@ -136,7 +139,7 @@ func duration(value pgtype.Time) time.Duration {
 }
 
 func sessionWindow(start, end pgtype.Time) (window, bool) {
-	if !start.Valid || !end.Valid {
+	if !start.Valid || !end.Valid || start.Microseconds == end.Microseconds {
 		return window{}, false
 	}
 	return window{start: duration(start), end: duration(end)}, true

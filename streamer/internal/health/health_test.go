@@ -59,3 +59,43 @@ func TestNewRejectsBusyAddress(t *testing.T) {
 		t.Fatal("занятый адрес принят")
 	}
 }
+
+func TestHealthReportsStaleLoop(t *testing.T) {
+	probe, err := New("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	probe.now = func() time.Time { return now }
+	probe.WatchLoop(30 * time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- probe.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	url := "http://" + probe.listener.Addr().String() + "/health"
+	now = now.Add(31 * time.Second)
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("статус протухшего цикла: %d", resp.StatusCode)
+	}
+
+	probe.Beat()
+	resp, err = http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("статус после пульса: %d", resp.StatusCode)
+	}
+}

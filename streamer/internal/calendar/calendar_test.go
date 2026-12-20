@@ -31,6 +31,7 @@ func testCalendar(t *testing.T) *Calendar {
 		"OVERNIGHT": {
 			location: time.UTC,
 			sessions: map[int][]window{1: {{start: 23 * time.Hour, end: 2 * time.Hour}}},
+			holidays: map[string]bool{"2026-12-15": true},
 		},
 	}}
 }
@@ -118,6 +119,10 @@ func TestOpenOvernight(t *testing.T) {
 	if calendar.Open("OVERNIGHT", monday.Add(-time.Hour)) {
 		t.Fatal("22:30 до открытия")
 	}
+	holidayAfterMonday := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	if calendar.Open("OVERNIGHT", holidayAfterMonday) {
+		t.Fatal("праздник закрывает послеполуночный хвост вчерашней сессии")
+	}
 }
 
 func TestUnknownExchangeClosed(t *testing.T) {
@@ -141,6 +146,7 @@ func TestSessionWindow(t *testing.T) {
 		{"полные границы", pgTime(10 * time.Hour), pgTime(14 * time.Hour), true, window{start: 10 * time.Hour, end: 14 * time.Hour}},
 		{"NULL start_time", pgtype.Time{}, pgTime(14 * time.Hour), false, window{}},
 		{"NULL end_time", pgTime(10 * time.Hour), pgtype.Time{}, false, window{}},
+		{"равные границы", pgTime(10 * time.Hour), pgTime(10 * time.Hour), false, window{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,6 +175,7 @@ func TestNullSessionKeepsWeekdayClosed(t *testing.T) {
 	for _, bounds := range []struct{ start, end pgtype.Time }{
 		{pgtype.Time{}, pgTime(14 * time.Hour)},
 		{pgTime(10 * time.Hour), pgtype.Time{}},
+		{pgTime(10 * time.Hour), pgTime(10 * time.Hour)},
 	} {
 		if entry, ok := sessionWindow(bounds.start, bounds.end); ok {
 			ex.sessions[1] = append(ex.sessions[1], entry)

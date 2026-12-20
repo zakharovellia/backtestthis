@@ -121,3 +121,34 @@ func TestResolveEmptySymbols(t *testing.T) {
 		t.Fatalf("подписки: %+v", subscriptions)
 	}
 }
+
+func TestResolveReturnsBothExchangesForCollidingSymbol(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO exchanges (code, timezone, is_24_7) VALUES ('AAA_UNSUP', 'UTC', true);
+		INSERT INTO providers (code, name, quote_load) VALUES ('unsup_prov', 'Unsup', true);
+		INSERT INTO provider_endpoints (provider_code, channel, protocol, url, is_active) VALUES
+		    ('unsup_prov', 'quotes', 'ws', 'wss://unsup.example/ws', true);
+		INSERT INTO provider_exchanges (exchange_code, channel, provider_code, priority, is_active) VALUES
+		    ('AAA_UNSUP', 'quotes', 'unsup_prov', 100, true);
+		INSERT INTO symbols (id, exchange_code, symbol, is_active) VALUES
+		    ('bbbbbbbb-0000-0000-0000-000000000001', 'AAA_UNSUP', 'SBER', true);
+		INSERT INTO symbol_provider_mappings (symbol_id, provider_code, external_symbol, valid_from, is_active) VALUES
+		    ('bbbbbbbb-0000-0000-0000-000000000001', 'unsup_prov', 'SBER_X', DATE '2026-01-01', true);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	routes, err := LoadQuotes(ctx, env.pool, env.vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subs, err := Resolve(ctx, env.pool, routes, []string{"SBER"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 || subs[0].Exchange != "AAA_UNSUP" || subs[1].Exchange != "MOEX" {
+		t.Fatalf("ожидались обе биржи для фильтрации поддерживаемости в app: %+v", subs)
+	}
+}

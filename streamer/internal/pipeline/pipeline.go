@@ -27,6 +27,7 @@ const (
 type Writer interface {
 	Push(ctx context.Context, symbol string, tick model.Tick) error
 	Append(ctx context.Context, symbol string, bar model.Bar) error
+	Backfill(ctx context.Context, symbol string, bars []model.Bar) (int, error)
 	LastBar(ctx context.Context, symbol string) (time.Time, bool, error)
 }
 
@@ -85,6 +86,66 @@ func (p *Pipeline) Append(ctx context.Context, symbol string, bar model.Bar) err
 		return fmt.Errorf("pipeline: live:bars %s: %w", symbol, err)
 	}
 	return nil
+}
+
+// Backfill одной пачкой записывает исторические минуты в окно live:bars,
+// пропуская свечи старше Retention и минуты, которые уже лежат в окне от
+// живого потока. Возвращает число добавленных минут.
+func (p *Pipeline) Backfill(ctx context.Context, symbol string, bars []model.Bar) (int, error) {
+	if len(bars) == 0 {
+		return 0, nil
+	}
+	now := p.now()
+	cutoffUnix := now.Add(-Retention).Unix()
+	byUnix := make(map[int64]model.Bar, len(bars))
+	var minUnix, maxUnix int64
+	for _, bar := range bars {
+		unix := bar.Datetime.Time().Unix()
+		if unix <= cutoffUnix {
+			continue
+		}
+		if len(byUnix) == 0 || unix < minUnix {
+			minUnix = unix
+		}
+		if len(byUnix) == 0 || unix > maxUnix {
+			maxUnix = unix
+		}
+		byUnix[unix] = bar
+	}
+	if len(byUnix) == 0 {
+		return 0, nil
+	}
+
+	key := model.BarsKey(symbol)
+	existing, err := p.redis.ZRangeByScoreWithScores(ctx, key, &redis.ZRangeBy{
+		Min: strconv.FormatInt(minUnix, 10),
+		Max: strconv.FormatInt(maxUnix, 10),
+	}).Result()
+	if err != nil {
+		return 0, fmt.Errorf("pipeline: чтение live:bars %s: %w", symbol, err)
+	}
+	for _, member := range existing {
+		delete(byUnix, int64(member.Score))
+	}
+	if len(byUnix) == 0 {
+		return 0, nil
+	}
+
+	pipe := p.redis.TxPipeline()
+	for unix, bar := range byUnix {
+		member, err := json.Marshal(bar)
+		if err != nil {
+			return 0, fmt.Errorf("pipeline: свеча %s: %w", symbol, err)
+		}
+		scoreStr := strconv.FormatInt(unix, 10)
+		pipe.ZRemRangeByScore(ctx, key, scoreStr, scoreStr)
+		pipe.ZAdd(ctx, key, redis.Z{Score: float64(unix), Member: member})
+	}
+	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(cutoffUnix, 10))
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, fmt.Errorf("pipeline: догон live:bars %s: %w", symbol, err)
+	}
+	return len(byUnix), nil
 }
 
 // LastBar — время последней свечи в окне live:bars.

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"testing"
 	"time"
@@ -9,7 +10,7 @@ import (
 var envNames = []string{
 	"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_DATABASE", "DB_SCHEMA",
 	"REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_DB",
-	"PROVIDER_SECRETS_KEY", "STREAMER_LISTEN_ADDR",
+	"PROVIDER_SECRETS_KEY", "STREAMER_LISTEN_ADDR", "LOG_LEVEL",
 	"STREAMER_POLL_SECONDS", "STREAMER_WATCH_TTL_SECONDS", "STREAMER_GAP_LOOKBACK_SECONDS",
 }
 
@@ -46,8 +47,8 @@ func TestFromEnvDefaults(t *testing.T) {
 	if cfg.Redis != wantRedis {
 		t.Fatalf("Redis: %+v", cfg.Redis)
 	}
-	if cfg.SecretsKey != "secret" || cfg.ListenAddr != "0.0.0.0:8090" {
-		t.Fatalf("ключ/адрес: %q %q", cfg.SecretsKey, cfg.ListenAddr)
+	if cfg.SecretsKey != "secret" || cfg.ListenAddr != "0.0.0.0:8090" || cfg.LogLevel != slog.LevelInfo {
+		t.Fatalf("ключ/адрес/лог: %q %q %v", cfg.SecretsKey, cfg.ListenAddr, cfg.LogLevel)
 	}
 	if cfg.Poll != 2*time.Second || cfg.WatchTTL != 90*time.Second || cfg.GapLookback != 24*time.Hour {
 		t.Fatalf("таймауты: %s %s %s", cfg.Poll, cfg.WatchTTL, cfg.GapLookback)
@@ -68,6 +69,7 @@ func TestFromEnvCustomValues(t *testing.T) {
 	t.Setenv("REDIS_DB", "3")
 	t.Setenv("PROVIDER_SECRETS_KEY", "  key  ")
 	t.Setenv("STREAMER_LISTEN_ADDR", " 127.0.0.1:9090 ")
+	t.Setenv("LOG_LEVEL", " DEBUG ")
 	t.Setenv("STREAMER_POLL_SECONDS", "5")
 	t.Setenv("STREAMER_WATCH_TTL_SECONDS", "120")
 	t.Setenv("STREAMER_GAP_LOOKBACK_SECONDS", "3600")
@@ -85,8 +87,8 @@ func TestFromEnvCustomValues(t *testing.T) {
 	if cfg.Redis.Password != " red!s " {
 		t.Fatalf("пароль Redis изменён: %q", cfg.Redis.Password)
 	}
-	if cfg.SecretsKey != "key" || cfg.ListenAddr != "127.0.0.1:9090" {
-		t.Fatalf("ключ/адрес: %q %q", cfg.SecretsKey, cfg.ListenAddr)
+	if cfg.SecretsKey != "key" || cfg.ListenAddr != "127.0.0.1:9090" || cfg.LogLevel != slog.LevelDebug {
+		t.Fatalf("ключ/адрес/лог: %q %q %v", cfg.SecretsKey, cfg.ListenAddr, cfg.LogLevel)
 	}
 	if cfg.DB.Port != 6432 || cfg.Redis.Port != 6380 || cfg.Redis.DB != 3 {
 		t.Fatalf("порты/база: %+v %+v", cfg.DB, cfg.Redis)
@@ -229,5 +231,18 @@ func TestSchemaIdent(t *testing.T) {
 		if _, err := schemaIdent("DB_SCHEMA", value); err == nil {
 			t.Fatalf("schemaIdent(%q): ожидалась ошибка", value)
 		}
+	}
+}
+
+func TestFromEnvInvalidLogLevel(t *testing.T) {
+	for _, value := range []string{"", "trace", "verbose"} {
+		t.Run(value, func(t *testing.T) {
+			clearEnv(t, envNames...)
+			t.Setenv("PROVIDER_SECRETS_KEY", "k")
+			t.Setenv("LOG_LEVEL", value)
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("LOG_LEVEL=%q: ожидалась ошибка", value)
+			}
+		})
 	}
 }

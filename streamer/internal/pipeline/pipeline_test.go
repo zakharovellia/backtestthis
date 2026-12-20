@@ -228,3 +228,45 @@ func TestClosedOpenSurvivesFormingTTL(t *testing.T) {
 		t.Fatal("закрытый снапшот не протух за ClosedTTL")
 	}
 }
+
+func TestBackfillBatchesAndPreservesLiveMinutes(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	pipeline, server := newTestPipelineAt(t, now)
+	ctx := context.Background()
+
+	liveMinute := now.Add(-time.Minute)
+	liveBar := bar(liveMinute)
+	liveBar.Close = 777
+	if err := pipeline.Append(ctx, "SBER", liveBar); err != nil {
+		t.Fatal(err)
+	}
+
+	staleCopy := bar(liveMinute)
+	staleCopy.Close = 111
+	added, err := pipeline.Backfill(ctx, "SBER", []model.Bar{
+		bar(now.Add(-Retention)),
+		bar(now.Add(-3 * time.Minute)),
+		bar(now.Add(-2 * time.Minute)),
+		staleCopy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 2 {
+		t.Fatalf("добавлено минут: %d, ожидалось 2", added)
+	}
+	members, err := server.ZMembers(model.BarsKey("SBER"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 3 {
+		t.Fatalf("членов окна: %d, ожидалось 3", len(members))
+	}
+	var newest model.Bar
+	if err := json.Unmarshal([]byte(members[2]), &newest); err != nil {
+		t.Fatal(err)
+	}
+	if newest.Close != 777 {
+		t.Fatalf("догон затёр живую закрытую минуту: %+v", newest)
+	}
+}

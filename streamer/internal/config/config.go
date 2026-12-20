@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ type Config struct {
 	Redis       Redis
 	SecretsKey  string
 	ListenAddr  string
+	LogLevel    slog.Level
 	Poll        time.Duration
 	WatchTTL    time.Duration
 	GapLookback time.Duration
@@ -86,6 +88,10 @@ func FromEnv() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	level, err := logLevel("LOG_LEVEL", "info")
+	if err != nil {
+		return nil, err
+	}
 	poll, err := seconds("STREAMER_POLL_SECONDS", 2)
 	if err != nil {
 		return nil, err
@@ -115,6 +121,7 @@ func FromEnv() (*Config, error) {
 		},
 		SecretsKey:  secretsKey,
 		ListenAddr:  listenAddr,
+		LogLevel:    level,
 		Poll:        poll,
 		WatchTTL:    watchTTL,
 		GapLookback: gapLookback,
@@ -188,4 +195,20 @@ func schemaIdent(name, def string) (string, error) {
 		return "", fmt.Errorf("%s: недопустимый идентификатор %q", name, value)
 	}
 	return value, nil
+}
+
+func logLevel(name, def string) (slog.Level, error) {
+	raw := trimmed(name, def)
+	switch strings.ToLower(raw) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("%s: неизвестный уровень %q", name, raw)
+	}
 }
