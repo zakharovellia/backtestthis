@@ -186,6 +186,35 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 
+  # Агент-координатор code418: генерирует Luau-стратегии по задаче из бэкенда.
+  # Образ собирается отдельным релизным workflow code418 и тянется из GHCR;
+  # данные (SQLite, ключи, настройки) живут в сохранённом volume code418_code418-data,
+  # а репозитории — на общем host-каталоге CODE418_REPOS_HOST_DIR.
+  code418:
+    image: ghcr.io/${CODE418_IMAGE_NAMESPACE:-zakharovellia}/code418:${CODE418_TAG:-latest}
+    restart: unless-stopped
+    user: "${CODE418_UID:-1000}:${CODE418_GID:-1000}"
+    environment:
+      CODE418_HOME: /var/lib/code418
+      CODE418_ADDR: 0.0.0.0:4180
+      HOME: /var/lib/code418/home
+      CODE418_MASTER_KEY: ${CODE418_MASTER_KEY:-}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-code418}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-code418@backtestthis.app}
+    ports:
+      - "${CODE418_BIND:-127.0.0.1}:${CODE418_HTTP_PORT:-4180}:4180"
+    volumes:
+      - code418-data:/var/lib/code418
+      - "${CODE418_REPOS_HOST_DIR:-./code418-repos}:/repos"
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4180/api/state)\" = 401"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   dashboard:
     image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/dashboard:${TAG:-latest}
     depends_on:
@@ -227,3 +256,6 @@ services:
 
 volumes:
   postgres-data:
+  # Сохраняем имя существующего volume от отдельного деплоя code418.
+  code418-data:
+    name: code418_code418-data

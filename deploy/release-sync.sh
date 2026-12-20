@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Опрашивает релизные теги release-* в GitHub и разворачивает новые версии
-# backtestthis и code418 из GHCR. Запускается systemd-таймером раз в минуту.
+# backtestthis и code418 одним compose-стеком из /opt/backtestthis.
 set -Eeuo pipefail
 
 STATE_DIR="${STATE_DIR:-/var/lib/backtestthis-release-sync}"
 BACKTESTTHIS_DIR="${BACKTESTTHIS_DIR:-/opt/backtestthis}"
-CODE418_DIR="${CODE418_DIR:-/opt/code418}"
 BT_REPO="${BT_REPO:-zakharovellia/backtestthis}"
 C418_REPO="${C418_REPO:-zakharovellia/code418}"
 
@@ -41,130 +40,90 @@ health_check() {
   return 1
 }
 
-deploy_backtestthis() {
-  local tag="$1" prev="$2"
-  log "deploying backtestthis $tag"
+cleanup_legacy_code418() {
+  # Раньше code418 запускался отдельным compose-проектом; убираем его контейнер,
+  # volume code418_code418-data при этом сохраняется и подхватывается новым compose.
+  if docker ps -a --format '{{.Names}}' | grep -qx 'code418-code418-1'; then
+    log "removing legacy standalone code418 container"
+    docker rm -f code418-code418-1 >/dev/null 2>&1 || true
+  fi
+}
+
+rollback_all() {
+  local prev_bt="${1:-}" prev_c418="${2:-}"
+  [ -n "$prev_bt" ] || return 0
+  log "rolling back to backtestthis=$prev_bt code418=${prev_c418:-latest}"
+  cd "$BACKTESTTHIS_DIR" || return 0
+  git checkout --quiet --force --detach "refs/tags/$prev_bt" || return 0
+  export TAG="$prev_bt"
+  export CODE418_TAG="${prev_c418:-latest}"
+  if docker compose pull --quiet; then
+    docker compose up -d --remove-orphans || true
+  else
+    log "previous images for $prev_bt unavailable, leaving running containers"
+  fi
+}
+
+deploy_all() {
+  local bt_tag="$1" c418_tag="$2" prev_bt="$3" prev_c418="$4"
+  log "deploying backtestthis=$bt_tag code418=$c418_tag"
   cd "$BACKTESTTHIS_DIR"
   git fetch --quiet --tags origin
-  git checkout --quiet --force --detach "refs/tags/$tag"
+  git checkout --quiet --force --detach "refs/tags/$bt_tag"
 
   test -f .env || { log "missing $BACKTESTTHIS_DIR/.env"; return 1; }
   grep -Eq '^PROVIDER_SECRETS_KEY=[^[:space:]]+' .env || { log "PROVIDER_SECRETS_KEY is empty"; return 1; }
   ! grep -Eq '^PROVIDER_SECRETS_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=[[:space:]]*$' .env || { log "debug PROVIDER_SECRETS_KEY is not allowed"; return 1; }
   grep -Eq '^POSTGRES_PASSWORD=[^[:space:]]+' .env || { log "POSTGRES_PASSWORD is empty"; return 1; }
 
-  if ! TAG="$tag" docker compose pull --quiet; then
-    log "backtestthis image pull failed for $tag"
+  export TAG="$bt_tag"
+  export CODE418_TAG="$c418_tag"
+
+  if ! docker compose pull --quiet; then
+    log "image pull failed for backtestthis=$bt_tag code418=$c418_tag"
     return 1
   fi
-  TAG="$tag" docker compose run --rm migrate || {
-    log "backtestthis migrate failed for $tag"
-    rollback_backtestthis "$prev"
+  cleanup_legacy_code418
+  if ! docker compose run --rm migrate; then
+    log "migrate failed for backtestthis=$bt_tag"
+    rollback_all "$prev_bt" "$prev_c418"
     return 1
-  }
-  TAG="$tag" docker compose up -d --remove-orphans || {
-    log "backtestthis compose up failed for $tag"
-    rollback_backtestthis "$prev"
+  fi
+  if ! docker compose up -d --remove-orphans; then
+    log "compose up failed for backtestthis=$bt_tag code418=$c418_tag"
+    rollback_all "$prev_bt" "$prev_c418"
     return 1
-  }
+  fi
   if ! health_check "http://127.0.0.1:3000/api/AuthMe" 401 60; then
-    log "backtestthis health check failed for $tag, rolling back"
-    rollback_backtestthis "$prev"
-    return 1
-  fi
-  echo "$tag" > "$STATE_DIR/backtestthis.tag"
-  log "backtestthis deployed $tag"
-}
-
-rollback_backtestthis() {
-  local prev="${1:-}"
-  [ -n "$prev" ] || return 0
-  log "rolling back backtestthis to $prev"
-  cd "$BACKTESTTHIS_DIR" || return 0
-  git checkout --quiet --force --detach "refs/tags/$prev" || return 0
-  if TAG="$prev" docker compose pull --quiet; then
-    TAG="$prev" docker compose up -d --remove-orphans || true
-  else
-    log "previous backtestthis images for $prev unavailable, leaving running containers"
-  fi
-}
-
-deploy_code418() {
-  local tag="$1" prev="$2"
-  log "deploying code418 $tag"
-  cd "$CODE418_DIR"
-  git fetch --quiet --tags origin
-  git checkout --quiet --force --detach "refs/tags/$tag"
-  local files=(-f docker-compose.yml)
-  if [ -f docker-compose.prod.yml ]; then
-    files+=(-f docker-compose.prod.yml)
-  fi
-  if ! TAG="$tag" docker compose "${files[@]}" pull --quiet; then
-    log "code418 image pull failed for $tag"
-    return 1
-  fi
-  if ! TAG="$tag" docker compose "${files[@]}" up -d --remove-orphans; then
-    log "code418 compose up failed for $tag"
-    rollback_code418 "$prev"
+    log "backtestthis health check failed for $bt_tag"
+    rollback_all "$prev_bt" "$prev_c418"
     return 1
   fi
   if ! health_check "http://127.0.0.1:4180/api/state" 401 30; then
-    log "code418 health check failed for $tag, rolling back"
-    rollback_code418 "$prev"
+    log "code418 health check failed for $c418_tag"
+    rollback_all "$prev_bt" "$prev_c418"
     return 1
   fi
-  echo "$tag" > "$STATE_DIR/code418.tag"
-  log "code418 deployed $tag"
+  echo "$bt_tag" > "$STATE_DIR/backtestthis.tag"
+  echo "$c418_tag" > "$STATE_DIR/code418.tag"
+  log "deployed backtestthis=$bt_tag code418=$c418_tag"
 }
 
-rollback_code418() {
-  local prev="${1:-}"
-  [ -n "$prev" ] || return 0
-  log "rolling back code418 to $prev"
-  cd "$CODE418_DIR" || return 0
-  git checkout --quiet --force --detach "refs/tags/$prev" || return 0
-  local files=(-f docker-compose.yml)
-  if [ -f docker-compose.prod.yml ]; then
-    files+=(-f docker-compose.prod.yml)
-  fi
-  if TAG="$prev" docker compose "${files[@]}" pull --quiet; then
-    TAG="$prev" docker compose "${files[@]}" up -d --remove-orphans || true
-  else
-    log "previous code418 images for $prev unavailable, leaving running containers"
-  fi
-}
+sync_all() {
+  local bt_latest c418_latest prev_bt prev_c418 bt_target c418_target
+  bt_latest=$(latest_tag "$BT_REPO" || true)
+  c418_latest=$(latest_tag "$C418_REPO" || true)
+  prev_bt=$(cat "$STATE_DIR/backtestthis.tag" 2>/dev/null || true)
+  prev_c418=$(cat "$STATE_DIR/code418.tag" 2>/dev/null || true)
+  bt_target="${bt_latest:-$prev_bt}"
+  c418_target="${c418_latest:-$prev_c418}"
+  [ -n "$bt_target" ] || { log "no backtestthis release tags yet"; return 0; }
+  [ -n "$c418_target" ] || c418_target="latest"
 
-sync_backtestthis() {
-  local latest current
-  latest=$(latest_tag "$BT_REPO" || true)
-  [ -n "$latest" ] || { log "no release tags found for $BT_REPO"; return 0; }
-  current=$(cat "$STATE_DIR/backtestthis.tag" 2>/dev/null || true)
-  if [ -z "$current" ]; then
-    local head_tag=""
-    head_tag=$(git -C "$BACKTESTTHIS_DIR" describe --tags --exact-match 2>/dev/null || true)
-    if [ -n "$head_tag" ] && [ "$head_tag" = "$latest" ]; then
-      echo "$latest" > "$STATE_DIR/backtestthis.tag"
-      return 0
-    fi
-    current=$(cat "$STATE_DIR/backtestthis.tag" 2>/dev/null || true)
-  fi
-  if [ "$latest" = "$current" ]; then
+  if [ "$bt_target" = "$prev_bt" ] && [ "$c418_target" = "$prev_c418" ]; then
     return 0
   fi
-  deploy_backtestthis "$latest" "$current" || true
+  deploy_all "$bt_target" "$c418_target" "$prev_bt" "$prev_c418" || true
 }
 
-sync_code418() {
-  local latest current
-  latest=$(latest_tag "$C418_REPO" || true)
-  [ -n "$latest" ] || return 0
-  current=$(cat "$STATE_DIR/code418.tag" 2>/dev/null || true)
-  if [ "$latest" = "$current" ]; then
-    return 0
-  fi
-  deploy_code418 "$latest" "$current" || true
-}
-
-# Each application is independent: a failed deploy of one does not block the other.
-sync_backtestthis
-sync_code418
+sync_all
