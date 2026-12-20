@@ -12,6 +12,10 @@ COPY maintenance/ ./maintenance/
 RUN cd maintenance && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/maintenance ./cmd/maintenance
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata
+# Сертификаты — HTTPS к биржам; tzdata — cron-расписаниям с часовым поясом.
+# Непривилегированный пользователь без домашнего каталога: контейнеру запись
+# в файловую систему не нужна.
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 10001 maintenance
+USER maintenance
 COPY --from=builder /out/maintenance /usr/local/bin/maintenance
 ENTRYPOINT ["/usr/local/bin/maintenance"]

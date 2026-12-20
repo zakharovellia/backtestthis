@@ -793,7 +793,11 @@ func TestFinamScrubsTheSecretAndTheJWT(t *testing.T) {
 				w.WriteHeader(test.status)
 				_, _ = fmt.Fprintf(w, test.body, secret, r.Header.Get("Authorization"))
 			})
-			client := quoteload.NewFinam(credsFor("finam", server.URL, secret), server.Client())
+			// The 503 case would otherwise spend the production backoff (eleven
+			// seconds of pauses); a two-attempt policy with tiny delays keeps the
+			// test about scrubbing, not about pacing.
+			client := quoteload.NewFinam(credsFor("finam", server.URL, secret), server.Client()).
+				WithRetry(quoteload.RetryPolicy{Attempts: 2, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
 			_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 				Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
 				Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,

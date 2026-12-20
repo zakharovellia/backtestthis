@@ -317,6 +317,7 @@ func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any)
 		return err
 	}
 	err = f.client.jsonGet(ctx, address, map[string]string{"Authorization": "Bearer " + jwt}, dst)
+	firstJWT := jwt
 	if unauthorizedAnswer(err) {
 		// An expired session is not a refusal of the request: drop the cached
 		// JWT, open a new one, and repeat the request once.
@@ -330,7 +331,7 @@ func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any)
 	if err == nil {
 		return nil
 	}
-	return sanitize(f.classify(err), secret, jwt)
+	return sanitize(f.classify(err), secret, firstJWT, jwt)
 }
 
 // unauthorizedAnswer reports whether the answer is the API's 401.
