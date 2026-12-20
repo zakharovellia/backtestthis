@@ -2,7 +2,7 @@
 
 Деплой это SSH-шаг из GitHub Actions. Workflow `Build and deploy` собирает образы в
 GHCR, затем на сервере обновляет репозиторий до собранного коммита, тянет образы с
-новым тегом и поднимает `docker_compose.server.yml`. Сервис `migrate` внутри
+новым тегом и поднимает `compose.yaml`. Сервис `migrate` внутри
 compose накатывает `sql/backend/001_init.sql`: схему и стартовые данные (провайдеры,
 биржи, расписания). Отдельный шаг не нужен, секреты подключений остаются только
 в интерфейсе.
@@ -10,6 +10,19 @@ compose накатывает `sql/backend/001_init.sql`: схему и стар�
 Приложение не хранит секретов в GitHub. Единственные секреты CI это доступ к
 серверу. Значения приложения лежат в `/opt/backtestthis/.env` и передаются туда
 один раз.
+
+## Локальный запуск
+
+Тот же `compose.yaml` поднимает стек без серверных переменных:
+
+```bash
+docker compose up -d
+```
+
+При первом запуске образы собираются из исходников, `TAG` по умолчанию `local`. После
+правок Dockerfile запускайте `docker compose up -d --build`. Dashboard слушает
+`http://localhost:3000`; postgres, redis, backend и streamer доступны только на
+loopback.
 
 ## Первая настройка сервера
 
@@ -26,14 +39,18 @@ compose накатывает `sql/backend/001_init.sql`: схему и стар�
 ```
 IMAGE_NAMESPACE=zakharovellia/backtestthis
 POSTGRES_PASSWORD=<пароль локальной базы>
+DASHBOARD_BIND=127.0.0.1
 DASHBOARD_PORT=3000
+AUTH_COOKIE_SECURE=true
 LOG_LEVEL=info
 PROVIDER_SECRETS_KEY=<base64, 32 байта>
 GITHUB_CLIENT_ID=<id>
 GITHUB_CLIENT_SECRET=<secret>
 AUTH_CALLBACK_URL=https://<домен>/api/AuthCallback
-# TAG присваивает CI на каждом деплое, вручную можно не писать
+# TAG присваивает CI на каждом деплое; для ручной команды передавайте его в строке запуска
 ```
+
+`PROVIDER_SECRETS_KEY` и `POSTGRES_PASSWORD` обязательны: у обоих в compose есть дефолт для клона без `.env`, поэтому deploy.yml проверяет их наличие до деплоя.
 
 Передать его на сервер можно двумя способами, оба шифруют канал.
 
@@ -54,6 +71,8 @@ AUTH_CALLBACK_URL=https://<домен>/api/AuthCallback
           cat > .env.deploy <<EOF
           IMAGE_NAMESPACE=zakharovellia/backtestthis
           POSTGRES_PASSWORD=$POSTGRES_PASSWORD
+          DASHBOARD_BIND=127.0.0.1
+          AUTH_COOKIE_SECURE=true
           PROVIDER_SECRETS_KEY=$PROVIDER_SECRETS_KEY
           GITHUB_CLIENT_ID=$GITHUB_CLIENT_ID
           GITHUB_CLIENT_SECRET=$GITHUB_CLIENT_SECRET
@@ -81,5 +100,8 @@ GitHub не хранятся вообще.
 
 ```bash
 cd /opt/backtestthis
-TAG=<прежний тег> docker compose -f docker_compose.server.yml up -d --remove-orphans
+TAG=<прежний тег> docker compose pull
+TAG=<прежний тег> docker compose up -d --remove-orphans
 ```
+
+`pull` обязателен: без него compose может собрать образ из исходников checkout вместо скачивания.

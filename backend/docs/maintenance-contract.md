@@ -280,8 +280,8 @@ type QuoteLoader interface {
 
 - `maintenance/cmd/maintenance/Dockerfile` — статическая сборка, контекст — корень
   репозитория, как у `backend` и `streamer`.
-- `docker_compose.yml` и `docker_compose.server.yml` — сервис `maintenance`,
-  зависит от `migrate` (успешно завершён) и `redis` (healthy).
+- `compose.yaml` — сервис `maintenance`, зависит от `migrate` (успешно завершён)
+  и `redis` (healthy); один файл и для локального запуска, и для сервера.
 - `.github/workflows/deploy.yml` — образ `maintenance` в матрице сборки GHCR.
 - `backend/scripts/test-pg.sh` — поднимает PostgreSQL и Redis, гоняет
   интеграционные тесты.
