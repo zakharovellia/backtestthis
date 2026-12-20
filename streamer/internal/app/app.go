@@ -10,13 +10,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/calendar"
-	"github.com/zakharovellia/trading_helper/streamer/internal/model"
-	"github.com/zakharovellia/trading_helper/streamer/internal/pipeline"
-	"github.com/zakharovellia/trading_helper/streamer/internal/provider"
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
-	"github.com/zakharovellia/trading_helper/streamer/internal/vault"
-	"github.com/zakharovellia/trading_helper/streamer/internal/watch"
+	"github.com/zakharovellia/backtestthis/streamer/internal/calendar"
+	"github.com/zakharovellia/backtestthis/streamer/internal/model"
+	"github.com/zakharovellia/backtestthis/streamer/internal/pipeline"
+	"github.com/zakharovellia/backtestthis/streamer/internal/provider"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
+	"github.com/zakharovellia/backtestthis/streamer/internal/watch"
 )
 
 // Options — зависимости приложения.

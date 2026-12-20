@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/vault"
+	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
 // testSchemaSQL повторяет минимально нужные колонки таблиц 001, 003, 004, 006.

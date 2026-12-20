@@ -9,7 +9,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/model"
+	"github.com/zakharovellia/backtestthis/streamer/internal/model"
 )
 
 func newTestPipeline(t *testing.T) (*Pipeline, *miniredis.Miniredis) {
@@ -133,5 +133,98 @@ func TestLastBar(t *testing.T) {
 	}
 	if !last.Equal(start.Add(5 * time.Minute)) {
 		t.Fatalf("последняя минута: %s", last)
+	}
+}
+
+func TestSameMinuteReplacesWindowMember(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	start := now.Add(-3 * time.Minute)
+	first := bar(start)
+	revised := bar(start)
+	revised.Close = 99
+	revised.Volume = 42
+
+	cases := []struct {
+		name  string
+		write func(ctx context.Context, p *Pipeline, bar model.Bar) error
+	}{
+		{"Append", func(ctx context.Context, p *Pipeline, bar model.Bar) error {
+			return p.Append(ctx, "SBER", bar)
+		}},
+		{"Push", func(ctx context.Context, p *Pipeline, bar model.Bar) error {
+			return p.Push(ctx, "SBER", model.Tick{Bar: bar, Closed: true})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline, server := newTestPipelineAt(t, now)
+			ctx := context.Background()
+			if err := tc.write(ctx, pipeline, first); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(ctx, pipeline, revised); err != nil {
+				t.Fatal(err)
+			}
+
+			members, err := server.ZMembers(model.BarsKey("SBER"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(members) != 1 {
+				t.Fatalf("членов окна: %d, ожидался 1", len(members))
+			}
+			var stored model.Bar
+			if err := json.Unmarshal([]byte(members[0]), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Close != 99 || stored.Volume != 42 {
+				t.Fatalf("в окне осталась старая свеча: %+v", stored)
+			}
+		})
+	}
+}
+
+func TestFormingOpenExpires(t *testing.T) {
+	pipeline, server := newTestPipeline(t)
+	ctx := context.Background()
+	start := time.Date(2026, 12, 3, 10, 17, 0, 0, time.UTC)
+
+	if err := pipeline.Push(ctx, "SBER", model.Tick{Bar: bar(start)}); err != nil {
+		t.Fatal(err)
+	}
+	if !server.Exists(model.OpenKey("SBER")) {
+		t.Fatal("формирующийся снапшот не записан")
+	}
+
+	server.FastForward(FormingTTL + time.Second)
+	if server.Exists(model.OpenKey("SBER")) {
+		t.Fatal("формирующийся снапшот не протух за FormingTTL")
+	}
+}
+
+func TestClosedOpenSurvivesFormingTTL(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	pipeline, server := newTestPipelineAt(t, now)
+	ctx := context.Background()
+
+	if err := pipeline.Push(ctx, "SBER", model.Tick{Bar: bar(now.Add(-time.Minute)), Closed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !server.Exists(model.OpenKey("SBER")) {
+		t.Fatal("закрытый снапшот не записан")
+	}
+	if members, err := server.ZMembers(model.BarsKey("SBER")); err != nil {
+		t.Fatal(err)
+	} else if len(members) != 1 {
+		t.Fatalf("членов окна: %d, ожидался 1", len(members))
+	}
+
+	server.FastForward(FormingTTL + time.Second)
+	if !server.Exists(model.OpenKey("SBER")) {
+		t.Fatal("закрытый снапшот протух за FormingTTL")
+	}
+	server.FastForward(ClosedTTL)
+	if server.Exists(model.OpenKey("SBER")) {
+		t.Fatal("закрытый снапшот не протух за ClosedTTL")
 	}
 }

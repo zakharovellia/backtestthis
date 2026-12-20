@@ -8,7 +8,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
 // Stream — поток одного инструмента: подписка, чтение кадров, keep-alive и

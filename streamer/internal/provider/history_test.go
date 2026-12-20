@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
 func TestHyperliquidHistory(t *testing.T) {

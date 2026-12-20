@@ -100,7 +100,7 @@ func FromEnv() (*Config, error) {
 	}
 	return &Config{
 		DB: DB{
-			Host:     str("DB_HOST", "localhost"),
+			Host:     trimmed("DB_HOST", "localhost"),
 			Port:     dbPort,
 			User:     str("DB_USER", "worker"),
 			Password: str("DB_PASSWORD", ""),
@@ -108,7 +108,7 @@ func FromEnv() (*Config, error) {
 			Schema:   schema,
 		},
 		Redis: Redis{
-			Host:     str("REDIS_HOST", "localhost"),
+			Host:     trimmed("REDIS_HOST", "localhost"),
 			Port:     redisPort,
 			Password: str("REDIS_PASSWORD", ""),
 			DB:       int(redisDB),
@@ -126,6 +126,12 @@ func str(name, def string) string {
 		return value
 	}
 	return def
+}
+
+// trimmed читает значение и убирает обрамляющие пробелы там, где они не значат
+// ничего: адреса и имя схемы приходят из env с лишними пробелами.
+func trimmed(name, def string) string {
+	return strings.TrimSpace(str(name, def))
 }
 
 func integer(name string, def int64) (int64, error) {
@@ -171,16 +177,17 @@ func addr(name, def string) (string, error) {
 }
 
 func schemaIdent(name, def string) (string, error) {
-	value := str(name, def)
+	value := trimmed(name, def)
 	if value == "" {
 		return "", fmt.Errorf("%s: пустой идентификатор", name)
 	}
-	for _, c := range value {
+	for i, c := range value {
 		isLetter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 		isDigit := c >= '0' && c <= '9'
-		if !isLetter && !isDigit && c != '_' {
-			return "", fmt.Errorf("%s: недопустимый идентификатор %q", name, value)
+		if isLetter || c == '_' || (i > 0 && isDigit) {
+			continue
 		}
+		return "", fmt.Errorf("%s: недопустимый идентификатор %q", name, value)
 	}
 	return value, nil
 }

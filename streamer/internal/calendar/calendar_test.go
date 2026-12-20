@@ -3,6 +3,8 @@ package calendar
 import (
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func testCalendar(t *testing.T) *Calendar {
@@ -122,5 +124,59 @@ func TestUnknownExchangeClosed(t *testing.T) {
 	calendar := testCalendar(t)
 	if calendar.Open("UNKNOWN", time.Now()) {
 		t.Fatal("неизвестная биржа закрыта")
+	}
+}
+
+func pgTime(at time.Duration) pgtype.Time {
+	return pgtype.Time{Microseconds: int64(at / time.Microsecond), Valid: true}
+}
+
+func TestSessionWindow(t *testing.T) {
+	cases := []struct {
+		name       string
+		start, end pgtype.Time
+		ok         bool
+		want       window
+	}{
+		{"полные границы", pgTime(10 * time.Hour), pgTime(14 * time.Hour), true, window{start: 10 * time.Hour, end: 14 * time.Hour}},
+		{"NULL start_time", pgtype.Time{}, pgTime(14 * time.Hour), false, window{}},
+		{"NULL end_time", pgTime(10 * time.Hour), pgtype.Time{}, false, window{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := sessionWindow(tc.start, tc.end)
+			if ok != tc.ok {
+				t.Fatalf("sessionWindow ok = %v, ожидалось %v", ok, tc.ok)
+			}
+			if got != tc.want {
+				t.Fatalf("sessionWindow = %+v, ожидалось %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNullSessionKeepsWeekdayClosed(t *testing.T) {
+	moscow, err := time.LoadLocation("Europe/Moscow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := exchange{
+		location: moscow,
+		sessions: map[int][]window{},
+		special:  map[string]specialDay{},
+		holidays: map[string]bool{},
+	}
+	for _, bounds := range []struct{ start, end pgtype.Time }{
+		{pgtype.Time{}, pgTime(14 * time.Hour)},
+		{pgTime(10 * time.Hour), pgtype.Time{}},
+	} {
+		if entry, ok := sessionWindow(bounds.start, bounds.end); ok {
+			ex.sessions[1] = append(ex.sessions[1], entry)
+		}
+	}
+	calendar := &Calendar{exchanges: map[string]exchange{"MOEX": ex}}
+	monday := time.Date(2026, 12, 7, 12, 0, 0, 0, moscow)
+	if calendar.Open("MOEX", monday) {
+		t.Fatal("недельная сессия с NULL-границей не должна открывать день")
 	}
 }

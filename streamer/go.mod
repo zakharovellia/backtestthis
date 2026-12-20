@@ -1,4 +1,4 @@
-module github.com/zakharovellia/trading_helper/streamer
+module github.com/zakharovellia/backtestthis/streamer
 
 go 1.27
 

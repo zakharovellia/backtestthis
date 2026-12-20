@@ -76,15 +76,3 @@ func BarsKey(symbol string) string {
 func MinuteStart(at time.Time) time.Time {
 	return at.UTC().Truncate(time.Minute)
 }
-
-// HourStart — начало часа UTC.
-func HourStart(at time.Time) time.Time {
-	return at.UTC().Truncate(time.Hour)
-}
-
-// DayStart — начало торговой даты в таймзоне биржи: дневной бар хранится
-// одной строкой на торговую дату биржи.
-func DayStart(at time.Time, location *time.Location) time.Time {
-	local := at.In(location)
-	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)
-}

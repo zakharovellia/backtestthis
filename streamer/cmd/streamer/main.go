@@ -14,11 +14,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/app"
-	"github.com/zakharovellia/trading_helper/streamer/internal/config"
-	"github.com/zakharovellia/trading_helper/streamer/internal/health"
-	"github.com/zakharovellia/trading_helper/streamer/internal/pipeline"
-	"github.com/zakharovellia/trading_helper/streamer/internal/vault"
+	"github.com/zakharovellia/backtestthis/streamer/internal/app"
+	"github.com/zakharovellia/backtestthis/streamer/internal/config"
+	"github.com/zakharovellia/backtestthis/streamer/internal/health"
+	"github.com/zakharovellia/backtestthis/streamer/internal/pipeline"
+	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
 func main() {

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/model"
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/model"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
 // Finam — поток минутных свечей WS /ws и история /v1/instruments/{symbol}/bars;

@@ -135,6 +135,15 @@ func duration(value pgtype.Time) time.Duration {
 	return time.Duration(value.Microseconds) * time.Microsecond
 }
 
+// sessionWindow переводит nullable-времена сессии в окно. NULL-граница означает
+// отсутствие сессии: без неё окно вышло бы нулевым и открыло бы весь день.
+func sessionWindow(start, end pgtype.Time) (window, bool) {
+	if !start.Valid || !end.Valid {
+		return window{}, false
+	}
+	return window{start: duration(start), end: duration(end)}, true
+}
+
 func (c *Calendar) loadExchanges(ctx context.Context, pool *pgxpool.Pool) error {
 	rows, err := pool.Query(ctx, `SELECT code, timezone, is_24_7 FROM exchanges`)
 	if err != nil {
@@ -179,7 +188,11 @@ func (c *Calendar) loadSessions(ctx context.Context, pool *pgxpool.Pool) error {
 		if !ok {
 			continue
 		}
-		ex.sessions[weekday] = append(ex.sessions[weekday], window{start: duration(start), end: duration(end)})
+		entry, ok := sessionWindow(start, end)
+		if !ok {
+			continue
+		}
+		ex.sessions[weekday] = append(ex.sessions[weekday], entry)
 	}
 	return rows.Err()
 }
@@ -205,8 +218,10 @@ func (c *Calendar) loadSpecial(ctx context.Context, pool *pgxpool.Pool) error {
 		key := date.Format("2006-01-02")
 		day := ex.special[key]
 		day.closed = day.closed || closed
-		if !closed && start.Valid && end.Valid {
-			day.windows = append(day.windows, window{start: duration(start), end: duration(end)})
+		if !closed {
+			if entry, ok := sessionWindow(start, end); ok {
+				day.windows = append(day.windows, entry)
+			}
 		}
 		ex.special[key] = day
 	}

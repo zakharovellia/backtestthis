@@ -6,32 +6,13 @@ import (
 	"time"
 )
 
-func TestGrid(t *testing.T) {
+func TestMinuteStart(t *testing.T) {
 	at, err := time.Parse(time.RFC3339, "2026-12-03T10:17:43+03:00")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := MinuteStart(at); !got.Equal(time.Date(2026, 12, 3, 7, 17, 0, 0, time.UTC)) {
 		t.Fatalf("MinuteStart: %s", got)
-	}
-	if got := HourStart(at); !got.Equal(time.Date(2026, 12, 3, 7, 0, 0, 0, time.UTC)) {
-		t.Fatalf("HourStart: %s", got)
-	}
-}
-
-func TestDayStartUsesExchangeTimezone(t *testing.T) {
-	moscow, err := time.LoadLocation("Europe/Moscow")
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, err := time.Parse(time.RFC3339, "2026-12-03T23:30:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := DayStart(at, moscow)
-	want := time.Date(2026, 12, 3, 21, 0, 0, 0, time.UTC)
-	if !got.Equal(want) {
-		t.Fatalf("DayStart: %s, ожидалось %s", got, want)
 	}
 }
 

@@ -13,8 +13,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/model"
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/model"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
 // Handler — приём обновления свечи инструмента.

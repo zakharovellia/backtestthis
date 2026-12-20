@@ -9,8 +9,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/model"
-	"github.com/zakharovellia/trading_helper/streamer/internal/providers"
+	"github.com/zakharovellia/backtestthis/streamer/internal/model"
+	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
 // Hyperliquid — поток свечей 1m по WS /ws и история /info (candleSnapshot).

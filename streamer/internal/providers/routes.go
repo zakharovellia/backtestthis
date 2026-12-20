@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zakharovellia/trading_helper/streamer/internal/vault"
+	"github.com/zakharovellia/backtestthis/streamer/internal/vault"
 )
 
 // Connection — служебное подключение провайдера (user_id IS NULL): настройки
