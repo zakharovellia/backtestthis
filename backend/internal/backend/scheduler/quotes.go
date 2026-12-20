@@ -60,14 +60,15 @@ func QuoteParamsSchema() []ParamField {
 // upper-cased, and empty entries dropped, and the defaults fill what is
 // absent.
 func DecodeQuoteParams(raw json.RawMessage) (QuoteParams, error) {
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = []byte(`{}`)
+	}
+	if trimmed[0] != '{' {
 		return QuoteParams{}, errors.New("params должен быть JSON-объектом")
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		raw = json.RawMessage(`{}`)
-	}
 	params := QuoteParams{DepthMode: DepthDays, DepthDays: DefaultQuoteDepthDays}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&params); err != nil {
 		return QuoteParams{}, err

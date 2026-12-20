@@ -61,22 +61,22 @@ func TestJobTypeViewCarriesMaintenanceFlag(t *testing.T) {
 		} `json:"types"`
 	}
 	decodeBody(t, rec, &body)
+	if len(body.Types) != 3 {
+		t.Fatalf("types %d, want 3", len(body.Types))
+	}
 	byType := map[string]bool{}
 	for _, typ := range body.Types {
 		byType[typ.Type] = typ.Maintenance
+		if !typ.Maintenance {
+			t.Errorf("type %s is not marked maintenance", typ.Type)
+		}
 	}
 	for _, code := range []string{scheduler.QuoteFinam, scheduler.QuoteBybit, scheduler.QuoteHyperliquid} {
 		if !byType[code] {
 			t.Errorf("type %s is not marked maintenance", code)
 		}
 	}
-	if byType["quotes.backfill"] {
-		t.Error("quotes.backfill is marked maintenance")
-	}
 	for _, typ := range body.Types {
-		if !typ.Maintenance {
-			continue
-		}
 		if typ.MinIntervalSeconds != scheduler.QuoteMinIntervalSeconds || typ.TimeoutSeconds != scheduler.QuoteTimeoutSeconds {
 			t.Errorf("type %s limits %d/%d", typ.Type, typ.MinIntervalSeconds, typ.TimeoutSeconds)
 		}
@@ -450,21 +450,13 @@ func TestAdminActionsWakeTheExecutor(t *testing.T) {
 		t.Errorf("wake-ups %d after cancelling, want 3", notifier.count())
 	}
 
-	// Creating a maintenance job must publish; creating a type the executor
-	// does not run must not.
+	// Creating another maintenance job must publish too.
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"bybit hourly","job_type":"quotes.bybit","schedule_kind":"interval","interval_seconds":3600}`,
+		`{"name":"hyperliquid hourly","job_type":"quotes.hyperliquid","schedule_kind":"interval","interval_seconds":3600}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	if notifier.count() != 4 {
 		t.Errorf("wake-ups %d after creating a quote job, want 4", notifier.count())
-	}
-	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"backfill nightly","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"0 0 3 * * *"}`,
-		withCookie(adminCookieToken))
-	assertStatus(t, rec, http.StatusOK)
-	if notifier.count() != 4 {
-		t.Errorf("wake-ups %d after creating a backend job, want no new signal", notifier.count())
 	}
 }
 

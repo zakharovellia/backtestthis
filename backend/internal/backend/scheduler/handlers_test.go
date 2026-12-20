@@ -169,9 +169,9 @@ func seedJob(store *fakeStore, job scheduler.Job) scheduler.Job {
 func intervalJob(name string) scheduler.Job {
 	seconds := 300
 	return scheduler.Job{
-		Name: name, JobType: "quotes.freshness.crypto", ScheduleKind: scheduler.KindInterval,
-		Enabled: true, OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
-		TimeoutSeconds: 300, MaxAttempts: 3, IntervalSeconds: &seconds, Params: json.RawMessage(`{}`),
+		Name: name, JobType: scheduler.QuoteFinam, ScheduleKind: scheduler.KindInterval,
+		Enabled: true, OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireRunOnce,
+		TimeoutSeconds: scheduler.QuoteTimeoutSeconds, MaxAttempts: 3, IntervalSeconds: &seconds, Params: json.RawMessage(`{}`),
 	}
 }
 
@@ -189,7 +189,7 @@ func TestSchedulerRoleMatrix(t *testing.T) {
 		{"FetchJobs", http.MethodGet, "/api/FetchJobs", "", http.StatusOK},
 		{"FetchJobRuns", http.MethodGet, "/api/FetchJobRuns", "", http.StatusOK},
 		{"CreateJob", http.MethodPost, "/api/CreateJob",
-			`{"name":"n","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`, http.StatusOK},
+			`{"name":"n","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`, http.StatusOK},
 		{"UpdateJob", http.MethodPut, "/api/UpdateJob",
 			`{"id":"%JOB%","updated_at":"%UPD%","name":"n2"}`, http.StatusOK},
 		{"DeleteJob", http.MethodPost, "/api/DeleteJob", `{"id":"%JOB%"}`, http.StatusNoContent},
@@ -273,8 +273,8 @@ func TestFetchJobTypes(t *testing.T) {
 		Types []typeView `json:"types"`
 	}
 	decodeBody(t, rec, &body)
-	if len(body.Types) != 8 {
-		t.Fatalf("types %d, want 8", len(body.Types))
+	if len(body.Types) != 3 {
+		t.Fatalf("types %d, want 3", len(body.Types))
 	}
 	byType := map[string]typeView{}
 	for _, typ := range body.Types {
@@ -285,19 +285,29 @@ func TestFetchJobTypes(t *testing.T) {
 		if typ.ParamsSchema.Fields == nil {
 			t.Errorf("type %s renders no fields array", typ.Type)
 		}
-		if !scheduler.IsMaintenanceJobType(typ.Type) && len(typ.ParamsSchema.Fields) != 0 {
-			t.Errorf("type %s declares fields %v, want none", typ.Type, typ.ParamsSchema.Fields)
+		if len(typ.ParamsSchema.Fields) != 3 {
+			t.Errorf("type %s declares %d fields, want 3", typ.Type, len(typ.ParamsSchema.Fields))
+		}
+		if !scheduler.IsMaintenanceJobType(typ.Type) {
+			t.Errorf("type %s is not routed to maintenance", typ.Type)
 		}
 	}
-	crypto := byType["quotes.freshness.crypto"]
-	if crypto.MinIntervalSeconds != 60 || crypto.TimeoutSeconds != 300 || crypto.MaxAttempts != 3 {
-		t.Errorf("crypto %+v", crypto)
+	want := []string{scheduler.QuoteBybit, scheduler.QuoteFinam, scheduler.QuoteHyperliquid}
+	if len(body.Types) != len(want) {
+		t.Fatalf("types %d, want %d", len(body.Types), len(want))
 	}
-	if string(crypto.DefaultParams) != "{}" {
-		t.Errorf("crypto params %s, want {}", crypto.DefaultParams)
+	for i, code := range want {
+		if body.Types[i].Type != code {
+			t.Errorf("types[%d] = %q, want %q", i, body.Types[i].Type, code)
+		}
 	}
-	if _, ok := byType["quotes.backfill"]; !ok {
-		t.Error("quotes.backfill missing")
+	finam := byType[scheduler.QuoteFinam]
+	if finam.MinIntervalSeconds != scheduler.QuoteMinIntervalSeconds ||
+		finam.TimeoutSeconds != scheduler.QuoteTimeoutSeconds || finam.MaxAttempts != 3 {
+		t.Errorf("finam %+v", finam)
+	}
+	if string(finam.DefaultParams) != `{"symbols":[],"depth_mode":"days","depth_days":30}` {
+		t.Errorf("finam params %s, want quote defaults", finam.DefaultParams)
 	}
 }
 
@@ -316,7 +326,7 @@ func TestFetchJobsSortedSystemFirstLowerName(t *testing.T) {
 	finam := intervalJob("quotes.finam")
 	finam.IsSystem = true
 	finam.NextRunAt = &next
-	backfill := intervalJob("quotes.backfill")
+	backfill := intervalJob("quotes.bybit")
 	backfill.IsSystem = true
 	backfill.NextRunAt = &next
 	seedJob(store, finam)
@@ -346,7 +356,7 @@ func TestFetchJobsSortedSystemFirstLowerName(t *testing.T) {
 			t.Errorf("jobs[%d] marked system", i)
 		}
 	}
-	wantSystem := []string{"quotes.backfill", "quotes.finam"}
+	wantSystem := []string{"quotes.bybit", "quotes.finam"}
 	if len(body.SystemJobs) != len(wantSystem) {
 		t.Fatalf("system jobs %d, want %d", len(body.SystemJobs), len(wantSystem))
 	}
@@ -392,7 +402,7 @@ func TestCreateJobInterval(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"  e2e interval  ","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":120}`,
+		`{"name":"  e2e interval  ","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":120}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 
@@ -407,14 +417,14 @@ func TestCreateJobInterval(t *testing.T) {
 	if job.IntervalSeconds == nil || *job.IntervalSeconds != 120 {
 		t.Errorf("interval_seconds %+v", job.IntervalSeconds)
 	}
-	if job.TimeoutSeconds != 300 || job.MaxAttempts != 3 {
-		t.Errorf("limits %d/%d, want 300/3", job.TimeoutSeconds, job.MaxAttempts)
+	if job.TimeoutSeconds != scheduler.QuoteTimeoutSeconds || job.MaxAttempts != 3 {
+		t.Errorf("limits %d/%d, want %d/3", job.TimeoutSeconds, job.MaxAttempts, scheduler.QuoteTimeoutSeconds)
 	}
-	if job.OverlapPolicy != scheduler.PolicyForbid || job.MisfirePolicy != scheduler.MisfireSkip {
+	if job.OverlapPolicy != scheduler.PolicyForbid || job.MisfirePolicy != scheduler.MisfireRunOnce {
 		t.Errorf("policies %s/%s", job.OverlapPolicy, job.MisfirePolicy)
 	}
-	if string(job.Params) != "{}" {
-		t.Errorf("params %s, want {}", job.Params)
+	if string(job.Params) != `{"symbols":[],"depth_mode":"days","depth_days":30}` {
+		t.Errorf("params %s, want quote defaults", job.Params)
 	}
 	if job.NextRunAt == nil {
 		t.Fatal("next_run_at missing")
@@ -436,7 +446,7 @@ func TestCreateJobCronDefaultsTimezone(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"nightly","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"0 0 3 * * *"}`,
+		`{"name":"nightly","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"0 0 3 * * *"}`,
 		withBearer(jobsBearerToken))
 	assertStatus(t, rec, http.StatusOK)
 
@@ -461,7 +471,7 @@ func TestCreateJobOnceStoresRunAt(t *testing.T) {
 	handler := newSchedulerServer(store)
 	runAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second).Format(time.RFC3339)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		fmt.Sprintf(`{"name":"one-shot","job_type":"quotes.freshness.moex","schedule_kind":"once","run_at":%q}`, runAt),
+		fmt.Sprintf(`{"name":"one-shot","job_type":"quotes.hyperliquid","schedule_kind":"once","run_at":%q}`, runAt),
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 
@@ -482,24 +492,24 @@ func TestCreateJobValidationTable(t *testing.T) {
 		status int
 		detail string
 	}{
-		{"blank name", `{"name":"   ","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`, 422, "Имя задания должно быть от 1 до 120 символов после обрезки пробелов"},
-		{"long name", `{"name":"` + strings.Repeat("ж", 121) + `","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`, 422, "Имя задания должно быть от 1 до 120 символов после обрезки пробелов"},
+		{"blank name", `{"name":"   ","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`, 422, "Имя задания должно быть от 1 до 120 символов после обрезки пробелов"},
+		{"long name", `{"name":"` + strings.Repeat("ж", 121) + `","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`, 422, "Имя задания должно быть от 1 до 120 символов после обрезки пробелов"},
 		{"missing job_type", `{"name":"x","schedule_kind":"interval","interval_seconds":60}`, 422, ""},
 		{"unknown job_type", `{"name":"x","job_type":"quotes.nope","schedule_kind":"interval","interval_seconds":60}`, 422, "Неизвестный тип задания: quotes.nope"},
-		{"unknown schedule_kind", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"weekly","interval_seconds":60}`, 422, "Неизвестный вид расписания: weekly"},
-		{"cron without expr", `{"name":"x","job_type":"quotes.backfill","schedule_kind":"cron"}`, 422, "Не указано cron-выражение"},
-		{"cron five fields", `{"name":"x","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"0 0 3 * *"}`, 422, "Некорректное cron-выражение: "},
-		{"cron bad fields", `{"name":"x","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"nope"}`, 422, "Некорректное cron-выражение: "},
-		{"cron tz in expr", `{"name":"x","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"CRON_TZ=UTC 0 0 3 * * *"}`, 422, "Часовой пояс задаётся полем timezone, а не в cron-выражении"},
-		{"cron bad tz", `{"name":"x","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"0 0 3 * * *","timezone":"Mars/Olympus"}`, 422, "Неизвестный часовой пояс: Mars/Olympus"},
-		{"interval missing", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval"}`, 422, "Не указан интервал запуска"},
-		{"interval below min", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":10}`, 422, "Интервал запуска меньше минимального для типа quotes.freshness.crypto (60 с)"},
-		{"once without run_at", `{"name":"x","job_type":"quotes.freshness.moex","schedule_kind":"once"}`, 422, "Не указано время запуска run_at"},
-		{"once in the past", `{"name":"x","job_type":"quotes.freshness.moex","schedule_kind":"once","run_at":"2020-01-01T00:00:00Z"}`, 422, "Время запуска run_at должно быть в будущем"},
-		{"bad overlap", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60,"overlap_policy":"queue"}`, 422, "Неизвестная политика пересечения запусков: queue"},
-		{"bad misfire", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60,"misfire_policy":"drop"}`, 422, "Неизвестная политика пропуска запусков: drop"},
-		{"params unknown field", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60,"params":{"symbol":"BTCUSDT"}}`, 422, "Некорректные параметры задания: тип задания не принимает параметров"},
-		{"params array", `{"name":"x","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60,"params":[]}`, 422, "Некорректные параметры задания: params должен быть JSON-объектом"},
+		{"unknown schedule_kind", `{"name":"x","job_type":"quotes.finam","schedule_kind":"weekly","interval_seconds":60}`, 422, "Неизвестный вид расписания: weekly"},
+		{"cron without expr", `{"name":"x","job_type":"quotes.bybit","schedule_kind":"cron"}`, 422, "Не указано cron-выражение"},
+		{"cron five fields", `{"name":"x","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"0 0 3 * *"}`, 422, "Некорректное cron-выражение: "},
+		{"cron bad fields", `{"name":"x","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"nope"}`, 422, "Некорректное cron-выражение: "},
+		{"cron tz in expr", `{"name":"x","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"CRON_TZ=UTC 0 0 3 * * *"}`, 422, "Часовой пояс задаётся полем timezone, а не в cron-выражении"},
+		{"cron bad tz", `{"name":"x","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"0 0 3 * * *","timezone":"Mars/Olympus"}`, 422, "Неизвестный часовой пояс: Mars/Olympus"},
+		{"interval missing", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval"}`, 422, "Не указан интервал запуска"},
+		{"interval below min", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":10}`, 422, "Интервал запуска меньше минимального для типа quotes.finam (60 с)"},
+		{"once without run_at", `{"name":"x","job_type":"quotes.hyperliquid","schedule_kind":"once"}`, 422, "Не указано время запуска run_at"},
+		{"once in the past", `{"name":"x","job_type":"quotes.hyperliquid","schedule_kind":"once","run_at":"2020-01-01T00:00:00Z"}`, 422, "Время запуска run_at должно быть в будущем"},
+		{"bad overlap", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60,"overlap_policy":"queue"}`, 422, "Неизвестная политика пересечения запусков: queue"},
+		{"bad misfire", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60,"misfire_policy":"drop"}`, 422, "Неизвестная политика пропуска запусков: drop"},
+		{"params unknown field", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60,"params":{"symbol":"BTCUSDT"}}`, 422, "Некорректные параметры задания: "},
+		{"params array", `{"name":"x","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60,"params":[]}`, 422, "Некорректные параметры задания: params должен быть JSON-объектом"},
 	}
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
@@ -522,17 +532,17 @@ func TestCreateJobValidationTable(t *testing.T) {
 func TestCreateJobNameLimitAndDuplicates(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
-	longOK := `{"name":"` + strings.Repeat("ж", 120) + `","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`
+	longOK := `{"name":"` + strings.Repeat("ж", 120) + `","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob", longOK, withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"MY JOB","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"MY JOB","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"my job","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"my job","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusConflict)
 	assertDetail(t, rec, "Задание с таким именем уже существует")
@@ -542,13 +552,13 @@ func TestCreateJobIgnoresTimeoutAndAttempts(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"pinned","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60,"timeout_seconds":1,"max_attempts":99}`,
+		`{"name":"pinned","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60,"timeout_seconds":1,"max_attempts":99}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
 	decodeBody(t, rec, &job)
-	if job.TimeoutSeconds != 300 || job.MaxAttempts != 3 {
-		t.Errorf("limits %d/%d, want registry 300/3", job.TimeoutSeconds, job.MaxAttempts)
+	if job.TimeoutSeconds != scheduler.QuoteTimeoutSeconds || job.MaxAttempts != 3 {
+		t.Errorf("limits %d/%d, want registry %d/3", job.TimeoutSeconds, job.MaxAttempts, scheduler.QuoteTimeoutSeconds)
 	}
 }
 
@@ -556,7 +566,7 @@ func TestCreateJobDescription(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"described","description":"  Проверка свежести  ","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"described","description":"  Проверка свежести  ","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -567,7 +577,7 @@ func TestCreateJobDescription(t *testing.T) {
 
 	// Empty stays empty: the field is optional and may be blank.
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"blank","description":"","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"blank","description":"","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	decodeBody(t, rec, &job)
@@ -577,7 +587,7 @@ func TestCreateJobDescription(t *testing.T) {
 
 	// More than 200 runes after trimming is a 422.
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"long","description":"`+strings.Repeat("ж", 201)+`","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"long","description":"`+strings.Repeat("ж", 201)+`","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusUnprocessableEntity)
 	assertDetail(t, rec, "Описание задания не может превышать 200 символов")
@@ -588,7 +598,7 @@ func TestUpdateJobDescriptionPartial(t *testing.T) {
 	store.setClock(time.Now().UTC())
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"desc-partial","description":"before","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"desc-partial","description":"before","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -622,7 +632,7 @@ func TestUpdateJobStaleTimestampConflicts(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"lock","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"lock","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -645,7 +655,7 @@ func TestUpdateJobHappyPathAndPartialSemantics(t *testing.T) {
 	store.setClock(time.Now().UTC())
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"partial","job_type":"quotes.freshness.moex","schedule_kind":"interval","interval_seconds":120,"timezone":"UTC","cron_expr":"0 0 3 * * *"}`,
+		`{"name":"partial","job_type":"quotes.hyperliquid","schedule_kind":"interval","interval_seconds":120,"timezone":"UTC","cron_expr":"0 0 3 * * *"}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -666,8 +676,8 @@ func TestUpdateJobHappyPathAndPartialSemantics(t *testing.T) {
 	if updated.IntervalSeconds == nil || *updated.IntervalSeconds != 120 {
 		t.Errorf("interval_seconds %+v, want unchanged 120", updated.IntervalSeconds)
 	}
-	if string(updated.Params) != `{}` {
-		t.Errorf("params %s, want default {}", updated.Params)
+	if string(updated.Params) != `{"symbols":[],"depth_mode":"days","depth_days":30}` {
+		t.Errorf("params %s, want quote defaults", updated.Params)
 	}
 	before, err := time.Parse(time.RFC3339, job.UpdatedAt)
 	if err != nil {
@@ -703,7 +713,7 @@ func TestUpdateJobNullClearsCronTimezone(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"zoned","job_type":"quotes.backfill","schedule_kind":"cron","cron_expr":"0 0 3 * * *","timezone":"UTC"}`,
+		`{"name":"zoned","job_type":"quotes.bybit","schedule_kind":"cron","cron_expr":"0 0 3 * * *","timezone":"UTC"}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -732,7 +742,7 @@ func TestUpdateJobExpiredOnceStaysEditable(t *testing.T) {
 	past := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	job := seedJob(store, scheduler.Job{
-		Name: "expired", JobType: "quotes.freshness.moex", ScheduleKind: scheduler.KindOnce,
+		Name: "expired", JobType: "quotes.hyperliquid", ScheduleKind: scheduler.KindOnce,
 		Enabled: true, OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
 		TimeoutSeconds: 300, MaxAttempts: 3, RunAt: &past, Params: json.RawMessage(`{}`),
 	})
@@ -776,7 +786,7 @@ func TestUpdateJobTypeChangeConflicts(t *testing.T) {
 	job := seedJob(store, intervalJob("typed"))
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
-		fmt.Sprintf(`{"id":%q,"updated_at":%q,"job_type":"quotes.reconcile"}`, job.ID, job.UpdatedAt.Format(time.RFC3339)),
+		fmt.Sprintf(`{"id":%q,"updated_at":%q,"job_type":"quotes.bybit"}`, job.ID, job.UpdatedAt.Format(time.RFC3339)),
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusConflict)
 	assertDetail(t, rec, "Нельзя менять тип задания")
@@ -784,7 +794,7 @@ func TestUpdateJobTypeChangeConflicts(t *testing.T) {
 
 func TestUpdateJobSystemGate(t *testing.T) {
 	store := newFakeStore()
-	system := intervalJob("quotes.freshness.crypto")
+	system := intervalJob("quotes.finam")
 	system.IsSystem = true
 	system = seedJob(store, system)
 	handler := newSchedulerServer(store)
@@ -810,7 +820,7 @@ func TestUpdateJobKindChangeClearsOldFields(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"switcher","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":120}`,
+		`{"name":"switcher","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":120}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -844,7 +854,7 @@ func TestUpdateJobRevalidatesLikeCreate(t *testing.T) {
 	handler := newSchedulerServer(store)
 	seedJob(store, intervalJob("dupe"))
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"strict","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"strict","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -854,7 +864,7 @@ func TestUpdateJobRevalidatesLikeCreate(t *testing.T) {
 		fmt.Sprintf(`{"id":%q,"updated_at":%q,"interval_seconds":10}`, job.ID, job.UpdatedAt),
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusUnprocessableEntity)
-	assertDetail(t, rec, "Интервал запуска меньше минимального для типа quotes.freshness.crypto (60 с)")
+	assertDetail(t, rec, "Интервал запуска меньше минимального для типа quotes.finam (60 с)")
 
 	rec = doJSONRequest(t, handler, http.MethodPut, "/api/UpdateJob",
 		fmt.Sprintf(`{"id":%q,"updated_at":%q,"name":"dupe"}`, job.ID, job.UpdatedAt),
@@ -867,7 +877,7 @@ func TestDeleteJobCancelsRunsAndStaysIdempotent(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"doomed","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"doomed","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var job jobView
@@ -914,14 +924,14 @@ func TestRunJobNow(t *testing.T) {
 	store := newFakeStore()
 	handler := newSchedulerServer(store)
 	rec := doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"forbid","job_type":"quotes.freshness.crypto","schedule_kind":"interval","interval_seconds":60}`,
+		`{"name":"forbid","job_type":"quotes.finam","schedule_kind":"interval","interval_seconds":60}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var forbid jobView
 	decodeBody(t, rec, &forbid)
 
 	rec = doJSONRequest(t, handler, http.MethodPost, "/api/CreateJob",
-		`{"name":"allow","job_type":"quotes.freshness.moex","schedule_kind":"interval","interval_seconds":60,"overlap_policy":"allow"}`,
+		`{"name":"allow","job_type":"quotes.hyperliquid","schedule_kind":"interval","interval_seconds":60,"overlap_policy":"allow"}`,
 		withCookie(adminCookieToken))
 	assertStatus(t, rec, http.StatusOK)
 	var allow jobView

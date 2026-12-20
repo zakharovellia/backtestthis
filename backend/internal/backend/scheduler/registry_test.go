@@ -10,53 +10,45 @@ import (
 
 func TestJobTypesCatalog(t *testing.T) {
 	types := scheduler.JobTypes()
-	if len(types) != 8 {
-		t.Fatalf("types %d, want 8", len(types))
+	if len(types) != 3 {
+		t.Fatalf("types %d, want 3", len(types))
 	}
 	wantOrder := []string{
-		"quotes.backfill",
-		"quotes.bybit",
-		"quotes.finam",
-		"quotes.freshness.crypto",
-		"quotes.freshness.moex",
-		"quotes.freshness.moex-night",
-		"quotes.hyperliquid",
-		"quotes.reconcile",
+		scheduler.QuoteBybit,
+		scheduler.QuoteFinam,
+		scheduler.QuoteHyperliquid,
 	}
 	for i, want := range wantOrder {
 		if types[i].Code != want {
 			t.Errorf("position %d: %q, want %q", i, types[i].Code, want)
 		}
+		if !types[i].Maintenance {
+			t.Errorf("type %s is not marked maintenance", types[i].Code)
+		}
+		if types[i].Title == "" || types[i].Description == "" {
+			t.Errorf("type %s title or description empty", types[i].Code)
+		}
+		if len(types[i].ParamsSchema) != 3 {
+			t.Errorf("type %s params fields %v, want 3", types[i].Code, types[i].ParamsSchema)
+		}
+		if types[i].MinIntervalSeconds != scheduler.QuoteMinIntervalSeconds ||
+			types[i].TimeoutSeconds != scheduler.QuoteTimeoutSeconds || types[i].MaxAttempts != 3 {
+			t.Errorf("type %s limits %+v", types[i].Code, types[i])
+		}
+		if types[i].DefaultMisfirePolicy != scheduler.MisfireRunOnce {
+			t.Errorf("type %s misfire %q, want run_once", types[i].Code, types[i].DefaultMisfirePolicy)
+		}
+		if string(types[i].DefaultParams) != `{"symbols":[],"depth_mode":"days","depth_days":30}` {
+			t.Errorf("type %s default_params %s", types[i].Code, types[i].DefaultParams)
+		}
 	}
-	crypto, ok := scheduler.JobTypeByCode("quotes.freshness.crypto")
-	if !ok {
-		t.Fatal("quotes.freshness.crypto missing")
-	}
-	if crypto.MinIntervalSeconds != 60 || crypto.TimeoutSeconds != 300 || crypto.MaxAttempts != 3 {
-		t.Errorf("crypto limits %+v", crypto)
-	}
-	if crypto.DefaultMisfirePolicy != scheduler.MisfireSkip {
-		t.Errorf("crypto misfire %q, want skip", crypto.DefaultMisfirePolicy)
-	}
-	if crypto.Title == "" || crypto.Description == "" {
-		t.Error("crypto title or description empty")
-	}
-	if len(crypto.ParamsSchema) != 0 {
-		t.Errorf("crypto params fields %v, want none", crypto.ParamsSchema)
-	}
-	if string(crypto.DefaultParams) != "{}" {
-		t.Errorf("default_params %s, want {}", crypto.DefaultParams)
-	}
-	backfill, ok := scheduler.JobTypeByCode("quotes.backfill")
-	if !ok {
-		t.Fatal("quotes.backfill missing")
-	}
-	if backfill.TimeoutSeconds != 3600 || backfill.DefaultMisfirePolicy != scheduler.MisfireRunOnce {
-		t.Errorf("backfill limits %+v", backfill)
-	}
-	reconcile, _ := scheduler.JobTypeByCode("quotes.reconcile")
-	if reconcile.TimeoutSeconds != 1800 || reconcile.DefaultMisfirePolicy != scheduler.MisfireRunOnce {
-		t.Errorf("reconcile limits %+v", reconcile)
+	for _, removed := range []string{
+		"quotes.freshness.crypto", "quotes.freshness.moex", "quotes.freshness.moex-night",
+		"quotes.backfill", "quotes.reconcile",
+	} {
+		if _, ok := scheduler.JobTypeByCode(removed); ok {
+			t.Errorf("removed type %s still registered", removed)
+		}
 	}
 	if _, ok := scheduler.JobTypeByCode("quotes.nope"); ok {
 		t.Error("unknown code resolved")
@@ -64,12 +56,17 @@ func TestJobTypesCatalog(t *testing.T) {
 }
 
 func TestValidateParamsRejects(t *testing.T) {
+	finam, ok := scheduler.JobTypeByCode(scheduler.QuoteFinam)
+	if !ok {
+		t.Fatal("quotes.finam missing")
+	}
 	cases := []struct {
 		name  string
 		raw   string
 		valid bool
 	}{
 		{"empty object", `{}`, true},
+		{"valid fields", `{"symbols":["SBER"],"depth_mode":"max","depth_days":7}`, true},
 		{"unknown field", `{"symbol":"BTCUSDT"}`, false},
 		{"array", `[]`, false},
 		{"string", `"x"`, false},
@@ -78,8 +75,7 @@ func TestValidateParamsRejects(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			crypto, _ := scheduler.JobTypeByCode("quotes.freshness.crypto")
-			err := crypto.ValidateParams(json.RawMessage(tc.raw))
+			err := finam.ValidateParams(json.RawMessage(tc.raw))
 			if tc.valid != (err == nil) {
 				t.Errorf("params %s err %v, valid=%v", tc.raw, err, tc.valid)
 			}

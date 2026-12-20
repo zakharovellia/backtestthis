@@ -63,7 +63,6 @@ interval, `next_run_at`, политики пересечения и пропус
 | `quotes.finam` | да | 3600 с | 60 с |
 | `quotes.bybit` | да | 3600 с | 60 с |
 | `quotes.hyperliquid` | да | 3600 с | 60 с |
-| `quotes.freshness.*`, `quotes.backfill`, `quotes.reconcile` | нет | — | — |
 
 `IsMaintenanceJobType(code)` отвечает, исполняет ли тип контейнер
 `maintenance`. Фоновые задания создаёт только администратор через API

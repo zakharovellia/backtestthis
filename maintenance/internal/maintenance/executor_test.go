@@ -347,9 +347,9 @@ func TestRegistryRejectsUnknownAndDuplicateTypes(t *testing.T) {
 	}
 
 	for name, handlers := range map[string][]maintenance.Handler{
-		"duplicate":                 {handler, handler},
-		"empty type":                {&recorderHandler{code: ""}},
-		"not routed to maintenance": {&recorderHandler{code: "quotes.backfill"}},
+		"duplicate":    {handler, handler},
+		"empty type":   {&recorderHandler{code: ""}},
+		"unknown type": {&recorderHandler{code: "quotes.unknown"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

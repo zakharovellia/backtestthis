@@ -235,12 +235,12 @@ func TestPgListJobsSortAndLastRun(t *testing.T) {
 	ctx := context.Background()
 	expr := "0 0 3 * * *"
 	tz := "Europe/Moscow"
-	sysB := scheduler.Job{Name: "sys-b", JobType: "quotes.backfill", Enabled: true, IsSystem: true,
+	sysB := scheduler.Job{Name: "sys-b", JobType: scheduler.QuoteFinam, Enabled: true, IsSystem: true,
 		ScheduleKind: scheduler.KindCron, CronExpr: &expr, Timezone: &tz,
 		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireRunOnce,
 		TimeoutSeconds: 3600, MaxAttempts: 3, Params: []byte(`{}`)}
 	seconds := 300
-	sysA := scheduler.Job{Name: "sys-a", JobType: "quotes.freshness.crypto", Enabled: true, IsSystem: true,
+	sysA := scheduler.Job{Name: "sys-a", JobType: scheduler.QuoteHyperliquid, Enabled: true, IsSystem: true,
 		ScheduleKind: scheduler.KindInterval, IntervalSeconds: &seconds,
 		OverlapPolicy: scheduler.PolicyForbid, MisfirePolicy: scheduler.MisfireSkip,
 		TimeoutSeconds: 300, MaxAttempts: 3, Params: []byte(`{}`)}
