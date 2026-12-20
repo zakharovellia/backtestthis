@@ -3,7 +3,7 @@ use crate::engine::{execute_backtest_blocking, BacktestOutcome, BacktestRequest}
 use chrono::{DateTime, Utc};
 use redis::streams::{StreamReadOptions, StreamReadReply};
 use redis::AsyncCommands;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -14,6 +14,13 @@ use uuid::Uuid;
 
 const STREAM_KEY: &str = "backtestthis:runtime:wake";
 const STREAM_GROUP: &str = "runtime-workers";
+
+/// How many times a run whose worker died may be requeued before the run is
+/// failed instead. A poisoned run that crashes its worker every time must not
+/// loop forever.
+pub(crate) const MAX_RECOVERY_ATTEMPTS: i64 = 3;
+/// One recovery sweep never locks more than this many stale rows.
+const RECLAIM_LIMIT: i64 = 100;
 
 #[derive(Clone, Debug)]
 struct ClaimedRun {
@@ -140,15 +147,135 @@ async fn wait_for_wake(conn: &mut Option<redis::aio::MultiplexedConnection>, con
     }
 }
 
+/// What to do with a run whose worker stopped renewing its lease.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Recovery {
+    /// Requeue the run for another worker.
+    Requeue,
+    /// Give up: the run keeps dying its workers, so fail it with this message.
+    Exhausted { message: String },
+}
+
+/// The recovery counter lives in `backtest_runs.resolved_deps`, the runtime's
+/// own jsonb bookkeeping column: no client reads it and a finished run
+/// overwrites it. Keeping it there means the cap needs no schema change.
+const RECOVERY_KEY: &str = "recovery_attempts";
+
+/// `attempts` counts how often this run already lost its lease and was
+/// requeued; the run fails once that reaches `max_attempts`.
+pub(crate) fn recovery_after_lost_lease(attempts: i64, max_attempts: i64) -> Recovery {
+    if attempts >= max_attempts {
+        Recovery::Exhausted {
+            message: format!(
+                "прогон прерван: аренда потеряна {attempts} раз(а), лимит восстановлений {max_attempts}"
+            ),
+        }
+    } else {
+        Recovery::Requeue
+    }
+}
+
 async fn reclaim_stale(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"UPDATE backtestthis.backtest_runs
-           SET status = 'pending', worker_id = NULL, lease_until = NULL, stage = 'queued'
-           WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < now()"#,
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(
+        r#"SELECT id,
+                  CASE WHEN jsonb_typeof(resolved_deps->$1) = 'number'
+                       THEN (resolved_deps->>$1)::bigint ELSE 0 END AS attempts
+           FROM backtestthis.backtest_runs
+           WHERE status = 'running'
+             AND (lease_until < now()
+                  OR (lease_until IS NULL
+                      AND coalesce(heartbeat_at, started_at, created_at) < now() - interval '120 seconds'))
+           ORDER BY coalesce(lease_until, heartbeat_at, started_at, created_at) ASC
+           LIMIT $2
+           FOR UPDATE SKIP LOCKED"#,
     )
-    .execute(pool)
+    .bind(RECOVERY_KEY)
+    .bind(RECLAIM_LIMIT)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(())
+    for row in rows {
+        let id: Uuid = row.get("id");
+        let attempts: i64 = row.get("attempts");
+        match recovery_after_lost_lease(attempts, MAX_RECOVERY_ATTEMPTS) {
+            Recovery::Requeue => {
+                sqlx::query(
+                    r#"UPDATE backtestthis.backtest_runs
+                       SET status = 'pending', worker_id = NULL, lease_until = NULL,
+                           heartbeat_at = NULL, stage = 'queued',
+                           resolved_deps = jsonb_set(coalesce(resolved_deps, '{}'::jsonb),
+                                                    $2::text[], to_jsonb($3::int), true)
+                       WHERE id = $1"#,
+                )
+                .bind(id)
+                .bind(format!("{{{RECOVERY_KEY}}}"))
+                .bind(attempts + 1)
+                .execute(&mut *tx)
+                .await?;
+            }
+            Recovery::Exhausted { message } => {
+                sqlx::query(
+                    r#"UPDATE backtestthis.backtest_runs
+                       SET status = 'error', error = $2, finished_at = now(), stage = 'error',
+                           worker_id = NULL, lease_until = NULL
+                       WHERE id = $1"#,
+                )
+                .bind(id)
+                .bind(message)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    tx.commit().await
+}
+
+fn object_field(snapshot: &Value, key: &str) -> Map<String, Value> {
+    snapshot
+        .get(key)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Strategy params of a run, as written by the backend into `params_snapshot`.
+pub(crate) fn strategy_params(snapshot: &Value) -> Map<String, Value> {
+    object_field(snapshot, "strategy")
+}
+
+/// Dashboard indicator overrides keyed by indicator code. The dashboard edits
+/// params under the strategy's indicator alias, so aliases from the version
+/// manifest are rewritten to codes; keys that are already codes stay as they
+/// are, and an alias missing from the manifest keeps its own key.
+pub(crate) fn indicator_params(
+    snapshot: &Value,
+    aliases: &HashMap<String, String>,
+) -> Map<String, Value> {
+    let raw = object_field(snapshot, "indicators");
+    let mut out = Map::new();
+    for (key, value) in raw {
+        let code = aliases.get(&key).cloned().unwrap_or(key);
+        out.insert(code, value);
+    }
+    out
+}
+
+/// alias -> indicator code map from `strategy_versions.indicators_manifest`.
+pub(crate) fn alias_map(manifest: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for item in manifest.as_array().into_iter().flatten() {
+        let alias = item.get("alias").and_then(|v| v.as_str());
+        let code = item
+            .get("indicator")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("code").and_then(|v| v.as_str()));
+        if let (Some(alias), Some(code)) = (alias, code) {
+            if !alias.is_empty() && !code.is_empty() {
+                out.insert(alias.to_string(), code.to_string());
+            }
+        }
+    }
+    out
 }
 
 async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>, sqlx::Error> {
@@ -232,12 +359,20 @@ async fn process_run(
         let _ = &hb_handle;
     });
 
-    let params_map = run
-        .params_snapshot
-        .get("strategy")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+    let manifest = match sqlx::query(
+        "SELECT indicators_manifest FROM backtestthis.strategy_versions WHERE version_hash = $1",
+    )
+    .bind(&run.version_hash)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => row.get::<Value, _>("indicators_manifest"),
+        Ok(None) => Value::Null,
+        Err(e) => {
+            tracing::warn!(run_id = %run.id, "indicators_manifest load failed: {e}");
+            Value::Null
+        }
+    };
     let req = BacktestRequest {
         version_hash: run.version_hash.clone(),
         symbol: symbol.clone(),
@@ -249,7 +384,8 @@ async fn process_run(
         position_size_pct: run.position_size_pct,
         commission_pct: run.commission_pct,
         slippage_pct: run.slippage_pct,
-        params: params_map,
+        params: strategy_params(&run.params_snapshot),
+        indicator_params: indicator_params(&run.params_snapshot, &alias_map(&manifest)),
     };
     let pool_b = pool.clone();
     let redis = redis_url.to_string();

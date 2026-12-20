@@ -100,16 +100,20 @@ pub fn aggregate_bars(bars: &[Bar], step_secs: i64) -> Vec<Bar> {
 }
 
 pub fn annotate_bars(bars: &mut [Bar], base_step_secs: i64) {
-    let mut prev_date = String::new();
+    // trading_date of every bar must be filled before session flags are read
+    // from neighbours: a single pass reads the next bar's date, and leaving it
+    // empty would mark every bar as a session end.
+    for (idx, bar) in bars.iter_mut().enumerate() {
+        let dt = bar.datetime;
+        bar.index = idx as i64;
+        bar.trading_date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());
+    }
     for idx in 0..bars.len() {
-        let dt = bars[idx].datetime;
-        let date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());
-        bars[idx].index = idx as i64;
-        bars[idx].trading_date = date.clone();
-        bars[idx].is_session_start = idx == 0 || date != prev_date;
+        bars[idx].is_session_start =
+            idx == 0 || bars[idx].trading_date != bars[idx - 1].trading_date;
         let next_same_day = bars
             .get(idx + 1)
-            .map(|next| next.trading_date == date)
+            .map(|next| next.trading_date == bars[idx].trading_date)
             .unwrap_or(false);
         bars[idx].is_session_end = !next_same_day;
         bars[idx].seconds_to_session_end = if next_same_day {
@@ -118,7 +122,6 @@ pub fn annotate_bars(bars: &mut [Bar], base_step_secs: i64) {
         } else {
             0
         };
-        prev_date = date;
     }
     let _ = base_step_secs;
 }

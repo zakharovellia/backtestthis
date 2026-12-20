@@ -33,6 +33,9 @@ pub struct BacktestRequest {
     pub slippage_pct: f64,
     #[serde(default)]
     pub params: Map<String, Value>,
+    /// Dashboard overrides for the strategy's indicators, keyed by indicator code.
+    #[serde(default)]
+    pub indicator_params: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -420,6 +423,7 @@ pub fn execute_backtest_blocking(
         &req.timeframe,
         source,
         req.params.clone(),
+        req.indicator_params.clone(),
         0,
         50,
         60_000,
@@ -433,11 +437,10 @@ pub fn execute_backtest_blocking(
     ))?;
     let from = req.date_from - Duration::seconds((warmup as i64 + 2) * step);
     let to = req.date_to + Duration::seconds(step);
-    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &req.timeframe, from, to))?;
+    let bars = handle.block_on(load_quotes(pool, symbol_id, &req.timeframe, from, to))?;
     if bars.is_empty() {
         return Err(format!("нет котировок {} {}", req.symbol, req.timeframe));
     }
-    annotate_bars(&mut bars, step);
     program.prepare_htf(&bars);
 
     let total_bars = bars.len().max(1);
@@ -935,6 +938,8 @@ pub struct SmokeRequest {
     #[serde(default)]
     pub params: Map<String, Value>,
     #[serde(default)]
+    pub indicator_params: Map<String, Value>,
+    #[serde(default)]
     pub date_to: Option<DateTime<Utc>>,
 }
 
@@ -952,6 +957,7 @@ pub fn run_smoke_blocking(
             &timeframe,
             &req.source,
             req.params.clone(),
+            req.indicator_params.clone(),
             0,
             50,
             5000,
@@ -1045,6 +1051,8 @@ pub struct LiveRequest {
     #[serde(default)]
     pub params: Map<String, Value>,
     #[serde(default)]
+    pub indicator_params: Map<String, Value>,
+    #[serde(default)]
     pub position: Option<Value>,
     #[serde(default)]
     pub bar_time: Option<DateTime<Utc>>,
@@ -1067,6 +1075,7 @@ pub fn evaluate_live_blocking(
         &timeframe,
         source,
         req.params.clone(),
+        req.indicator_params.clone(),
         0,
         50,
         5000,
@@ -1095,13 +1104,11 @@ pub fn evaluate_live_blocking(
                 append_live_redis_bars(redis_url, &req.symbol, &mut base, "1min").await
             });
         }
-        let mut aggregated = if step == 60 {
+        if step == 60 {
             base
         } else {
             aggregate_bars(&base, step)
-        };
-        annotate_bars(&mut aggregated, step);
-        aggregated
+        }
     };
     let target_end = target_start + step;
     bars.retain(|b| b.ts() < target_end);
@@ -1231,11 +1238,10 @@ pub fn compute_series_blocking(
         &req.symbol,
         req.exchange.as_deref(),
     ))?;
-    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &req.interval, from, to))?;
+    let bars = handle.block_on(load_quotes(pool, symbol_id, &req.interval, from, to))?;
     if bars.is_empty() {
         return Err("нет котировок за выбранный период".to_string());
     }
-    annotate_bars(&mut bars, step);
     program.prepare_htf(&bars);
     let root_indices = program.roots.clone();
     let mut points: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];

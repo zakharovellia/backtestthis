@@ -2,8 +2,8 @@ use crate::artifacts::ArtifactResolver;
 use crate::indicators::NativeIndicator;
 use crate::model::{aggregate_bars, timeframe_step_secs, Bar};
 use mlua::{
-    ChunkMode, Error as LuaError, Function, Lua, LuaOptions, RegistryKey, Result as LuaResult,
-    StdLib, Table, UserData, UserDataMethods, Value as LuaValue, VmState,
+    ChunkMode, Error as LuaError, Function, Lua, LuaOptions, MultiValue, RegistryKey,
+    Result as LuaResult, StdLib, Table, UserData, UserDataMethods, Value as LuaValue, VmState,
 };
 use serde_json::{Map, Value};
 use std::cell::RefCell;
@@ -324,6 +324,28 @@ impl UserData for IndicatorHandle {
     }
 }
 
+fn is_self_arg(value: &LuaValue, owner: &Table) -> bool {
+    match value {
+        LuaValue::Table(t) => t == owner,
+        _ => false,
+    }
+}
+
+/// Registers `inner` as a ctx method callable both ways the SDK allows:
+/// with a colon (`ctx:position()`) Lua passes the ctx table as the first
+/// argument, with a dot (`ctx.position()`) it passes only the declared
+/// arguments. Strip that self argument so the bound closure always sees the
+/// parameters declared in sdk.d.luau.
+fn ctx_method(lua: &Lua, ctx: &Table, inner: Function) -> LuaResult<Function> {
+    let owner = ctx.clone();
+    lua.create_function(move |_lua, mut args: MultiValue| -> LuaResult<MultiValue> {
+        if args.front().is_some_and(|v| is_self_arg(v, &owner)) {
+            args.pop_front();
+        }
+        inner.call::<MultiValue>(args)
+    })
+}
+
 fn make_setup_ctx(
     lua: &Lua,
     builder: Rc<RefCell<BuilderState>>,
@@ -333,56 +355,52 @@ fn make_setup_ctx(
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     let params_param = params.clone();
-    ctx.set(
-        "param",
-        lua.create_function(move |lua, name: String| match params_param.get(&name) {
-            Some(v) => json_to_lua(lua, v),
-            None => Ok(LuaValue::Nil),
-        })?,
-    )?;
+    let param = lua.create_function(move |lua, name: String| match params_param.get(&name) {
+        Some(v) => json_to_lua(lua, v),
+        None => Ok(LuaValue::Nil),
+    })?;
+    ctx.set("param", ctx_method(lua, &ctx, param)?)?;
     let builder_ind = builder.clone();
     let store_ind = store.clone();
     let base_tf_ind = base_tf.clone();
-    ctx.set(
-        "indicator",
-        lua.create_function(
-            move |lua,
-                  (reference, params, opts): (String, Option<Table>, Option<Table>)|
-                  -> LuaResult<LuaValue> {
-                let params_json = params
-                    .map(|t| lua_to_json(LuaValue::Table(t)))
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                let params_map = match params_json {
-                    Value::Object(m) => m,
-                    _ => Map::new(),
-                };
-                let mut requested_tf: Option<String> = None;
-                if let Some(o) = opts {
-                    if let Ok(LuaValue::String(s)) = o.get::<LuaValue>("timeframe") {
-                        requested_tf = s.to_str().ok().map(|x| x.to_string());
-                    }
+    let indicator = lua.create_function(
+        move |lua,
+              (reference, params, opts): (String, Option<Table>, Option<Table>)|
+              -> LuaResult<LuaValue> {
+            let params_json = params
+                .map(|t| lua_to_json(LuaValue::Table(t)))
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            let params_map = match params_json {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            let mut requested_tf: Option<String> = None;
+            if let Some(o) = opts {
+                if let Ok(LuaValue::String(s)) = o.get::<LuaValue>("timeframe") {
+                    requested_tf = s.to_str().ok().map(|x| x.to_string());
                 }
-                let idx = resolve_indicator(
-                    lua,
-                    &builder_ind,
-                    &store_ind,
-                    &reference,
-                    params_map,
-                    requested_tf.as_deref(),
-                    &base_tf_ind,
-                )
-                .map_err(LuaError::RuntimeError)?;
-                if let Some(frame) = builder_ind.borrow_mut().dep_stack.last_mut() {
-                    frame.push(idx);
-                }
-                let handle = IndicatorHandle {
-                    node: idx,
-                    store: store_ind.clone(),
-                };
-                Ok(LuaValue::UserData(lua.create_userdata(handle)?))
-            },
-        )?,
+            }
+            let idx = resolve_indicator(
+                lua,
+                &builder_ind,
+                &store_ind,
+                &reference,
+                params_map,
+                requested_tf.as_deref(),
+                &base_tf_ind,
+            )
+            .map_err(LuaError::RuntimeError)?;
+            if let Some(frame) = builder_ind.borrow_mut().dep_stack.last_mut() {
+                frame.push(idx);
+            }
+            let handle = IndicatorHandle {
+                node: idx,
+                store: store_ind.clone(),
+            };
+            Ok(LuaValue::UserData(lua.create_userdata(handle)?))
+        },
     )?;
+    ctx.set("indicator", ctx_method(lua, &ctx, indicator)?)?;
     Ok(ctx)
 }
 
@@ -405,21 +423,17 @@ fn make_trade_ctx(
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     let params_param = params;
-    ctx.set(
-        "param",
-        lua.create_function(move |lua, name: String| match params_param.get(&name) {
-            Some(v) => json_to_lua(lua, v),
-            None => Ok(LuaValue::Nil),
-        })?,
-    )?;
+    let param = lua.create_function(move |lua, name: String| match params_param.get(&name) {
+        Some(v) => json_to_lua(lua, v),
+        None => Ok(LuaValue::Nil),
+    })?;
+    ctx.set("param", ctx_method(lua, &ctx, param)?)?;
     let position_c = position;
-    ctx.set(
-        "position",
-        lua.create_function(move |lua, ()| match &position_c {
-            Some(v) => json_to_lua(lua, v),
-            None => Ok(LuaValue::Nil),
-        })?,
-    )?;
+    let position_fn = lua.create_function(move |lua, ()| match &position_c {
+        Some(v) => json_to_lua(lua, v),
+        None => Ok(LuaValue::Nil),
+    })?;
+    ctx.set("position", ctx_method(lua, &ctx, position_fn)?)?;
     let enter_actions = actions.clone();
     let enter_fn = lua.create_function(
         move |_lua, (opts, order_type): (Option<Table>, Option<String>)| -> LuaResult<()> {
@@ -600,16 +614,15 @@ fn make_trade_ctx(
         push_action(&stop_actions, Value::Object(action));
         Ok(())
     })?;
-    ctx.set("enter", enter_fn.clone())?;
-    ctx.set("enter_market", enter_market)?;
-    ctx.set("order_stop", order_stop)?;
-    ctx.set("order_limit", order_limit)?;
-    ctx.set("exit", exit_market.clone())?;
-    ctx.set("exit_market", exit_market)?;
-    ctx.set("cancel_orders", cancel_orders)?;
-    ctx.set("move_sl_be", move_sl_be)?;
-    ctx.set("move_stop", move_stop)?;
-    let _ = enter_fn;
+    ctx.set("enter", ctx_method(lua, &ctx, enter_fn)?)?;
+    ctx.set("enter_market", ctx_method(lua, &ctx, enter_market)?)?;
+    ctx.set("order_stop", ctx_method(lua, &ctx, order_stop)?)?;
+    ctx.set("order_limit", ctx_method(lua, &ctx, order_limit)?)?;
+    ctx.set("exit", ctx_method(lua, &ctx, exit_market.clone())?)?;
+    ctx.set("exit_market", ctx_method(lua, &ctx, exit_market)?)?;
+    ctx.set("cancel_orders", ctx_method(lua, &ctx, cancel_orders)?)?;
+    ctx.set("move_sl_be", ctx_method(lua, &ctx, move_sl_be)?)?;
+    ctx.set("move_stop", ctx_method(lua, &ctx, move_stop)?)?;
     Ok(ctx)
 }
 
@@ -637,6 +650,35 @@ struct BuilderState {
     base_step_secs: i64,
     resolved_deps: Map<String, Value>,
     dep_stack: Vec<Vec<usize>>,
+    indicator_params: Map<String, Value>,
+}
+
+/// Merges dashboard overrides for one indicator into the params its strategy
+/// asked for: the override wins per key, the strategy value stays for keys the
+/// dashboard did not send. Overrides are keyed by indicator code, which is what
+/// `ctx.indicator(reference, ...)` resolves to.
+fn merge_indicator_params(
+    params: Map<String, Value>,
+    overrides: &Map<String, Value>,
+    reference: &str,
+    code: &str,
+) -> Map<String, Value> {
+    let bare = reference
+        .strip_prefix("custom:")
+        .unwrap_or(reference)
+        .split_once('@')
+        .map(|(c, _)| c)
+        .unwrap_or_else(|| reference.strip_prefix("custom:").unwrap_or(reference));
+    let Some(Value::Object(overrides)) = overrides.get(code).or_else(|| overrides.get(bare)) else {
+        return params;
+    };
+    let mut merged = params;
+    for (key, value) in overrides {
+        if !value.is_null() {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged
 }
 
 fn resolve_indicator(
@@ -658,6 +700,10 @@ fn resolve_indicator(
     if tf_secs < base_step {
         return Err(format!("таймфрейм {tf} ниже базового таймфрейма {base_tf}"));
     }
+    let params = {
+        let b = builder_rc.borrow();
+        merge_indicator_params(params, &b.indicator_params, reference, &artifact.code)
+    };
     let canonical_params = canonicalize(&Value::Object(params.clone()));
     let params_str = serde_json::to_string(&canonical_params).unwrap_or_default();
     let code = artifact.code.clone();
@@ -824,11 +870,13 @@ pub struct Program {
 }
 
 impl Program {
+    #[allow(clippy::too_many_arguments)]
     pub fn build_strategy(
         resolver: ArtifactResolver,
         base_tf: &str,
         source: &str,
         params: Map<String, Value>,
+        indicator_params: Map<String, Value>,
         declared_warmup: usize,
         soft_ms: u64,
         total_ms: u64,
@@ -846,6 +894,7 @@ impl Program {
             base_step_secs,
             resolved_deps: Map::new(),
             dep_stack: Vec::new(),
+            indicator_params,
         }));
         let func = load_text(&lua, "strategy", source)?;
         let module: Table = func
@@ -923,6 +972,7 @@ impl Program {
             base_step_secs,
             resolved_deps: Map::new(),
             dep_stack: Vec::new(),
+            indicator_params: Map::new(),
         }));
         let mut roots = Vec::new();
         for root in roots_spec {
@@ -1188,6 +1238,7 @@ pub fn inspect_module(
             base_step_secs: timeframe_step_secs(base_tf)?,
             resolved_deps: Map::new(),
             dep_stack: Vec::new(),
+            indicator_params: Map::new(),
         }));
         let func = load_text(&lua, "indicator", source)?;
         let module: Table = func.call(()).map_err(|e| format!("ошибка модуля: {e}"))?;
@@ -1229,7 +1280,16 @@ pub fn inspect_module(
             "warmup_bars": builder.borrow().nodes.iter().map(|n| n.min_bars).max().unwrap_or(0),
         }));
     }
-    let prog = Program::build_strategy(resolver, base_tf, source, Map::new(), 0, 2000, 5000)?;
+    let prog = Program::build_strategy(
+        resolver,
+        base_tf,
+        source,
+        Map::new(),
+        Map::new(),
+        0,
+        2000,
+        5000,
+    )?;
     let manifest = prog.manifest.clone();
     let warmup = prog.warmup_bars;
     Ok(serde_json::json!({
