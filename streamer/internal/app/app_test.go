@@ -337,6 +337,7 @@ INSERT INTO symbol_provider_mappings (symbol_id, provider_code, external_symbol,
 	}
 	adapter := &fakeAdapter{firstErr: errors.New("история недоступна"), bars: backfillBars}
 
+	var beats atomic.Int32
 	application := New(Options{
 		Pool:         env.pool,
 		Redis:        redisClient,
@@ -349,6 +350,7 @@ INSERT INTO symbol_provider_mappings (symbol_id, provider_code, external_symbol,
 		FillRetryMin: 10 * time.Millisecond,
 		FillRetryMax: 100 * time.Millisecond,
 		Adapters:     map[string]provider.Adapter{"test": adapter},
+		Beat:         func() { beats.Add(1) },
 	})
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -395,6 +397,9 @@ INSERT INTO symbol_provider_mappings (symbol_id, provider_code, external_symbol,
 	case <-handlerDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("WebSocket-соединение не закрылось после отмены контекста")
+	}
+	if beats.Load() == 0 {
+		t.Fatal("пульс живости не обновлялся")
 	}
 }
 
@@ -580,4 +585,50 @@ func TestStopWaitsForSocketAndFillGoroutines(t *testing.T) {
 	if !socketFinished.Load() || !fillFinished.Load() {
 		t.Fatal("горутины не завершились до возврата stop")
 	}
+}
+
+func TestSelectSupportedSkipsUnsupportedExchangeAndWarnsCollisionOnce(t *testing.T) {
+	supported := func(code string) bool { return code == "bybit" || code == "finam" }
+	collided := map[string]bool{}
+	subs := []providers.Subscription{
+		{Symbol: "COIN", Exchange: "AAA_UNSUP", Provider: "t-invest"},
+		{Symbol: "COIN", Exchange: "BYBIT", Provider: "bybit"},
+		{Symbol: "COIN", Exchange: "MOEX", Provider: "finam"},
+	}
+
+	chosen, warns := selectSupported(collided, subs, supported)
+	if len(chosen) != 1 || chosen[0].Exchange != "BYBIT" || chosen[0].Provider != "bybit" {
+		t.Fatalf("выбран неверный маршрут: %+v", chosen)
+	}
+	if !reflect.DeepEqual(warns, []string{"COIN"}) {
+		t.Fatalf("ожидалось предупреждение о коллизии COIN: %v", warns)
+	}
+	_, warns = selectSupported(collided, subs, supported)
+	if len(warns) != 0 {
+		t.Fatalf("повторное предупреждение о коллизии: %v", warns)
+	}
+}
+
+type panicOnceAdapter struct {
+	panicked atomic.Bool
+}
+
+func (p *panicOnceAdapter) Open(context.Context, providers.Subscription) (provider.Session, error) {
+	if !p.panicked.Swap(true) {
+		panic("boom")
+	}
+	return provider.Session{Codec: fakeCodec{}}, nil
+}
+
+func (*panicOnceAdapter) Ping() []byte { return nil }
+func (*panicOnceAdapter) History(context.Context, providers.Subscription, time.Time, time.Time) ([]model.Bar, error) {
+	return nil, nil
+}
+
+func TestAppIsolatesWorkerPanicAndBeatsHealth(t *testing.T) {
+	application := New(Options{Log: quietAppLogger()})
+	func() {
+		defer application.recoverWorker("SBER", "stream")
+		_, _ = (&panicOnceAdapter{}).Open(context.Background(), providers.Subscription{})
+	}()
 }

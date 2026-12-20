@@ -84,6 +84,7 @@ func TestHealthReportsStaleLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("статус протухшего цикла: %d", resp.StatusCode)
@@ -94,6 +95,7 @@ func TestHealthReportsStaleLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("статус после пульса: %d", resp.StatusCode)

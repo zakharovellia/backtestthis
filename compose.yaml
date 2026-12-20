@@ -119,6 +119,7 @@ services:
       REDIS_DB: "0"
       PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
       STREAMER_LISTEN_ADDR: 0.0.0.0:8090
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:8090:8090"
     healthcheck:

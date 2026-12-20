@@ -111,6 +111,39 @@ func unsupportedOnce(warned map[string]bool, subs []providers.Subscription, supp
 	return fresh
 }
 
+func selectSupported(collided map[string]bool, subs []providers.Subscription, supported func(string) bool) ([]providers.Subscription, []string) {
+	seen := make(map[string]bool, len(subs))
+	presentCollisions := map[string]bool{}
+	chosen := make([]providers.Subscription, 0, len(subs))
+	for _, sub := range subs {
+		if !supported(sub.Provider) {
+			continue
+		}
+		if seen[sub.Symbol] {
+			presentCollisions[sub.Symbol] = true
+			continue
+		}
+		seen[sub.Symbol] = true
+		chosen = append(chosen, sub)
+	}
+	for symbol := range collided {
+		if !presentCollisions[symbol] {
+			delete(collided, symbol)
+		}
+	}
+	var fresh []string
+	for symbol := range presentCollisions {
+		if !collided[symbol] {
+			fresh = append(fresh, symbol)
+		}
+	}
+	sort.Strings(fresh)
+	for _, symbol := range fresh {
+		collided[symbol] = true
+	}
+	return chosen, fresh
+}
+
 func gapRange(now time.Time, lookback time.Duration, lastQuote time.Time, hasQuote bool, lastBar time.Time, hasBar bool) (from, to time.Time) {
 	to = model.MinuteStart(now)
 	floor := model.MinuteStart(to.Add(-min(lookback, pipeline.Retention)))

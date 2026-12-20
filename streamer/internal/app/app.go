@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,6 +27,7 @@ const (
 	defaultPoll         = 2 * time.Second
 	defaultFillRetryMin = time.Second
 	defaultFillRetryMax = 30 * time.Second
+	ioTimeout           = 10 * time.Second
 	writeTimeout        = 5 * time.Second
 )
 
@@ -45,6 +47,7 @@ type Options struct {
 	FillRetryMax time.Duration
 	Adapters     map[string]provider.Adapter
 	Dialer       provider.Dialer
+	Beat         func()
 }
 
 // App раз в Poll перечитывает открытые графики и приводит набор потоков
@@ -56,6 +59,7 @@ type App struct {
 	calendar *calendar.Calendar
 	routes   []providers.QuoteRoute
 	warned   map[string]bool
+	collided map[string]bool
 	streams  map[string]*running
 }
 
@@ -129,9 +133,10 @@ func New(options Options) *App {
 		}
 	}
 	return &App{
-		options: options,
-		warned:  map[string]bool{},
-		streams: map[string]*running{},
+		options:  options,
+		warned:   map[string]bool{},
+		collided: map[string]bool{},
+		streams:  map[string]*running{},
 	}
 }
 
@@ -148,6 +153,9 @@ func (a *App) Run(ctx context.Context) error {
 		if err := a.refresh(ctx); err != nil && ctx.Err() == nil {
 			a.options.Log.Warn("обновление подписок не удалось", "error", err)
 		}
+		if a.options.Beat != nil {
+			a.options.Beat()
+		}
 		select {
 		case <-ctx.Done():
 			a.stopAll()
@@ -162,11 +170,13 @@ func (a *App) Run(ctx context.Context) error {
 }
 
 func (a *App) reload(ctx context.Context) error {
-	tradingCalendar, err := calendar.Load(ctx, a.options.Pool)
+	ioCtx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	tradingCalendar, err := calendar.Load(ioCtx, a.options.Pool)
 	if err != nil {
 		return err
 	}
-	routes, err := providers.LoadQuotes(ctx, a.options.Pool, a.options.Secrets)
+	routes, err := providers.LoadQuotes(ioCtx, a.options.Pool, a.options.Secrets)
 	if err != nil {
 		return err
 	}
@@ -178,28 +188,26 @@ func (a *App) reload(ctx context.Context) error {
 
 // refresh приводит набор потоков к активным подпискам.
 func (a *App) refresh(ctx context.Context) error {
-	symbols, err := watch.Active(ctx, a.options.Redis, a.options.WatchTTL, time.Now())
+	ioCtx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	symbols, err := watch.Active(ioCtx, a.options.Redis, a.options.WatchTTL, time.Now())
 	if err != nil {
 		return err
 	}
-	subscriptions, err := providers.Resolve(ctx, a.options.Pool, a.routes, symbols)
+	subscriptions, err := providers.Resolve(ioCtx, a.options.Pool, a.routes, symbols)
 	if err != nil {
 		return err
 	}
 	for _, code := range unsupportedOnce(a.warned, subscriptions, a.supported) {
 		a.options.Log.Warn("провайдер не поддерживается", "provider", code)
 	}
-	supported := make([]providers.Subscription, 0, len(subscriptions))
-	for _, sub := range subscriptions {
-		if a.supported(sub.Provider) {
-			supported = append(supported, sub)
-		}
+	supported, collisions := selectSupported(a.collided, subscriptions, a.supported)
+	for _, symbol := range collisions {
+		a.options.Log.Warn("коллизия тикера на нескольких биржах", "symbol", symbol)
 	}
 	now := time.Now()
 	open := func(exchange string) bool { return a.calendar.Open(exchange, now) }
-	for _, act := range reconcileStep(a.streams, supported, open) {
-		a.apply(ctx, act)
-	}
+	a.applyBatch(ctx, reconcileStep(a.streams, supported, open))
 	return nil
 }
 
@@ -208,16 +216,52 @@ func (a *App) supported(providerCode string) bool {
 	return ok
 }
 
+func (a *App) applyBatch(ctx context.Context, actions []action) {
+	var stops []*running
+	var closeSockets []*running
+	for _, act := range actions {
+		switch act.kind {
+		case actStopStream:
+			if current, ok := a.streams[act.symbol]; ok {
+				stops = append(stops, current)
+				delete(a.streams, act.symbol)
+				a.options.Log.Info("подписка закрыта", "symbol", act.symbol)
+			}
+		case actCloseSocket:
+			if current, ok := a.streams[act.symbol]; ok {
+				closeSockets = append(closeSockets, current)
+				a.options.Log.Info("сессия биржи закрыта, поток остановлен",
+					"symbol", act.symbol, "exchange", current.sub.Exchange)
+			}
+		}
+	}
+	if len(stops) > 0 || len(closeSockets) > 0 {
+		var wg sync.WaitGroup
+		for _, entry := range stops {
+			wg.Add(1)
+			go func(r *running) {
+				defer wg.Done()
+				r.stop()
+			}(entry)
+		}
+		for _, entry := range closeSockets {
+			wg.Add(1)
+			go func(r *running) {
+				defer wg.Done()
+				r.stopSocket()
+			}(entry)
+		}
+		wg.Wait()
+	}
+	for _, act := range actions {
+		if act.kind == actStartStream || act.kind == actOpenSocket {
+			a.apply(ctx, act)
+		}
+	}
+}
+
 func (a *App) apply(ctx context.Context, act action) {
 	switch act.kind {
-	case actStopStream:
-		current, ok := a.streams[act.symbol]
-		if !ok {
-			return
-		}
-		current.stop()
-		delete(a.streams, act.symbol)
-		a.options.Log.Info("подписка закрыта", "symbol", act.symbol)
 	case actStartStream:
 		current := &running{
 			sub:     act.sub,
@@ -231,6 +275,7 @@ func (a *App) apply(ctx context.Context, act action) {
 		a.streams[act.symbol] = current
 		go func() {
 			defer close(current.fillDone)
+			defer a.recoverWorker(act.symbol, "fill")
 			a.fillLoop(fillCtx, current.adapter, current.sub, current.wake)
 		}()
 		a.options.Log.Info("подписка открыта", "symbol", act.symbol, "provider", act.sub.Provider)
@@ -252,26 +297,31 @@ func (a *App) apply(ctx context.Context, act action) {
 		})
 		go func() {
 			defer close(current.socketDone)
+			defer a.recoverWorker(act.symbol, "stream")
 			stream.Run(streamCtx)
 		}()
 		a.options.Log.Info("поток открыт",
 			"symbol", act.symbol, "provider", current.sub.Provider, "external", current.sub.ExternalSymbol)
-	case actCloseSocket:
-		current, ok := a.streams[act.symbol]
-		if !ok {
-			return
-		}
-		current.stopSocket()
-		a.options.Log.Info("сессия биржи закрыта, поток остановлен",
-			"symbol", act.symbol, "exchange", current.sub.Exchange)
+	}
+}
+
+func (a *App) recoverWorker(symbol, role string) {
+	if recovered := recover(); recovered != nil {
+		a.options.Log.Error("паника в горутине символа", "symbol", symbol, "role", role, "panic", recovered)
 	}
 }
 
 func (a *App) stopAll() {
+	var wg sync.WaitGroup
 	for symbol, current := range a.streams {
-		current.stop()
 		delete(a.streams, symbol)
+		wg.Add(1)
+		go func(r *running) {
+			defer wg.Done()
+			r.stop()
+		}(current)
 	}
+	wg.Wait()
 }
 
 func (a *App) handler(symbol string) provider.Handler {
@@ -325,23 +375,26 @@ func (a *App) fill(ctx context.Context, adapter provider.Adapter, sub providers.
 	if err != nil {
 		return err
 	}
-	for _, bar := range bars {
-		if err := a.options.Pipeline.Append(ctx, sub.Symbol, bar); err != nil {
-			return err
-		}
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	added, err := a.options.Pipeline.Backfill(writeCtx, sub.Symbol, bars)
+	if err != nil {
+		return err
 	}
-	if len(bars) > 0 {
-		a.options.Log.Info("пропуск закрыт", "symbol", sub.Symbol, "bars", len(bars), "from", from, "to", to)
+	if added > 0 {
+		a.options.Log.Info("пропуск закрыт", "symbol", sub.Symbol, "bars", added, "from", from, "to", to)
 	}
 	return nil
 }
 
 func (a *App) gapBounds(ctx context.Context, sub providers.Subscription) (time.Time, time.Time, error) {
-	lastQuote, hasQuote, err := providers.LastQuoteMinute(ctx, a.options.Pool, sub.SymbolID)
+	ioCtx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	lastQuote, hasQuote, err := providers.LastQuoteMinute(ioCtx, a.options.Pool, sub.SymbolID)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	lastBar, hasBar, err := a.options.Pipeline.LastBar(ctx, sub.Symbol)
+	lastBar, hasBar, err := a.options.Pipeline.LastBar(ioCtx, sub.Symbol)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}

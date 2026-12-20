@@ -78,6 +78,7 @@ func run(logger *slog.Logger, level *slog.LevelVar) error {
 	if err != nil {
 		return err
 	}
+	probe.WatchLoop(max(3*cfg.Poll, 30*time.Second))
 	go func() {
 		if err := probe.Run(ctx); err != nil && ctx.Err() == nil {
 			logger.Error("проба живости остановлена", "error", err)
@@ -93,6 +94,7 @@ func run(logger *slog.Logger, level *slog.LevelVar) error {
 		Poll:        cfg.Poll,
 		WatchTTL:    cfg.WatchTTL,
 		GapLookback: cfg.GapLookback,
+		Beat:        probe.Beat,
 	})
 	return application.Run(ctx)
 }
