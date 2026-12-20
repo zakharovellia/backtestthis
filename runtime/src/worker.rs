@@ -204,7 +204,7 @@ async fn reclaim_stale(pool: &PgPool) -> Result<(), sqlx::Error> {
                        SET status = 'pending', worker_id = NULL, lease_until = NULL,
                            heartbeat_at = NULL, stage = 'queued',
                            resolved_deps = jsonb_set(coalesce(resolved_deps, '{}'::jsonb),
-                                                    $2::text[], to_jsonb($3::int), true)
+                                                    $2::text[], to_jsonb($3::bigint), true)
                        WHERE id = $1"#,
                 )
                 .bind(id)

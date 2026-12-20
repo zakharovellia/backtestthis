@@ -324,9 +324,14 @@ impl UserData for IndicatorHandle {
     }
 }
 
-fn is_self_arg(value: &LuaValue, owner: &Table) -> bool {
+/// True when `value` is the very table the method was registered on. Compares
+/// raw pointers instead of holding a `Table` handle on purpose: a handle keeps
+/// its table in the Lua registry (a GC root), and the Luau GC cannot trace a
+/// Rust closure, so `registry -> ctx -> wrapper -> closure -> ctx` would never
+/// become garbage.
+fn is_self_arg(value: &LuaValue, owner_ptr: usize) -> bool {
     match value {
-        LuaValue::Table(t) => t == owner,
+        LuaValue::Table(t) => t.to_pointer() as usize == owner_ptr,
         _ => false,
     }
 }
@@ -337,9 +342,9 @@ fn is_self_arg(value: &LuaValue, owner: &Table) -> bool {
 /// arguments. Strip that self argument so the bound closure always sees the
 /// parameters declared in sdk.d.luau.
 fn ctx_method(lua: &Lua, ctx: &Table, inner: Function) -> LuaResult<Function> {
-    let owner = ctx.clone();
+    let owner_ptr = ctx.to_pointer() as usize;
     lua.create_function(move |_lua, mut args: MultiValue| -> LuaResult<MultiValue> {
-        if args.front().is_some_and(|v| is_self_arg(v, &owner)) {
+        if args.front().is_some_and(|v| is_self_arg(v, owner_ptr)) {
             args.pop_front();
         }
         inner.call::<MultiValue>(args)

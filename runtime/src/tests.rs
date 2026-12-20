@@ -619,3 +619,60 @@ return M
         .expect("exit");
     assert_eq!(exit["reason"], json!("DOT"));
 }
+
+#[test]
+fn trade_ctx_does_not_leak_when_called_every_bar() {
+    // ctx_method wraps every ctx method in a Rust closure. If that closure
+    // holds an mlua::Table handle on ctx, the table stays in the Lua registry
+    // (a GC root) while the Luau GC cannot trace the Rust closure, so the cycle
+    // registry -> ctx -> wrapper -> closure -> ctx never becomes garbage and
+    // every bar leaks a whole trade ctx. Run thousands of bars and require the
+    // VM to stay flat: with the leak it hits the 8 MiB limit before bar 1700.
+    let strategy = r#"
+local M = {}
+function M.on_bar(state, bar, ctx)
+  if ctx:position() == nil or ctx:param("flag") ~= true then error("ctx поломан") end
+  ctx:enter_market({ side = "long", reason = "LEAK", stop_loss = bar.close * 0.95 })
+end
+return M
+"#;
+    let resolver = ArtifactResolver::new(None, None, HashMap::new());
+    let mut params = Map::new();
+    params.insert("flag".into(), json!(true));
+    let mut program = Program::build_strategy(
+        resolver,
+        "5min",
+        strategy,
+        params,
+        Map::new(),
+        0,
+        50,
+        60_000,
+    )
+    .unwrap();
+    let bars = synth_bars(6000);
+    program.prepare_htf(&bars);
+    let position = json!({"side": "long", "qty": 1.0, "entry_price": 100.5});
+    let mut baseline = 0;
+    for (i, bar) in bars.iter().enumerate() {
+        program.update_indicators(bar).unwrap();
+        program.deadline.reset_bar();
+        let actions = program
+            .call_on_bar(bar, Some(position.clone()))
+            .unwrap_or_else(|e| panic!("бар {i}: {e}; память Lua {}", program.lua.used_memory()));
+        assert_eq!(actions.len(), 1, "бар {i}: {}", actions.len());
+        if i == 200 {
+            // Снимаем линию после прогрева, когда JIT и таблицы уже разложены.
+            program.lua.gc_collect().unwrap();
+            baseline = program.lua.used_memory();
+            assert!(baseline > 0, "базовая линия памяти не снята");
+        }
+    }
+    program.lua.gc_collect().unwrap();
+    let after = program.lua.used_memory();
+    println!("память Lua: бар 200 = {baseline} байт, бар 5999 = {after} байт");
+    assert!(
+        after <= baseline + 1024 * 1024,
+        "память Lua растёт на каждом баре: бар 200 = {baseline} байт, бар 5999 = {after} байт"
+    );
+}
