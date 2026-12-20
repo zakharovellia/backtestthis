@@ -59,14 +59,14 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && phase !== 'run') {
+      if (event.key === 'Escape') {
         event.stopPropagation()
         onClose()
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, phase, onClose])
+  }, [open, onClose])
 
   useEffect(() => {
     if (phase !== 'run' || !taskId) return
@@ -200,7 +200,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   const draft = generation?.draft ?? null
 
   return createPortal(
-    <div className="bt-modal-backdrop ns-backdrop" onMouseDown={(event) => event.target === event.currentTarget && phase !== 'run' && onClose()}>
+    <div className="bt-modal-backdrop ns-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <div className="bt-modal ns-modal" role="dialog" aria-modal="true" aria-labelledby="ns-title">
         <header className="bt-modal-head ns-head">
           <span className="ns-ico" aria-hidden="true">
@@ -210,7 +210,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
             <b id="ns-title">{t('ns.title' as TranslationKey)}</b>
             <small>{t('ns.subtitle' as TranslationKey)}</small>
           </div>
-          <button type="button" className="btn plain icon" onClick={onClose} disabled={phase === 'run'} aria-label={t('ns.close' as TranslationKey)} title={t('ns.close' as TranslationKey)}>
+          <button type="button" className="btn plain icon" onClick={onClose} aria-label={t('ns.close' as TranslationKey)} title={t('ns.close' as TranslationKey)}>
             <CloseIcon size={15} />
           </button>
         </header>
