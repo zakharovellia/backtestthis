@@ -124,6 +124,12 @@ func NewFinam(creds Credentials, httpClient *http.Client) *Finam {
 	}
 }
 
+// WithRetry replaces the client's retry and timeout policy.
+func (f *Finam) WithRetry(policy RetryPolicy) *Finam {
+	f.client.retry = policy.withDefaults()
+	return f
+}
+
 // Provider returns the provider code.
 func (*Finam) Provider() string { return finamProvider }
 
@@ -131,9 +137,11 @@ func (*Finam) Provider() string { return finamProvider }
 // instrument as ticker@mic; a bare ticker means the Moscow exchange. Both
 // markets the catalog accepts (MISX stocks and RTSX futures) resolve onto
 // MOEX; a MIC the catalog does not map is refused.
-func (*Finam) Resolve(symbol string) (Instrument, error) {
+func (*Finam) Resolve(_ context.Context, symbol string) (Instrument, error) {
 	ticker, mic := splitFinamSymbol(symbol)
-	mic = firstNonEmpty(mic, finamcatalog.MICMoscow)
+	if mic == "" {
+		mic = finamcatalog.MICMoscow
+	}
 	if ticker == "" {
 		return Instrument{}, fmt.Errorf("%w: пустой символ Finam", ErrRefused)
 	}
@@ -169,52 +177,43 @@ func joinFinamSymbol(instrument Instrument) string {
 // keeps only the classes the platform trades: Moscow stocks and futures (see
 // finamcatalog).
 func (f *Finam) Instruments(ctx context.Context) ([]Instrument, error) {
-	instruments := []Instrument{}
-	seen := map[string]bool{}
-	cursor := ""
-	for page := 1; ; page++ {
-		query := url.Values{}
-		query.Set("only_active", "true")
-		if cursor != "" {
-			query.Set("cursor", cursor)
-		}
-		var listing finamAssets
-		err := f.get(ctx, "/v1/assets/all", query, &listing)
-		if isExpiredSession(err) {
-			// An expired session in the middle of the walk is dropped and the
-			// same page is asked once more.
-			f.forgetSession()
-			err = f.get(ctx, "/v1/assets/all", query, &listing)
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, asset := range listing.Assets {
-			if asset.IsArchived || asset.Ticker == "" {
-				continue
+	instruments, err := walkPages(ctx, "Finam", finamMaxPages,
+		func(ctx context.Context, cursor string) (page[Instrument], error) {
+			query := url.Values{}
+			query.Set("only_active", "true")
+			if cursor != "" {
+				query.Set("cursor", cursor)
 			}
-			exchange, ok := finamcatalog.Keep(asset.MIC, asset.Type)
-			if !ok {
-				continue
+			var listing finamAssets
+			if err := f.get(ctx, "/v1/assets/all", query, &listing); err != nil {
+				return page[Instrument]{}, err
 			}
-			ticker := strings.ToUpper(asset.Ticker)
-			instruments = append(instruments, Instrument{
-				Exchange:       exchange,
-				Symbol:         ticker,
-				ExternalSymbol: ticker,
-				ExternalMarket: asset.MIC,
-				Kind:           asset.Type,
-			})
-		}
-		next := strings.TrimSpace(listing.NextCursor)
-		if next == "" || next == "0" {
-			break
-		}
-		if seen[next] || page >= finamMaxPages {
-			return nil, fmt.Errorf("%w: Finam не закончил список инструментов за %d страниц", ErrRefused, page)
-		}
-		seen[next] = true
-		cursor = next
+			rows := make([]Instrument, 0, len(listing.Assets))
+			for _, asset := range listing.Assets {
+				if asset.IsArchived || asset.Ticker == "" {
+					continue
+				}
+				exchange, ok := finamcatalog.Keep(asset.MIC, asset.Type)
+				if !ok {
+					continue
+				}
+				ticker := strings.ToUpper(asset.Ticker)
+				rows = append(rows, Instrument{
+					Exchange:       exchange,
+					Symbol:         ticker,
+					ExternalSymbol: ticker,
+					ExternalMarket: asset.MIC,
+					Kind:           asset.Type,
+				})
+			}
+			next := strings.TrimSpace(listing.NextCursor)
+			if next == "0" {
+				next = ""
+			}
+			return page[Instrument]{Items: rows, Next: next}, nil
+		})
+	if err != nil {
+		return nil, err
 	}
 	if len(instruments) == 0 {
 		return nil, fmt.Errorf("%w: Finam вернул пустой список инструментов", ErrRefused)
@@ -239,14 +238,7 @@ func (f *Finam) Candles(ctx context.Context, req CandlesRequest) ([]Candle, erro
 	path := "/v1/instruments/" + url.PathEscape(joinFinamSymbol(req.Instrument)) + "/bars?" + query.Encode()
 
 	var response finamBars
-	err := f.get(ctx, path, nil, &response)
-	if isExpiredSession(err) {
-		// An expired session is not a refusal of the instrument: drop the cached
-		// JWT, open a new one, and repeat the same page once.
-		f.forgetSession()
-		err = f.get(ctx, path, nil, &response)
-	}
-	if err != nil {
+	if err := f.get(ctx, path, nil, &response); err != nil {
 		return nil, err
 	}
 	candles := make([]Candle, 0, len(response.Bars))
@@ -290,6 +282,9 @@ func finamCandle(bar finamBar) (Candle, bool) {
 	if bar.Volume != nil {
 		volume, _ = parseFloat(bar.Volume.Value)
 	}
+	if open <= 0 || high <= 0 || low <= 0 || closePrice <= 0 || volume < 0 {
+		return Candle{}, false
+	}
 	return Candle{
 		Time:   stamp.UTC(),
 		Open:   open,
@@ -300,26 +295,16 @@ func finamCandle(bar finamBar) (Candle, bool) {
 	}, true
 }
 
-// isExpiredSession reports whether the error is the API's 401 answer, which both
-// a stale session and a wrong token produce; the caller re-opens the session once
-// and only a second 401 is final.
-func isExpiredSession(err error) bool {
-	return err != nil && errors.Is(err, errFinamUnauthorized)
-}
-
 // errFinamUnauthorized marks the API's 401 answer. It wraps ErrRefused, so a
 // second 401 is reported like every other refusal.
 var errFinamUnauthorized = fmt.Errorf("%w: сессия Finam истекла", ErrRefused)
 
-// get performs one authorized request and decodes the answer. A 4xx or 5xx
-// answer with a Finam error body becomes ErrRefused with the API message, so an
-// expired session is reported as such and not retried blindly.
+// get performs one authorized request and decodes the answer. An expired
+// session is dropped, re-opened, and the request repeated once. Every error
+// leaves scrubbed of the connection secret and the session JWT, because it
+// lands in the run row and the logs.
 func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any) error {
 	base, secret, err := f.credentials(ctx)
-	if err != nil {
-		return err
-	}
-	jwt, err := f.session(ctx, base, secret)
 	if err != nil {
 		return err
 	}
@@ -327,16 +312,41 @@ func (f *Finam) get(ctx context.Context, path string, query url.Values, dst any)
 	if query != nil {
 		address += "?" + query.Encode()
 	}
+	jwt, err := f.session(ctx, base, secret)
+	if err != nil {
+		return err
+	}
 	err = f.client.jsonGet(ctx, address, map[string]string{"Authorization": "Bearer " + jwt}, dst)
+	if unauthorizedAnswer(err) {
+		// An expired session is not a refusal of the request: drop the cached
+		// JWT, open a new one, and repeat the request once.
+		f.forgetSession()
+		jwt, err = f.session(ctx, base, secret)
+		if err != nil {
+			return err
+		}
+		err = f.client.jsonGet(ctx, address, map[string]string{"Authorization": "Bearer " + jwt}, dst)
+	}
 	if err == nil {
 		return nil
 	}
+	return sanitize(f.classify(err), secret, jwt)
+}
+
+// unauthorizedAnswer reports whether the answer is the API's 401.
+func unauthorizedAnswer(err error) bool {
+	var status *statusError
+	return errors.As(err, &status) && status.Status == http.StatusUnauthorized
+}
+
+// classify turns one failed answer into the error the caller sees: a 401 is
+// the expired-session sentinel, another status with a Finam error body becomes
+// ErrRefused with the API message, and anything else keeps its own error.
+func (*Finam) classify(err error) error {
 	var status *statusError
 	if !errors.As(err, &status) {
 		return err
 	}
-	// The API answers 401 for an expired session and 400/404 for a symbol or
-	// interval it does not serve. Both bodies carry a machine-readable code.
 	if status.Status == http.StatusUnauthorized {
 		return fmt.Errorf("%w: %v", errFinamUnauthorized, err)
 	}
@@ -401,16 +411,3 @@ func (f *Finam) forgetSession() {
 	f.jwt, f.jwtUntil = "", time.Time{}
 	f.mu.Unlock()
 }
-
-// firstNonEmpty returns the first non-empty value.
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-// ptr returns a pointer to the value.
-func ptr[T any](value T) *T { return &value }

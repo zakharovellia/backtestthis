@@ -1,14 +1,17 @@
 package quoteload_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zakharovellia/backtestthis/backend/maintenance/internal/quoteload"
 )
@@ -134,7 +137,6 @@ func TestBybitInstrumentsRejectsALoopingCursor(t *testing.T) {
 }
 
 func TestBybitRetriesA429WithRetryAfter(t *testing.T) {
-	quoteload.FastRetry(t)
 	var calls atomic.Int32
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
@@ -150,7 +152,8 @@ func TestBybitRetriesA429WithRetryAfter(t *testing.T) {
 			},
 		})
 	})
-	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 6, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
 	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
 		Timeframe:  quoteload.Minute,
@@ -169,14 +172,14 @@ func TestBybitRetriesA429WithRetryAfter(t *testing.T) {
 }
 
 func TestBybitGivesUpAfterRepeatedServerErrors(t *testing.T) {
-	quoteload.FastRetry(t)
 	var calls atomic.Int32
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("boom"))
 	})
-	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 6, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
 	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
 		Timeframe:  quoteload.Minute,
@@ -237,14 +240,14 @@ func TestHyperliquidCandlesParsesTheSnapshot(t *testing.T) {
 }
 
 func TestHyperliquidUnknownCoinIsARefusal(t *testing.T) {
-	quoteload.FastRetry(t)
 	var calls atomic.Int32
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("null"))
 	})
-	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 6, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
 	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 		Instrument: quoteload.Instrument{ExternalSymbol: "NOPE"},
 		Timeframe:  quoteload.Minute,
@@ -509,23 +512,23 @@ func TestFinamApiErrorCarriesTheMessage(t *testing.T) {
 
 func TestFinamResolveAcceptsKeptMics(t *testing.T) {
 	client := quoteload.NewFinam(nil, nil)
-	instrument, err := client.Resolve("sber@misx")
+	instrument, err := client.Resolve(t.Context(), "sber@misx")
 	if err != nil || instrument.Symbol != "SBER" || instrument.Exchange != "MOEX" {
 		t.Fatalf("resolve %+v %v", instrument, err)
 	}
-	instrument, err = client.Resolve("SBER")
+	instrument, err = client.Resolve(t.Context(), "SBER")
 	if err != nil || instrument.ExternalMarket != "MISX" {
 		t.Fatalf("bare ticker resolve %+v %v", instrument, err)
 	}
-	instrument, err = client.Resolve("sberf@rtsx")
+	instrument, err = client.Resolve(t.Context(), "sberf@rtsx")
 	if err != nil || instrument.Symbol != "SBERF" || instrument.Exchange != "MOEX" ||
 		instrument.ExternalMarket != "RTSX" {
 		t.Fatalf("futures resolve %+v %v", instrument, err)
 	}
-	if _, err := client.Resolve("AAPL@XNAS"); !errors.Is(err, quoteload.ErrRefused) {
+	if _, err := client.Resolve(t.Context(), "AAPL@XNAS"); !errors.Is(err, quoteload.ErrRefused) {
 		t.Fatalf("error %v, want a foreign MIC refused", err)
 	}
-	if _, err := client.Resolve("  "); !errors.Is(err, quoteload.ErrRefused) {
+	if _, err := client.Resolve(t.Context(), "  "); !errors.Is(err, quoteload.ErrRefused) {
 		t.Fatalf("error %v, want an empty symbol refused", err)
 	}
 }
@@ -553,14 +556,13 @@ func TestFinamWithoutASecretIsAConfigurationError(t *testing.T) {
 }
 
 func TestRetryAfterAcceptsBothHeaderForms(t *testing.T) {
-	quoteload.FastRetry(t)
-	// The client parses Retry-After as seconds or as an HTTP date; a malformed
-	// value falls back to the backoff. The behaviour is observable through a
-	// retry that succeeds, so this test checks the seconds form and the date form
-	// are both honoured without waiting the full delay.
+	// The client parses Retry-After as seconds or as an HTTP date. The delay is
+	// observable because the header pause (clipped to the 200 ms MaxDelay) must
+	// outlast the millisecond backoff a broken parser falls back to; the bybit
+	// pacer alone holds the retry only 60 ms, so 150 ms separates the two paths.
 	for name, value := range map[string]string{
-		"seconds": "0",
-		"date":    time.Now().UTC().Add(-time.Minute).Format(http.TimeFormat),
+		"seconds": "1",
+		"date":    time.Now().UTC().Add(2 * time.Second).Format(http.TimeFormat),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -575,12 +577,19 @@ func TestRetryAfterAcceptsBothHeaderForms(t *testing.T) {
 					"result": map[string]any{"list": [][]string{}},
 				})
 			})
-			client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
+			client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+				WithRetry(quoteload.RetryPolicy{
+					Attempts: 2, BaseDelay: time.Millisecond, MaxDelay: 200 * time.Millisecond,
+				})
+			start := time.Now()
 			if _, err := client.Candles(t.Context(), quoteload.CandlesRequest{
 				Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
 				Timeframe:  quoteload.Minute, From: clockAt, To: clockAt,
 			}); err != nil {
 				t.Fatalf("error %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+				t.Errorf("retry paused %s, want the %q Retry-After honoured over the backoff", elapsed, value)
 			}
 			if calls.Load() != 2 {
 				t.Errorf("calls %d, want one retry", calls.Load())
@@ -626,5 +635,226 @@ func TestEmptyAnswerIsARefusal(t *testing.T) {
 	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client())
 	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
 		t.Fatalf("error %v, want the empty answer refused", err)
+	}
+}
+
+func TestInflightTimeoutRetriesTheAttempt(t *testing.T) {
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			time.Sleep(60 * time.Millisecond)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"list": [][]string{{strconv.FormatInt(clockAt.UnixMilli(), 10), "1", "2", "0.5", "1.5", "10", "100"}},
+			},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{
+			Attempts:        2,
+			BaseDelay:       time.Millisecond,
+			MaxDelay:        2 * time.Millisecond,
+			InflightTimeout: 20 * time.Millisecond,
+		})
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if err != nil {
+		t.Fatalf("error %v, want the hung attempt retried", err)
+	}
+	if len(candles) != 1 {
+		t.Errorf("candles %d, want the answer of the second attempt", len(candles))
+	}
+	if calls.Load() != 2 {
+		t.Errorf("calls %d, want the attempt timeout retried once", calls.Load())
+	}
+}
+
+func TestHungAttemptsDoNotClaimTheRunDeadline(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{
+			Attempts:        2,
+			BaseDelay:       time.Millisecond,
+			MaxDelay:        2 * time.Millisecond,
+			InflightTimeout: 20 * time.Millisecond,
+		})
+	ctx := t.Context()
+	_, err := client.Candles(ctx, quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if err == nil {
+		t.Fatal("want the exhausted attempts to fail")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error %v must not be the run deadline: the attempts hang, the run is alive", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("run context %v, want it untouched by the attempt timeouts", ctx.Err())
+	}
+	if !strings.Contains(err.Error(), "время ожидания") {
+		t.Errorf("error %v, want the exchange timeout named", err)
+	}
+}
+
+func TestTransientDropIsRetried(t *testing.T) {
+	var calls atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{
+				"list": [][]string{{strconv.FormatInt(clockAt.UnixMilli(), 10), "1", "2", "0.5", "1.5", "10", "100"}},
+			},
+		})
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 2, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
+	candles, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute,
+		From:       clockAt,
+		To:         clockAt,
+	})
+	if err != nil {
+		t.Fatalf("error %v, want the dropped connection retried", err)
+	}
+	if len(candles) != 1 {
+		t.Errorf("candles %d, want the answer of the second attempt", len(candles))
+	}
+	if calls.Load() != 2 {
+		t.Errorf("calls %d, want the drop retried once", calls.Load())
+	}
+}
+
+func TestStatusErrorClipKeepsUTF8(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("о", 400)))
+	})
+	client := quoteload.NewBybit(credsFor("bybit", server.URL, ""), server.Client()).
+		WithRetry(quoteload.RetryPolicy{Attempts: 1})
+	_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+		Instrument: quoteload.Instrument{ExternalSymbol: "BTCUSDT"},
+		Timeframe:  quoteload.Minute, From: clockAt, To: clockAt,
+	})
+	if !errors.Is(err, quoteload.ErrStatus) {
+		t.Fatalf("error %v, want the status error", err)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("error %q is not valid UTF-8: the clip split a rune", err.Error())
+	}
+}
+
+func TestFinamScrubsTheSecretAndTheJWT(t *testing.T) {
+	const secret = "api-token"
+	cases := map[string]struct {
+		status int
+		body   string
+		want   error
+	}{
+		"refusal": {
+			status: http.StatusBadRequest,
+			body:   `{"code":3,"message":"rejected %s with %s"}`,
+			want:   quoteload.ErrRefused,
+		},
+		"status": {
+			status: http.StatusServiceUnavailable,
+			body:   "boom %s %s",
+			want:   quoteload.ErrStatus,
+		},
+	}
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/sessions" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-1"})
+					return
+				}
+				w.WriteHeader(test.status)
+				_, _ = fmt.Fprintf(w, test.body, secret, r.Header.Get("Authorization"))
+			})
+			client := quoteload.NewFinam(credsFor("finam", server.URL, secret), server.Client())
+			_, err := client.Candles(t.Context(), quoteload.CandlesRequest{
+				Instrument: quoteload.Instrument{ExternalSymbol: "SBER", ExternalMarket: "MISX"},
+				Timeframe:  quoteload.Minute, From: clockAt.Add(-time.Minute), To: clockAt,
+			})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error %v, want %v", err, test.want)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error %q leaks the connection secret", err.Error())
+			}
+			if strings.Contains(err.Error(), "jwt-1") {
+				t.Errorf("error %q leaks the session JWT", err.Error())
+			}
+		})
+	}
+}
+
+func TestHyperliquidResolveFindsTheCoinCaseInsensitively(t *testing.T) {
+	var metas atomic.Int32
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		if payload["type"] != "meta" {
+			t.Errorf("payload %v, want the meta request", payload)
+		}
+		metas.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"universe": []map[string]any{
+				{"name": "kPEPE"},
+				{"name": "KAS"},
+				{"name": "BTC"},
+			},
+		})
+	})
+	client := quoteload.NewHyperliquid(credsFor("hyperliquid", server.URL, ""), server.Client())
+
+	pepe, err := client.Resolve(t.Context(), "KPEPE")
+	if err != nil {
+		t.Fatalf("resolve KPEPE: %v", err)
+	}
+	if pepe.ExternalSymbol != "kPEPE" || pepe.Symbol != "KPEPE" {
+		t.Errorf("resolved %+v, want the exchange's kPEPE casing", pepe)
+	}
+	if pepe.Kind == nil || *pepe.Kind != "perpetual" {
+		t.Errorf("kind %v, want the perpetual kind", pepe.Kind)
+	}
+
+	kas, err := client.Resolve(t.Context(), "kas")
+	if err != nil {
+		t.Fatalf("resolve kas: %v", err)
+	}
+	if kas.ExternalSymbol != "KAS" || kas.Symbol != "KAS" {
+		t.Errorf("resolved %+v, want KAS", kas)
+	}
+
+	if _, err := client.Resolve(t.Context(), "NOPE"); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want the unknown coin refused", err)
+	}
+	if metas.Load() != 2 {
+		t.Errorf("meta calls %d, want the first fetch and the miss refresh", metas.Load())
 	}
 }

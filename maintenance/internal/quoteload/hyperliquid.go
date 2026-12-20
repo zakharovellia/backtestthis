@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,6 +39,10 @@ var hyperliquidIntervals = map[Timeframe]string{
 	Minute: "1m",
 	Daily:  "1d",
 }
+
+// errUnknownCoin is the refusal the HTTP hook reports for a coin the exchange
+// does not serve; Candles turns it into the refusal the loader sees.
+var errUnknownCoin = errors.New("Hyperliquid не знает инструмент")
 
 // hyperliquidMeta is the answer of POST /info type=meta.
 type hyperliquidMeta struct {
@@ -82,6 +87,9 @@ func (c hyperliquidCandle) candle() (Candle, bool) {
 	if !ok {
 		return Candle{}, false
 	}
+	if open <= 0 || high <= 0 || low <= 0 || closePrice <= 0 || volume < 0 {
+		return Candle{}, false
+	}
 	return Candle{
 		Time:   time.UnixMilli(c.Start).UTC(),
 		Open:   open,
@@ -92,10 +100,22 @@ func (c hyperliquidCandle) candle() (Candle, bool) {
 	}, true
 }
 
-// Hyperliquid is the client of the Hyperliquid public info API.
+// hyperliquidUniverse is the cached meta answer: the active instruments and
+// the lower-case coin map, so a symbol resolves to the exchange's own casing
+// without guessing it.
+type hyperliquidUniverse struct {
+	instruments []Instrument
+	byLower     map[string]string
+}
+
+// Hyperliquid is the client of the Hyperliquid public info API. It caches the
+// coin universe, so resolving a job symbol does not refetch meta per symbol.
 type Hyperliquid struct {
 	client *client
 	creds  Credentials
+
+	mu     sync.Mutex
+	cached *hyperliquidUniverse
 }
 
 // NewHyperliquid builds the Hyperliquid client.
@@ -103,30 +123,77 @@ func NewHyperliquid(creds Credentials, httpClient *http.Client) *Hyperliquid {
 	client := newClient(hyperliquidProvider, hyperliquidBaseInterval, httpClient)
 	// The info endpoint reports an instrument it does not serve as HTTP 500 with
 	// the body "null"; that answer is final.
-	client.refusal = func(body string) bool { return strings.TrimSpace(body) == "null" }
+	client.refusal = func(status int, body string) error {
+		if status == http.StatusInternalServerError && strings.TrimSpace(body) == "null" {
+			return errUnknownCoin
+		}
+		return nil
+	}
 	return &Hyperliquid{client: client, creds: creds}
+}
+
+// WithRetry replaces the client's retry and timeout policy.
+func (h *Hyperliquid) WithRetry(policy RetryPolicy) *Hyperliquid {
+	h.client.retry = policy.withDefaults()
+	return h
 }
 
 // Provider returns the provider code.
 func (*Hyperliquid) Provider() string { return hyperliquidProvider }
 
-// Resolve builds the catalog identity of a job symbol: the Hyperliquid coin
-// name is the catalog symbol.
-func (*Hyperliquid) Resolve(symbol string) (Instrument, error) {
-	coin := strings.ToUpper(strings.TrimSpace(symbol))
-	if coin == "" {
+// Resolve builds the catalog identity of a job symbol from the coin universe.
+// The coin is matched case-insensitively and reported in the exchange's own
+// casing, so "KPEPE" resolves to the coin kPEPE and an unknown coin is refused
+// before any candle request.
+func (h *Hyperliquid) Resolve(ctx context.Context, symbol string) (Instrument, error) {
+	requested := strings.TrimSpace(symbol)
+	if requested == "" {
 		return Instrument{}, fmt.Errorf("%w: пустой символ Hyperliquid", ErrRefused)
+	}
+	universe, err := h.universe(ctx)
+	if err != nil {
+		return Instrument{}, err
+	}
+	coin, ok := findCoin(universe, requested)
+	if !ok {
+		// A coin listed after the cache was filled is still resolved: the miss
+		// refetches meta once.
+		universe, err = h.refreshUniverse(ctx)
+		if err != nil {
+			return Instrument{}, err
+		}
+		if coin, ok = findCoin(universe, requested); !ok {
+			return Instrument{}, fmt.Errorf("%w: Hyperliquid не знает инструмент %s",
+				ErrRefused, strings.ToUpper(requested))
+		}
 	}
 	return Instrument{
 		Exchange:       hyperliquidExchange,
-		Symbol:         coin,
+		Symbol:         strings.ToUpper(coin),
 		ExternalSymbol: coin,
+		Kind:           ptr("perpetual"),
 	}, nil
 }
 
-// Instruments lists the live perpetual universe. Delisted coins stay in the
-// universe for settlement only and are skipped.
-func (h *Hyperliquid) Instruments(ctx context.Context) ([]Instrument, error) {
+// findCoin looks the requested coin up case-insensitively.
+func findCoin(universe *hyperliquidUniverse, requested string) (string, bool) {
+	coin, ok := universe.byLower[strings.ToLower(requested)]
+	return coin, ok
+}
+
+// universe returns the cached meta answer, fetching it on first use.
+func (h *Hyperliquid) universe(ctx context.Context) (*hyperliquidUniverse, error) {
+	h.mu.Lock()
+	cached := h.cached
+	h.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+	return h.refreshUniverse(ctx)
+}
+
+// refreshUniverse fetches meta and replaces the cache.
+func (h *Hyperliquid) refreshUniverse(ctx context.Context) (*hyperliquidUniverse, error) {
 	base, err := endpointOf(ctx, h.creds, hyperliquidProvider, "trading")
 	if err != nil {
 		return nil, err
@@ -142,6 +209,7 @@ func (h *Hyperliquid) Instruments(ctx context.Context) ([]Instrument, error) {
 		return nil, fmt.Errorf("%w: %s", ErrRefused, strings.TrimSpace(*meta.Err))
 	}
 	instruments := make([]Instrument, 0, len(meta.Universe))
+	byLower := make(map[string]string, len(meta.Universe))
 	for _, coin := range meta.Universe {
 		if coin.Name == "" || coin.IsDelisted {
 			continue
@@ -152,11 +220,27 @@ func (h *Hyperliquid) Instruments(ctx context.Context) ([]Instrument, error) {
 			ExternalSymbol: coin.Name,
 			Kind:           ptr("perpetual"),
 		})
+		byLower[strings.ToLower(coin.Name)] = coin.Name
 	}
 	if len(instruments) == 0 {
 		return nil, fmt.Errorf("%w: Hyperliquid вернул пустой список инструментов", ErrRefused)
 	}
-	return instruments, nil
+	universe := &hyperliquidUniverse{instruments: instruments, byLower: byLower}
+	h.mu.Lock()
+	h.cached = universe
+	h.mu.Unlock()
+	return universe, nil
+}
+
+// Instruments lists the live perpetual universe and refreshes the cache the
+// symbol resolution reads. Delisted coins stay in the universe for settlement
+// only and are skipped.
+func (h *Hyperliquid) Instruments(ctx context.Context) ([]Instrument, error) {
+	universe, err := h.refreshUniverse(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append([]Instrument(nil), universe.instruments...), nil
 }
 
 // Interval describes how the API serves one stored timeframe. The exchange
@@ -168,14 +252,6 @@ func (*Hyperliquid) Interval(tf Timeframe) IntervalSpec {
 		Limit: hyperliquidLimit,
 		Depth: time.Duration(hyperliquidLimit) * tf.Step(),
 	}
-}
-
-// unknownInstrument reports whether the answer is the API's way of refusing an
-// instrument it does not serve: HTTP 500 with the literal body "null". Retrying
-// that cannot help, so the client reports it once as a refusal.
-func unknownInstrument(err error) bool {
-	var status *statusError
-	return errors.As(err, &status) && strings.TrimSpace(status.Body) == "null"
 }
 
 // Candles reads the candles of the inclusive window. The caller's window holds
@@ -196,7 +272,7 @@ func (h *Hyperliquid) Candles(ctx context.Context, req CandlesRequest) ([]Candle
 	}
 	var rows []hyperliquidCandle
 	if err := h.client.jsonPost(ctx, base, payload, nil, &rows); err != nil {
-		if unknownInstrument(err) {
+		if errors.Is(err, errUnknownCoin) {
 			return nil, fmt.Errorf("%w: Hyperliquid не знает инструмент %s",
 				ErrRefused, req.Instrument.ExternalSymbol)
 		}

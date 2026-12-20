@@ -86,9 +86,15 @@ func NewBybit(creds Credentials, httpClient *http.Client) *Bybit {
 // Provider returns the provider code.
 func (*Bybit) Provider() string { return bybitProvider }
 
+// WithRetry replaces the client's retry and timeout policy.
+func (b *Bybit) WithRetry(policy RetryPolicy) *Bybit {
+	b.client.retry = policy.withDefaults()
+	return b
+}
+
 // Resolve builds the catalog identity of a job symbol: the Bybit ticker is the
 // catalog symbol, upper-cased.
-func (*Bybit) Resolve(symbol string) (Instrument, error) {
+func (*Bybit) Resolve(_ context.Context, symbol string) (Instrument, error) {
 	ticker := strings.ToUpper(strings.TrimSpace(symbol))
 	if ticker == "" {
 		return Instrument{}, fmt.Errorf("%w: пустой символ Bybit", ErrRefused)
@@ -107,46 +113,40 @@ func (b *Bybit) Instruments(ctx context.Context) ([]Instrument, error) {
 	if err != nil {
 		return nil, err
 	}
-	instruments := []Instrument{}
-	seen := map[string]bool{}
-	cursor := ""
-	for page := 1; ; page++ {
-		pairs := []string{
-			"category", bybitCategory,
-			"limit", strconv.Itoa(bybitInstrumentPageLimit),
-		}
-		if cursor != "" {
-			pairs = append(pairs, "cursor", cursor)
-		}
-		var listing bybitInstrumentsPage
-		address := joinURL(base, "/v5/market/instruments-info") + queryOf(pairs...)
-		if err := b.client.jsonGet(ctx, address, nil, &listing); err != nil {
-			return nil, err
-		}
-		if listing.RetCode != 0 {
-			return nil, fmt.Errorf("%w: Bybit ответил %d: %s",
-				ErrRefused, listing.RetCode, strings.TrimSpace(listing.RetMsg))
-		}
-		for _, row := range listing.Result.List {
-			if row.Symbol == "" || row.Status != "Trading" || row.ContractType != "LinearPerpetual" {
-				continue
+	instruments, err := walkPages(ctx, "Bybit", bybitMaxInstrumentPages,
+		func(ctx context.Context, cursor string) (page[Instrument], error) {
+			pairs := []string{
+				"category", bybitCategory,
+				"limit", strconv.Itoa(bybitInstrumentPageLimit),
 			}
-			instruments = append(instruments, Instrument{
-				Exchange:       bybitExchange,
-				Symbol:         strings.ToUpper(row.Symbol),
-				ExternalSymbol: row.Symbol,
-				Kind:           ptr("perpetual"),
-			})
-		}
-		cursor = listing.Result.NextPageCursor
-		if cursor == "" {
-			break
-		}
-		if seen[cursor] || page >= bybitMaxInstrumentPages {
-			return nil, fmt.Errorf("%w: Bybit не закончил список инструментов за %d страниц",
-				ErrRefused, page)
-		}
-		seen[cursor] = true
+			if cursor != "" {
+				pairs = append(pairs, "cursor", cursor)
+			}
+			var listing bybitInstrumentsPage
+			address := joinURL(base, "/v5/market/instruments-info") + queryOf(pairs...)
+			if err := b.client.jsonGet(ctx, address, nil, &listing); err != nil {
+				return page[Instrument]{}, err
+			}
+			if listing.RetCode != 0 {
+				return page[Instrument]{}, fmt.Errorf("%w: Bybit ответил %d: %s",
+					ErrRefused, listing.RetCode, strings.TrimSpace(listing.RetMsg))
+			}
+			rows := make([]Instrument, 0, len(listing.Result.List))
+			for _, row := range listing.Result.List {
+				if row.Symbol == "" || row.Status != "Trading" || row.ContractType != "LinearPerpetual" {
+					continue
+				}
+				rows = append(rows, Instrument{
+					Exchange:       bybitExchange,
+					Symbol:         strings.ToUpper(row.Symbol),
+					ExternalSymbol: row.Symbol,
+					Kind:           ptr("perpetual"),
+				})
+			}
+			return page[Instrument]{Items: rows, Next: listing.Result.NextPageCursor}, nil
+		})
+	if err != nil {
+		return nil, err
 	}
 	if len(instruments) == 0 {
 		return nil, fmt.Errorf("%w: Bybit вернул пустой список инструментов", ErrRefused)
@@ -224,6 +224,9 @@ func bybitCandle(row []string) (Candle, bool) {
 			return Candle{}, false
 		}
 		values = append(values, value)
+	}
+	if values[0] <= 0 || values[1] <= 0 || values[2] <= 0 || values[3] <= 0 || values[4] < 0 {
+		return Candle{}, false
 	}
 	return Candle{
 		Time:   time.UnixMilli(start).UTC(),

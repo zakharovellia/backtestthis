@@ -110,7 +110,7 @@ type Source interface {
 	// Resolve builds the catalog identity of a symbol a job names, used when
 	// the catalog has no mapping for it yet. A symbol the exchange cannot serve
 	// is an error naming the accepted form.
-	Resolve(symbol string) (Instrument, error)
+	Resolve(ctx context.Context, symbol string) (Instrument, error)
 	// Instruments lists the tradable instruments the exchange serves now.
 	Instruments(ctx context.Context) ([]Instrument, error)
 	// Interval describes how the exchange serves one stored timeframe.
@@ -119,6 +119,9 @@ type Source interface {
 	// for more than the interval's limit and returns them ascending.
 	Candles(ctx context.Context, req CandlesRequest) ([]Candle, error)
 }
+
+// ptr returns a pointer to the value.
+func ptr[T any](value T) *T { return &value }
 
 // Store is the PostgreSQL surface the loader needs: the provider endpoint and
 // connection rows, the symbol catalog, and the quotes table.

@@ -169,7 +169,7 @@ type fakeSource struct {
 
 func (s *fakeSource) Provider() string { return s.provider }
 
-func (s *fakeSource) Resolve(symbol string) (quoteload.Instrument, error) {
+func (s *fakeSource) Resolve(_ context.Context, symbol string) (quoteload.Instrument, error) {
 	return s.resolve(symbol)
 }
 

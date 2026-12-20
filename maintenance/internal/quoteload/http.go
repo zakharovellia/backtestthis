@@ -2,46 +2,84 @@ package quoteload
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
-// maxAttempts bounds the retries of one request. A 429 or a 5xx is worth
-// retrying this many times before the instrument is reported failed.
-const maxAttempts = 6
+// RetryPolicy is one exchange client's retry and timeout behaviour. A zero
+// field takes its production default, so a caller overrides only what it needs
+// to shorten.
+type RetryPolicy struct {
+	// Attempts is how many times one request is sent in total.
+	Attempts int
+	// BaseDelay is the first pause between two attempts; every later pause
+	// doubles it up to MaxDelay.
+	BaseDelay time.Duration
+	// MaxDelay bounds the exponential backoff. In production a longer
+	// Retry-After is honoured up to two minutes; a sub-second MaxDelay (a test)
+	// clips it instead.
+	MaxDelay time.Duration
+	// InflightTimeout bounds one attempt: a hung connection must not hold the
+	// whole run.
+	InflightTimeout time.Duration
+}
 
-// The retry pause: the first pause doubles with every attempt up to maxBackoff.
-// The jitter spreads concurrent retries so they do not resume in lockstep
-// against the exchange. The values are variables because the tests shorten them;
-// production uses the constants.
-const (
-	baseBackoff = 500 * time.Millisecond
-	maxBackoff  = 30 * time.Second
-)
+// withDefaults fills every zero field with the production value.
+func (p RetryPolicy) withDefaults() RetryPolicy {
+	if p.Attempts <= 0 {
+		p.Attempts = 6
+	}
+	if p.BaseDelay <= 0 {
+		p.BaseDelay = 500 * time.Millisecond
+	}
+	if p.MaxDelay <= 0 {
+		p.MaxDelay = 30 * time.Second
+	}
+	if p.InflightTimeout <= 0 {
+		p.InflightTimeout = 60 * time.Second
+	}
+	return p
+}
 
-var (
-	retryBase = baseBackoff
-	retryMax  = maxBackoff
-)
+// errAttemptTimeout marks one attempt the inflight timeout cut off. It must not
+// be reported as the run context's DeadlineExceeded: the attempt is retried,
+// while the run's own deadline is final.
+var errAttemptTimeout = errors.New("превышено время ожидания ответа биржи")
+
+// errTransient marks a network failure worth another attempt.
+var errTransient = errors.New("временная ошибка соединения с биржей")
+
+// transientError marks one attempt that failed on the network. Unwrap reports
+// errTransient, never the underlying network error, so a caller retrying on
+// errTransient cannot mistake an attempt timeout for the run's deadline.
+type transientError struct {
+	exchange string
+	err      error
+}
+
+func (e *transientError) Error() string { return fmt.Sprintf("%s: %v", e.exchange, e.err) }
+
+func (e *transientError) Unwrap() error { return errTransient }
 
 // responseLimit caps one response body. A thousand-candle page of any of the
 // three exchanges is well under a couple of megabytes; the margin covers a
 // full instrument listing.
 const responseLimit = 32 << 20
-
-// inflightTimeout bounds one attempt: a hung connection must not hold the
-// whole run.
-const inflightTimeout = 60 * time.Second
 
 // statusError is one non-2xx answer. body is kept so a caller can recognise a
 // documented refusal the exchange sends with a 500 status.
@@ -123,40 +161,14 @@ func sleepUntil(ctx context.Context, at time.Time) error {
 	return nil
 }
 
-// retry pauses before the given attempt: the Retry-After the exchange sent,
-// or a jittered exponential backoff otherwise.
-func retry(ctx context.Context, attempt int, retryAfter time.Duration) error {
-	delay := retryAfter
-	if delay <= 0 {
-		delay = retryBase
-		for i := 1; i < attempt; i++ {
-			delay *= 2
-			if delay >= retryMax {
-				delay = retryMax
-				break
-			}
-		}
-		// Half the delay plus up to the other half: every retry differs.
-		delay = delay/2 + time.Duration(rand.Int64N(int64(delay/2)+1))
-	}
-	if delay > retryMax {
-		delay = retryMax
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 // client performs the paced, retried JSON calls of one exchange.
 type client struct {
 	http *http.Client
 	name string
 	pace pacer
+	// retry is the client's retry and timeout policy, filled with production
+	// defaults at construction and replaceable per instance.
+	retry RetryPolicy
 	// closeConn sends Connection: close on every request. The Finam gateway
 	// drops a reused keep-alive connection after about fifteen requests, so a
 	// cursor walk of dozens of pages loses a page with unexpected EOF.
@@ -164,15 +176,21 @@ type client struct {
 	// refusal recognises a body the exchange sends with an error status to refuse
 	// a request it understood — Hyperliquid answers an unknown coin with HTTP 500
 	// and the literal body "null". Such an answer is final: retrying cannot help.
-	refusal func(body string) bool
+	refusal func(status int, body string) error
 }
 
 // newClient builds the client of one exchange with its request interval.
 func newClient(name string, interval time.Duration, httpClient *http.Client) *client {
+	defaults := RetryPolicy{}.withDefaults()
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 2 * inflightTimeout}
+		httpClient = &http.Client{Timeout: 2 * defaults.InflightTimeout}
 	}
-	return &client{http: httpClient, name: name, pace: pacer{interval: interval}}
+	return &client{
+		http:  httpClient,
+		name:  name,
+		pace:  pacer{interval: interval},
+		retry: defaults,
+	}
 }
 
 // call performs one request with pacing, retries, and a bounded body read.
@@ -181,8 +199,7 @@ func newClient(name string, interval time.Duration, httpClient *http.Client) *cl
 // other outcome is an error wrapping ErrStatus, ErrRefused, or the context
 // error.
 func (c *client) call(ctx context.Context, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -196,30 +213,30 @@ func (c *client) call(ctx context.Context, build func(ctx context.Context) (*htt
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		lastErr = err
 		var status *statusError
-		if !errors.As(err, &status) || !status.retryable() || c.isRefusal(status) || attempt == maxAttempts {
+		retryable := errors.Is(err, errTransient) ||
+			(errors.As(err, &status) && status.retryable())
+		if !retryable || attempt >= c.retry.Attempts {
 			return nil, err
+		}
+		var retryAfter time.Duration
+		if status != nil {
+			retryAfter = status.RetryAfter
 		}
 		slog.Warn("quoteload: exchange call failed, retrying",
 			"exchange", c.name, "attempt", attempt,
-			"retry_after", status.RetryAfter.Round(time.Millisecond), "error", err)
-		if err := retry(ctx, attempt, status.RetryAfter); err != nil {
+			"retry_after", retryAfter.Round(time.Millisecond), "error", err)
+		if err := c.sleepBefore(ctx, attempt, retryAfter); err != nil {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("%s: %w после %d попыток", c.name, lastErr, maxAttempts)
 }
 
-// isRefusal reports whether the answer is a documented refusal of the request
-// rather than a transient failure.
-func (c *client) isRefusal(status *statusError) bool {
-	return c.refusal != nil && c.refusal(status.Body)
-}
-
-// once is one attempt: send the request and read the answer.
+// once is one attempt: send the request and read the answer within the inflight
+// timeout. A documented refusal returns before the status error, so it is never
+// retried.
 func (c *client) once(ctx context.Context, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
-	attemptCtx, cancel := context.WithTimeout(ctx, inflightTimeout)
+	attemptCtx, cancel := context.WithTimeout(ctx, c.retry.InflightTimeout)
 	defer cancel()
 
 	request, err := build(attemptCtx)
@@ -229,21 +246,99 @@ func (c *client) once(ctx context.Context, build func(ctx context.Context) (*htt
 	request.Close = c.closeConn
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", c.name, err)
+		return nil, c.attemptError(ctx, attemptCtx, err)
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, responseLimit))
 	if err != nil {
-		return nil, fmt.Errorf("%s: чтение ответа: %w", c.name, err)
+		return nil, c.attemptError(ctx, attemptCtx, err)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return nil, &statusError{
+		status := &statusError{
 			Status:     response.StatusCode,
 			Body:       clip(strings.TrimSpace(string(raw)), 300),
 			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
 		}
+		if c.refusal != nil {
+			if refused := c.refusal(status.Status, status.Body); refused != nil {
+				return nil, refused
+			}
+		}
+		return nil, status
 	}
 	return raw, nil
+}
+
+// attemptError classifies a failed attempt against the run context and the
+// attempt timeout, in that order. The run's cancellation and deadline are
+// final; an attempt timeout and a network failure are transient.
+func (c *client) attemptError(ctx, attemptCtx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if attemptCtx.Err() != nil {
+		return &transientError{exchange: c.name, err: errAttemptTimeout}
+	}
+	if isTransientNetError(err) {
+		return &transientError{exchange: c.name, err: err}
+	}
+	return fmt.Errorf("%s: %w", c.name, err)
+}
+
+// isTransientNetError reports whether a failed attempt is worth retrying. A
+// certificate problem is not: retrying cannot fix the trust store and only
+// hides the misconfiguration.
+func isTransientNetError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	if errors.As(err, &verification) || errors.As(err, &authority) ||
+		errors.As(err, &invalid) || errors.As(err, &hostname) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+// sleepBefore pauses before the next attempt: the Retry-After the exchange
+// sent, or a jittered exponential backoff otherwise. A sub-second MaxDelay (a
+// test) clips a Retry-After too, while production honours it up to two minutes.
+func (c *client) sleepBefore(ctx context.Context, attempt int, retryAfter time.Duration) error {
+	delay := retryAfter
+	if delay > 0 {
+		limit := c.retry.MaxDelay
+		if limit >= time.Second {
+			limit = max(limit, 2*time.Minute)
+		}
+		if delay > limit {
+			delay = limit
+		}
+	} else {
+		delay = c.retry.BaseDelay
+		for i := 1; i < attempt; i++ {
+			delay *= 2
+			if delay >= c.retry.MaxDelay {
+				delay = c.retry.MaxDelay
+				break
+			}
+		}
+		// Half the delay plus up to the other half: every retry differs.
+		delay = delay/2 + time.Duration(rand.Int64N(int64(delay/2)+1))
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // parseRetryAfter reads the Retry-After header in both documented forms:
@@ -268,12 +363,50 @@ func parseRetryAfter(value string) time.Duration {
 }
 
 // clip cuts a detail string to limit bytes so one hostile body cannot bloat the
-// run row.
+// run row. The cut backs off to a rune boundary, so a multi-byte error stays
+// valid UTF-8.
 func clip(text string, limit int) string {
 	if len(text) <= limit {
 		return text
 	}
-	return text[:limit] + "…"
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "…"
+}
+
+// page is one answer of a cursor walk: the items and the cursor of the next
+// page, empty once the list ended.
+type page[T any] struct {
+	Items []T
+	Next  string
+}
+
+// walkPages follows a cursor list until the exchange reports no next page. It
+// refuses a cursor that repeats and a walk longer than maxPages, so a broken
+// answer cannot loop forever.
+func walkPages[T any](ctx context.Context, exchange string, maxPages int,
+	fetch func(ctx context.Context, cursor string) (page[T], error)) ([]T, error) {
+	items := []T{}
+	seen := map[string]bool{}
+	cursor := ""
+	for number := 1; ; number++ {
+		result, err := fetch(ctx, cursor)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, result.Items...)
+		cursor = result.Next
+		if cursor == "" {
+			return items, nil
+		}
+		if seen[cursor] || number >= maxPages {
+			return nil, fmt.Errorf("%w: %s не закончил список инструментов за %d страниц",
+				ErrRefused, exchange, number)
+		}
+		seen[cursor] = true
+	}
 }
 
 // jsonGet issues a GET and decodes the answer into dst.

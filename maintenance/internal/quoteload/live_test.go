@@ -22,10 +22,10 @@ import (
 //
 // mustResolve maps a job symbol onto its catalog identity.
 func mustResolve[T interface {
-	Resolve(string) (quoteload.Instrument, error)
-}](t *testing.T, client T, symbol string) quoteload.Instrument {
+	Resolve(context.Context, string) (quoteload.Instrument, error)
+}](t *testing.T, ctx context.Context, client T, symbol string) quoteload.Instrument {
 	t.Helper()
-	instrument, err := client.Resolve(symbol)
+	instrument, err := client.Resolve(ctx, symbol)
 	if err != nil {
 		t.Fatalf("resolve %s: %v", symbol, err)
 	}
@@ -73,7 +73,7 @@ func TestLiveBybitInstrumentAndCandles(t *testing.T) {
 	// A small recent window of one instrument proves request and parsing.
 	to := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
 	candles, err := client.Candles(ctx, quoteload.CandlesRequest{
-		Instrument: mustResolve(t, client, "BTCUSDT"),
+		Instrument: mustResolve(t, ctx, client, "BTCUSDT"),
 		Timeframe:  quoteload.Minute,
 		From:       to.Add(-30 * time.Minute),
 		To:         to,
@@ -96,7 +96,7 @@ func TestLiveBybitInstrumentAndCandles(t *testing.T) {
 	}
 	// The daily timeframe round trip too.
 	daily, err := client.Candles(ctx, quoteload.CandlesRequest{
-		Instrument: mustResolve(t, client, "BTCUSDT"),
+		Instrument: mustResolve(t, ctx, client, "BTCUSDT"),
 		Timeframe:  quoteload.Daily,
 		From:       to.Add(-5 * 24 * time.Hour),
 		To:         to,
@@ -127,7 +127,7 @@ func TestLiveHyperliquidInstrumentAndCandles(t *testing.T) {
 	}
 	to := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
 	candles, err := client.Candles(ctx, quoteload.CandlesRequest{
-		Instrument: mustResolve(t, client, "BTC"),
+		Instrument: mustResolve(t, ctx, client, "BTC"),
 		Timeframe:  quoteload.Minute,
 		From:       to.Add(-30 * time.Minute),
 		To:         to,

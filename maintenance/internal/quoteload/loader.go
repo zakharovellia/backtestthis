@@ -328,7 +328,7 @@ func (l *Loader) resolve(ctx context.Context, symbol string) (Instrument, error)
 	if ok {
 		return instrument, nil
 	}
-	resolved, err := l.source.Resolve(symbol)
+	resolved, err := l.source.Resolve(ctx, symbol)
 	if err != nil {
 		return Instrument{}, err
 	}
