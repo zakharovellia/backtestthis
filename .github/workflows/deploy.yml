@@ -86,6 +86,8 @@ jobs:
           git fetch --quiet origin main
           git reset --hard $SHA
           test -f .env || { echo "нет /opt/backtestthis/.env, заполни его по deploy/README.md"; exit 1; }
+          grep -q '^PROVIDER_SECRETS_KEY=' .env || { echo "в /opt/backtestthis/.env нет PROVIDER_SECRETS_KEY, см. deploy/README.md"; exit 1; }
+          grep -q '^POSTGRES_PASSWORD=' .env || { echo "в /opt/backtestthis/.env нет POSTGRES_PASSWORD, см. deploy/README.md"; exit 1; }
           TAG=$TAG docker compose pull --quiet
           TAG=$TAG docker compose up -d --remove-orphans
           code=\$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://127.0.0.1:3000/api/AuthMe)
