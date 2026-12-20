@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -154,10 +155,18 @@ func filterAndSortBars(bars []model.Bar, from, to time.Time) []model.Bar {
 		}
 		filtered = append(filtered, bar)
 	}
-	sort.Slice(filtered, func(i, j int) bool {
+	sort.SliceStable(filtered, func(i, j int) bool {
 		return filtered[i].Datetime.Time().Before(filtered[j].Datetime.Time())
 	})
-	return filtered
+	deduped := filtered[:0]
+	for _, bar := range filtered {
+		if n := len(deduped); n > 0 && deduped[n-1].Datetime.Time().Equal(bar.Datetime.Time()) {
+			deduped[n-1] = bar
+			continue
+		}
+		deduped = append(deduped, bar)
+	}
+	return deduped
 }
 
 // msToTime — миллисекунды unix в UTC.
@@ -186,7 +195,10 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("статус %d: %s", e.Code, e.Body)
 }
 
-const statusBodyLimit = 256
+const (
+	statusBodyLimit  = 256
+	maxHTTPBodyBytes = 16 << 20
+)
 
 func clipBody(payload []byte) string {
 	text := strings.TrimSpace(string(payload))
@@ -210,6 +222,9 @@ func httpJSON(ctx context.Context, client *http.Client, method, address string, 
 		request.Header.Set("Content-Type", "application/json")
 	}
 	for key, value := range headers {
+		if strings.EqualFold(key, "Connection") && strings.EqualFold(value, "close") {
+			request.Close = true
+		}
 		request.Header.Set(key, value)
 	}
 	response, err := client.Do(request)
@@ -217,9 +232,12 @@ func httpJSON(ctx context.Context, client *http.Client, method, address string, 
 		return err
 	}
 	defer func() { _ = response.Body.Close() }()
-	payload, err := io.ReadAll(response.Body)
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPBodyBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(payload) > maxHTTPBodyBytes {
+		return errors.New("ответ превышает предел размера")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return &statusError{Code: response.StatusCode, Body: clipBody(payload)}

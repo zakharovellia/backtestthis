@@ -301,3 +301,34 @@ func TestFinamHistoryScrubsSecretAndJWT(t *testing.T) {
 		t.Fatalf("секрет утёк: %v", err)
 	}
 }
+
+func TestBybitHistoryUsesSpotMarketAndDedupesTimestamps(t *testing.T) {
+	from := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	to := from.Add(2 * time.Minute)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("category"); got != "spot" {
+			t.Errorf("category: %s, ожидалось spot", got)
+		}
+		rows := [][]string{
+			{fmt.Sprint(from.UnixMilli()), "1", "2", "1", "1.5", "10", "0"},
+			{fmt.Sprint(from.UnixMilli()), "1", "3", "1", "2.5", "20", "0"},
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retCode": 0, "retMsg": "OK",
+			"result": map[string]any{"list": rows},
+		})
+	}))
+	defer server.Close()
+
+	bars, err := NewBybit(server.Client()).History(context.Background(), providers.Subscription{
+		ExternalSymbol: "BTCUSDT",
+		ExternalMarket: "SPOT",
+		Route:          providers.QuoteRoute{HistoryURL: server.URL},
+	}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bars) != 1 {
+		t.Fatalf("дубликат минуты не схлопнут: %+v", bars)
+	}
+}

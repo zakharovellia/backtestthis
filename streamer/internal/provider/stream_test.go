@@ -287,8 +287,7 @@ func TestStreamPingFailureClosesConn(t *testing.T) {
 		stream.ping(
 			context.Background(),
 			done,
-			[]byte(`{"op":"ping"}`),
-			func([]byte) error { return errors.New("broken pipe") },
+			func() error { return errors.New("broken pipe") },
 			func() { close(closed) },
 		)
 	}()
@@ -300,4 +299,102 @@ func TestStreamPingFailureClosesConn(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+func TestStreamControlPingKeepsQuietHyperliquidAlive(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var connects int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		atomic.AddInt32(&connects, 1)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exited := make(chan struct{})
+	stream := NewStream(StreamConfig{
+		Adapter:   NewHyperliquid(nil),
+		Sub:       streamSub("BTC", wsURL(server)),
+		Handler:   func(context.Context, model.Tick) {},
+		ReadWait:  60 * time.Millisecond,
+		PingEvery: 18 * time.Millisecond,
+		Log:       quietLogger(),
+	})
+	go func() {
+		stream.Run(ctx)
+		close(exited)
+	}()
+
+	time.Sleep(180 * time.Millisecond)
+	cancel()
+	<-exited
+	if got := atomic.LoadInt32(&connects); got != 1 {
+		t.Fatalf("тихий поток Hyperliquid переподключался %d раз, ожидалось 1 соединение", got)
+	}
+}
+
+func TestStreamServerPingExtendsReadWait(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var connects int32
+	stopServer := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		atomic.AddInt32(&connects, 1)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopServer:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer func() {
+		close(stopServer)
+		server.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exited := make(chan struct{})
+	stream := NewStream(StreamConfig{
+		Adapter:   NewHyperliquid(nil),
+		Sub:       streamSub("BTC", wsURL(server)),
+		Handler:   func(context.Context, model.Tick) {},
+		ReadWait:  65 * time.Millisecond,
+		PingEvery: time.Hour,
+		Log:       quietLogger(),
+	})
+	go func() {
+		stream.Run(ctx)
+		close(exited)
+	}()
+
+	time.Sleep(170 * time.Millisecond)
+	cancel()
+	<-exited
+	if got := atomic.LoadInt32(&connects); got != 1 {
+		t.Fatalf("серверный Ping не продлил ReadWait, соединений: %d", got)
+	}
 }

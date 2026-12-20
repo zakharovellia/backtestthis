@@ -13,7 +13,10 @@ import (
 	"github.com/zakharovellia/backtestthis/streamer/internal/providers"
 )
 
-// Hyperliquid — поток свечей 1m по WS /ws и история /info (candleSnapshot).
+// hyperliquidCloseGrace защищает от ложного раннего закрытия минуты при
+// небольшом опережении локальных часов относительно сервера биржи.
+const hyperliquidCloseGrace = 2 * time.Second
+
 type Hyperliquid struct {
 	client *http.Client
 }
@@ -132,10 +135,10 @@ func (c *hyperliquidCodec) Read(frame []byte, now time.Time) ([]model.Tick, erro
 			c.prevClosed = false
 		}
 	}
-	closed := candle.End <= now.UnixMilli()
+	closed := candle.End+hyperliquidCloseGrace.Milliseconds() <= now.UnixMilli()
 	c.prev = bar
 	c.has = true
-	c.prevClosed = c.prevClosed || closed
+	c.prevClosed = closed
 	ticks = append(ticks, model.Tick{Bar: bar, Closed: closed})
 	return ticks, nil
 }

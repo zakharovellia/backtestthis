@@ -18,6 +18,7 @@ const (
 	defaultPingEvery = 15 * time.Second
 	writeWait        = 10 * time.Second
 	maxBackoff       = 30 * time.Second
+	maxFrameBytes    = 1 << 20
 )
 
 // StreamConfig — параметры потока инструмента. Нулевые ReadWait, PingEvery,
@@ -106,9 +107,9 @@ func (s *Stream) runOnce(ctx context.Context) error {
 		wmu       sync.Mutex
 		closeOnce sync.Once
 	)
+	// Close закрывает нижележащий net.Conn напрямую без ожидания wmu, чтобы
+	// отмена контекста прерывала зависший WriteMessage так же мгновенно, как и ReadMessage.
 	closeConn := func() {
-		wmu.Lock()
-		defer wmu.Unlock()
 		closeOnce.Do(func() { _ = conn.Close() })
 	}
 	write := func(frame []byte) error {
@@ -127,10 +128,21 @@ func (s *Stream) runOnce(ctx context.Context) error {
 	defer stopWatch()
 	defer closeConn()
 
-	conn.SetPongHandler(func(string) error {
+	conn.SetReadLimit(maxFrameBytes)
+	extendRead := func() error {
 		return conn.SetReadDeadline(time.Now().Add(s.cfg.ReadWait))
+	}
+	conn.SetPongHandler(func(string) error {
+		return extendRead()
 	})
-	if err := conn.SetReadDeadline(time.Now().Add(s.cfg.ReadWait)); err != nil {
+	defaultPing := conn.PingHandler()
+	conn.SetPingHandler(func(appData string) error {
+		if err := extendRead(); err != nil {
+			return err
+		}
+		return defaultPing(appData)
+	})
+	if err := extendRead(); err != nil {
 		return fmt.Errorf("чтение: %w", err)
 	}
 	if err := write(session.Subscribe); err != nil {
@@ -142,13 +154,18 @@ func (s *Stream) runOnce(ctx context.Context) error {
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup
-	if ping := s.cfg.Adapter.Ping(); len(ping) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.ping(ctx, done, ping, write, closeConn)
-		}()
+	appPing := s.cfg.Adapter.Ping()
+	sendPing := func() error {
+		if len(appPing) > 0 {
+			return write(appPing)
+		}
+		return conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.ping(ctx, done, sendPing, closeConn)
+	}()
 
 	var readErr error
 	for {
@@ -157,7 +174,7 @@ func (s *Stream) runOnce(ctx context.Context) error {
 			readErr = err
 			break
 		}
-		if err := conn.SetReadDeadline(time.Now().Add(s.cfg.ReadWait)); err != nil {
+		if err := extendRead(); err != nil {
 			readErr = err
 			break
 		}
@@ -189,7 +206,7 @@ func (s *Stream) runOnce(ctx context.Context) error {
 	return nil
 }
 
-func (s *Stream) ping(ctx context.Context, done <-chan struct{}, frame []byte, write func([]byte) error, closeConn func()) {
+func (s *Stream) ping(ctx context.Context, done <-chan struct{}, sendPing func() error, closeConn func()) {
 	ticker := time.NewTicker(s.cfg.PingEvery)
 	defer ticker.Stop()
 	for {
@@ -199,7 +216,7 @@ func (s *Stream) ping(ctx context.Context, done <-chan struct{}, frame []byte, w
 		case <-done:
 			return
 		case <-ticker.C:
-			if err := write(frame); err != nil {
+			if err := sendPing(); err != nil {
 				s.cfg.Log.Debug("ping не отправлен", "error", err)
 				closeConn()
 				return

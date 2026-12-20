@@ -127,10 +127,11 @@ func (b *Bybit) History(ctx context.Context, sub providers.Subscription, from, t
 		return nil, errors.New("bybit: нет адреса истории")
 	}
 	bars := make([]model.Bar, 0)
+	category := bybitCategory(sub.ExternalMarket)
 	cursor := to
 	for cursor.After(from) {
 		query := url.Values{}
-		query.Set("category", "linear")
+		query.Set("category", category)
 		query.Set("symbol", sub.ExternalSymbol)
 		query.Set("interval", "1")
 		query.Set("start", strconv.FormatInt(from.UnixMilli(), 10))
@@ -160,6 +161,15 @@ func (b *Bybit) History(ctx context.Context, sub providers.Subscription, from, t
 		cursor = oldest
 	}
 	return filterAndSortBars(bars, from, to), nil
+}
+
+func bybitCategory(market string) string {
+	switch strings.ToLower(strings.TrimSpace(market)) {
+	case "spot", "linear", "inverse", "option":
+		return strings.ToLower(strings.TrimSpace(market))
+	default:
+		return "linear"
+	}
 }
 
 // bybitRow — строка kline: [start, open, high, low, close, volume, turnover].

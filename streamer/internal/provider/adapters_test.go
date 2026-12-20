@@ -212,14 +212,27 @@ func TestFinamCodecInvalidatesSessionOnErrorFrame(t *testing.T) {
 	adapter := NewFinam(nil)
 	key := finamCacheKey("http://finam", "tok")
 	adapter.sessions[key] = finamToken{jwt: "jwt-1", until: time.Now().Add(time.Hour)}
-	codec := &finamCodec{finam: adapter, base: "http://finam", secret: "tok"}
+	codec := &finamCodec{finam: adapter, base: "http://finam", secret: "tok", jwt: "jwt-1"}
+
+	if _, err := codec.Read([]byte(`{"code":3,"message":"instrument not found"}`), time.Now()); err == nil {
+		t.Fatal("ожидалась ошибка инструмента")
+	}
+	if _, ok := adapter.sessions[key]; !ok {
+		t.Fatal("ошибка инструмента не должна сбрасывать общий JWT")
+	}
 
 	_, err := codec.Read([]byte(`{"code":16,"message":"token expired"}`), time.Now())
 	if err == nil || !strings.Contains(err.Error(), "token expired") {
 		t.Fatalf("ошибка кадра: %v", err)
 	}
 	if _, ok := adapter.sessions[key]; ok {
-		t.Fatal("кэш токена не сброшен")
+		t.Fatal("кэш протухшего токена не сброшен")
+	}
+
+	adapter.sessions[key] = finamToken{jwt: "jwt-2", until: time.Now().Add(time.Hour)}
+	_, _ = codec.Read([]byte(`{"code":16,"message":"token expired"}`), time.Now())
+	if got := adapter.sessions[key].jwt; got != "jwt-2" {
+		t.Fatalf("старый поток сбросил уже обновлённый токен: %q", got)
 	}
 }
 
@@ -346,5 +359,74 @@ func TestFinamOpenScrubsSecret(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("секрет утёк: %v", err)
+	}
+}
+
+func TestFinamOpenCancelsWhileMintBlocks(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		_, _ = fmt.Fprint(w, `{"token":"jwt-slow"}`)
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	adapter := NewFinam(server.Client())
+	sub := finamSub(server.URL, "tok")
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = adapter.Open(context.Background(), sub)
+	}()
+	<-entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started := time.Now()
+	if _, err := adapter.Open(ctx, sub); err == nil {
+		t.Fatal("ожидалась отмена контекста")
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("отменённый Open ждал чужой HTTP-запрос %s", elapsed)
+	}
+}
+
+func TestHyperliquidGraceAndClockCorrection(t *testing.T) {
+	codec := &hyperliquidCodec{}
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	start := base.UnixMilli()
+	end := start + 59_999
+
+	frameEarly := fmt.Sprintf(`{"channel":"candle","data":{"t":%d,"T":%d,"o":"10","h":"11","l":"9","c":"10","v":"1"}}`, start, end)
+	ticks, err := codec.Read([]byte(frameEarly), base.Add(60*time.Second+500*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ticks) != 1 || ticks[0].Closed {
+		t.Fatalf("спешащие на 0.5с часы не должны закрывать свечу раньше допуска: %+v", ticks)
+	}
+
+	ticks, err = codec.Read([]byte(frameEarly), base.Add(63*time.Second))
+	if err != nil || len(ticks) != 1 || !ticks[0].Closed {
+		t.Fatalf("после допуска свеча должна закрыться: %+v, %v", ticks, err)
+	}
+
+	frameUpdated := fmt.Sprintf(`{"channel":"candle","data":{"t":%d,"T":%d,"o":"10","h":"15","l":"9","c":"14","v":"2"}}`, start, end)
+	ticks, err = codec.Read([]byte(frameUpdated), base.Add(59*time.Second))
+	if err != nil || len(ticks) != 1 || ticks[0].Closed {
+		t.Fatalf("после коррекции часов свеча снова открыта: %+v, %v", ticks, err)
+	}
+
+	next := fmt.Sprintf(`{"channel":"candle","data":{"t":%d,"T":%d,"o":"14","h":"14","l":"14","c":"14","v":"1"}}`, start+60_000, start+119_999)
+	ticks, err = codec.Read([]byte(next), base.Add(61*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ticks) != 2 || !ticks[0].Closed || ticks[0].Bar.Close != 14 {
+		t.Fatalf("обновлённая финальная цена не дослана при перекате: %+v", ticks)
 	}
 }
