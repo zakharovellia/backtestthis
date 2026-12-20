@@ -157,6 +157,10 @@ type client struct {
 	http *http.Client
 	name string
 	pace pacer
+	// closeConn sends Connection: close on every request. The Finam gateway
+	// drops a reused keep-alive connection after about fifteen requests, so a
+	// cursor walk of dozens of pages loses a page with unexpected EOF.
+	closeConn bool
 	// refusal recognises a body the exchange sends with an error status to refuse
 	// a request it understood — Hyperliquid answers an unknown coin with HTTP 500
 	// and the literal body "null". Such an answer is final: retrying cannot help.
@@ -222,6 +226,7 @@ func (c *client) once(ctx context.Context, build func(ctx context.Context) (*htt
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", c.name, err)
 	}
+	request.Close = c.closeConn
 	response, err := c.http.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", c.name, err)

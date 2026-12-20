@@ -273,10 +273,23 @@ func probeHyperliquid(ctx context.Context, client *http.Client, base string, set
 // the response body. Non-2xx answers and transport failures map to
 // ErrRefused and ErrUnreachable.
 func callJSON(ctx context.Context, client *http.Client, method, urlText, bearer string, body io.Reader) ([]byte, error) {
+	return callJSONRequest(ctx, client, method, urlText, bearer, body, false)
+}
+
+// callJSONClosing is callJSON with Connection: close. The Finam gateway drops a
+// reused keep-alive connection after about fifteen requests, and the asset
+// walk spans dozens of pages, so each page takes a fresh connection instead of
+// losing one to unexpected EOF.
+func callJSONClosing(ctx context.Context, client *http.Client, method, urlText, bearer string, body io.Reader) ([]byte, error) {
+	return callJSONRequest(ctx, client, method, urlText, bearer, body, true)
+}
+
+func callJSONRequest(ctx context.Context, client *http.Client, method, urlText, bearer string, body io.Reader, closeConn bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, urlText, body)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
+	req.Close = closeConn
 	req.Header.Set("Content-Type", "application/json")
 	if bearer != "" {
 		req.Header.Set("Authorization", bearer)

@@ -399,19 +399,45 @@ func TestFinamReopensTheSessionOn401(t *testing.T) {
 	}
 }
 
-func TestFinamInstrumentsListsTheMoscowAssets(t *testing.T) {
+func TestFinamInstrumentsKeepsStocksAndFuturesAcrossPages(t *testing.T) {
+	var cursors []string
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/sessions":
 			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt"})
-		case "/v1/assets":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"assets": []map[string]any{
-					{"ticker": "SBER", "mic": "MISX", "type": "stock"},
-					{"ticker": "OLD", "mic": "MISX", "type": "stock", "is_archived": true},
-					{"ticker": "AAPL", "mic": "XNAS", "type": "stock"},
-				},
-			})
+		case "/v1/assets/all":
+			if !r.Close {
+				t.Errorf("connection kept alive, want Connection: close on a listing page")
+			}
+			if r.URL.Query().Get("only_active") != "true" {
+				t.Errorf("only_active = %q, want true", r.URL.Query().Get("only_active"))
+			}
+			cursor := r.URL.Query().Get("cursor")
+			cursors = append(cursors, cursor)
+			switch cursor {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"assets": []map[string]any{
+						{"ticker": "SBER", "mic": "MISX", "type": "EQUITIES"},
+						{"ticker": "OFZ26207", "mic": "MISX", "type": "BONDS"},
+						{"ticker": "OLD", "mic": "MISX", "type": "EQUITIES", "is_archived": true},
+						{"ticker": "SBERF", "mic": "RTSX", "type": "FUTURES"},
+						{"ticker": "IMOEX", "mic": "RTSX", "type": "INDICES"},
+						{"ticker": "GAZP", "mic": "RUSX", "type": "EQUITIES"},
+						{"ticker": "AAPL", "mic": "XNAS", "type": "EQUITIES"},
+					},
+					"next_cursor": "page-2",
+				})
+			case "page-2":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"assets": []map[string]any{
+						{"ticker": "RIH7", "mic": "RTSX", "type": "FUTURES"},
+					},
+					"next_cursor": "0",
+				})
+			default:
+				t.Errorf("unexpected cursor %q", cursor)
+			}
 		}
 	})
 	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
@@ -419,11 +445,46 @@ func TestFinamInstrumentsListsTheMoscowAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(instruments) != 1 || instruments[0].Symbol != "SBER" || instruments[0].Exchange != "MOEX" {
-		t.Fatalf("instruments %v, want the one live Moscow asset", instruments)
+	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
+		t.Fatalf("cursors %v, want an empty first cursor and page-2", cursors)
 	}
-	if instruments[0].ExternalMarket != "MISX" {
-		t.Errorf("market %q, want the MIC the API takes", instruments[0].ExternalMarket)
+	if len(instruments) != 3 {
+		t.Fatalf("instruments %v, want SBER, SBERF and RIH7", instruments)
+	}
+	want := []struct {
+		symbol, market, kind string
+	}{
+		{"SBER", "MISX", "EQUITIES"},
+		{"SBERF", "RTSX", "FUTURES"},
+		{"RIH7", "RTSX", "FUTURES"},
+	}
+	for i, row := range want {
+		instrument := instruments[i]
+		if instrument.Symbol != row.symbol || instrument.Exchange != "MOEX" ||
+			instrument.ExternalMarket != row.market {
+			t.Errorf("instrument %+v, want %s on MOEX via %s", instrument, row.symbol, row.market)
+		}
+		if instrument.Kind == nil || *instrument.Kind != row.kind {
+			t.Errorf("%s kind %v, want %s", row.symbol, instrument.Kind, row.kind)
+		}
+	}
+}
+
+func TestFinamInstrumentsRejectsALoopingCursor(t *testing.T) {
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt"})
+		case "/v1/assets/all":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets":      []map[string]any{},
+				"next_cursor": "page-2",
+			})
+		}
+	})
+	client := quoteload.NewFinam(credsFor("finam", server.URL, "api-token"), server.Client())
+	if _, err := client.Instruments(t.Context()); !errors.Is(err, quoteload.ErrRefused) {
+		t.Fatalf("error %v, want a looping cursor refused", err)
 	}
 }
 
@@ -446,7 +507,7 @@ func TestFinamApiErrorCarriesTheMessage(t *testing.T) {
 	}
 }
 
-func TestFinamResolveRequiresTheMoscowMIC(t *testing.T) {
+func TestFinamResolveAcceptsKeptMics(t *testing.T) {
 	client := quoteload.NewFinam(nil, nil)
 	instrument, err := client.Resolve("sber@misx")
 	if err != nil || instrument.Symbol != "SBER" || instrument.Exchange != "MOEX" {
@@ -455,6 +516,11 @@ func TestFinamResolveRequiresTheMoscowMIC(t *testing.T) {
 	instrument, err = client.Resolve("SBER")
 	if err != nil || instrument.ExternalMarket != "MISX" {
 		t.Fatalf("bare ticker resolve %+v %v", instrument, err)
+	}
+	instrument, err = client.Resolve("sberf@rtsx")
+	if err != nil || instrument.Symbol != "SBERF" || instrument.Exchange != "MOEX" ||
+		instrument.ExternalMarket != "RTSX" {
+		t.Fatalf("futures resolve %+v %v", instrument, err)
 	}
 	if _, err := client.Resolve("AAPL@XNAS"); !errors.Is(err, quoteload.ErrRefused) {
 		t.Fatalf("error %v, want a foreign MIC refused", err)

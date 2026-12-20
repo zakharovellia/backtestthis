@@ -12,12 +12,14 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/finamcatalog"
 )
 
 // Instrument fetches mirror the probe clients: one isolated function per
 // provider, every URL resolved from provider_endpoints.
 
-// finamAsset is one row of GET /v1/assets (api.finam.ru/docs/rest).
+// finamAsset is one row of GET /v1/assets/all (api.finam.ru/docs/rest).
 type finamAsset struct {
 	Ticker     string  `json:"ticker"`
 	MIC        string  `json:"mic"`
@@ -26,46 +28,65 @@ type finamAsset struct {
 }
 
 type finamAssets struct {
-	Assets []finamAsset `json:"assets"`
+	Assets     []finamAsset `json:"assets"`
+	NextCursor string       `json:"next_cursor"`
 }
 
-// finamExchangeByMIC maps the MIC codes Finam reports onto the exchange
-// codes of the platform catalog.
-var finamExchangeByMIC = map[string]string{"MISX": "MOEX"}
+// finamMaxPages bounds the cursor walk of one listing: the live listing takes
+// about fifty pages, so the cap only catches a cursor that never ends.
+const finamMaxPages = 200
 
 // fetchFinamInstruments opens a session with the platform connection's
-// token and lists the provider's assets, keeping the ones whose MIC is a
-// catalog exchange. Archived assets are skipped and get deactivated by
-// the sync.
+// token and walks the provider's assets page by page. The catalog keeps only
+// the asset classes the platform trades: Moscow stocks and futures (see
+// finamcatalog). Archived assets are skipped and get deactivated by the sync.
 func fetchFinamInstruments(ctx context.Context, client *http.Client, base, token string, spec Spec) ([]FetchedInstrument, error) {
 	sessionToken, err := openFinamSession(ctx, client, base, token)
 	if err != nil {
 		return nil, err
 	}
 
-	raw, err := callJSON(ctx, client, http.MethodGet, joinURL(base, "/v1/assets"), "Bearer "+sessionToken, nil)
-	if err != nil {
-		return nil, err
-	}
-	var listing finamAssets
-	if err := json.Unmarshal(raw, &listing); err != nil {
-		return nil, fmt.Errorf("%w: неожиданный ответ с инструментами", ErrRefused)
-	}
 	instruments := []FetchedInstrument{}
-	for _, row := range listing.Assets {
-		exchange, ok := finamExchangeByMIC[row.MIC]
-		if !ok || row.Ticker == "" || row.IsArchived || !slices.Contains(spec.InstrumentExchanges, exchange) {
-			continue
+	seen := map[string]bool{}
+	cursor := ""
+	for page := 1; ; page++ {
+		query := url.Values{}
+		query.Set("only_active", "true")
+		if cursor != "" {
+			query.Set("cursor", cursor)
 		}
-		market := row.MIC
-		instruments = append(instruments, FetchedInstrument{
-			Symbol:   row.Ticker,
-			Exchange: exchange,
-			Type:     row.Type,
-			Market:   &market,
-		})
+		raw, err := callJSONClosing(ctx, client, http.MethodGet,
+			joinURL(base, "/v1/assets/all?"+query.Encode()), "Bearer "+sessionToken, nil)
+		if err != nil {
+			return nil, err
+		}
+		var listing finamAssets
+		if err := json.Unmarshal(raw, &listing); err != nil {
+			return nil, fmt.Errorf("%w: неожиданный ответ с инструментами", ErrRefused)
+		}
+		for _, row := range listing.Assets {
+			exchange, ok := finamcatalog.Keep(row.MIC, row.Type)
+			if !ok || row.Ticker == "" || row.IsArchived || !slices.Contains(spec.InstrumentExchanges, exchange) {
+				continue
+			}
+			market := row.MIC
+			instruments = append(instruments, FetchedInstrument{
+				Symbol:   row.Ticker,
+				Exchange: exchange,
+				Type:     row.Type,
+				Market:   &market,
+			})
+		}
+		next := strings.TrimSpace(listing.NextCursor)
+		if next == "" || next == "0" {
+			return instruments, nil
+		}
+		if seen[next] || page >= finamMaxPages {
+			return nil, fmt.Errorf("%w: Finam не закончил список инструментов за %d страниц", ErrRefused, page)
+		}
+		seen[next] = true
+		cursor = next
 	}
-	return instruments, nil
 }
 
 // hyperliquidMeta is the universe answer of POST /info type=meta. The

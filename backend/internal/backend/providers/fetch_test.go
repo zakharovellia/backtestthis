@@ -208,3 +208,108 @@ func TestHyperliquidInstrumentsRefusal(t *testing.T) {
 		t.Fatalf("err = %v, want ErrRefused", err)
 	}
 }
+
+// finamListingPage1 and finamListingPage2 mirror the live /v1/assets/all
+// answer: two Moscow markets with the kept classes and the junk around them.
+// The API returns uppercase asset types, and the last page ends with "0".
+const finamListingPage1 = `{"assets":[
+ {"ticker":"SBER","mic":"MISX","type":"EQUITIES","is_archived":false},
+ {"ticker":"OFZ26207","mic":"MISX","type":"BONDS","is_archived":false},
+ {"ticker":"TRUR","mic":"MISX","type":"FUNDS","is_archived":false},
+ {"ticker":"OLD","mic":"MISX","type":"EQUITIES","is_archived":true},
+ {"ticker":"SBERF","mic":"RTSX","type":"FUTURES","is_archived":false},
+ {"ticker":"IMOEX","mic":"RTSX","type":"INDICES","is_archived":false},
+ {"ticker":"SPREAD","mic":"RTSX","type":"SPREADS","is_archived":false},
+ {"ticker":"GAZP","mic":"RUSX","type":"EQUITIES","is_archived":false},
+ {"ticker":"AMDPERPA","mic":"RUSX","type":"FUTURES","is_archived":false},
+ {"ticker":"AAPL","mic":"XNYS","type":"EQUITIES","is_archived":false}
+],"next_cursor":"page-2"}`
+
+const finamListingPage2 = `{"assets":[
+ {"ticker":"RIH7","mic":"RTSX","type":"FUTURES","is_archived":false},
+ {"ticker":"","mic":"MISX","type":"EQUITIES","is_archived":false}
+],"next_cursor":"0"}`
+
+// TestFinamInstrumentsKeepsStocksAndFutures walks both pages, checks the
+// cursor request the client sends, and proves the catalog keeps only Moscow
+// stocks and futures.
+func TestFinamInstrumentsKeepsStocksAndFutures(t *testing.T) {
+	var cursors []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"jwt"}`))
+	})
+	mux.HandleFunc("GET /v1/assets/all", func(w http.ResponseWriter, r *http.Request) {
+		if !r.Close {
+			t.Errorf("connection kept alive, want Connection: close on a listing page")
+		}
+		if r.URL.Query().Get("only_active") != "true" {
+			t.Errorf("only_active = %q, want true", r.URL.Query().Get("only_active"))
+		}
+		cursor := r.URL.Query().Get("cursor")
+		cursors = append(cursors, cursor)
+		switch cursor {
+		case "":
+			_, _ = w.Write([]byte(finamListingPage1))
+		case "page-2":
+			_, _ = w.Write([]byte(finamListingPage2))
+		default:
+			t.Errorf("unexpected cursor %q", cursor)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	instruments, err := fetchFinamInstruments(context.Background(), server.Client(), server.URL, "api-token", mustSpec(t, "finam"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bybitSymbols(instruments); strings.Join(got, ",") != "SBER,SBERF,RIH7" {
+		t.Fatalf("symbols = %v, want SBER,SBERF,RIH7", got)
+	}
+	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
+		t.Fatalf("cursors = %v, want an empty first cursor and page-2", cursors)
+	}
+	want := []struct {
+		symbol, market string
+	}{
+		{"SBER", "MISX"},
+		{"SBERF", "RTSX"},
+		{"RIH7", "RTSX"},
+	}
+	for i, row := range want {
+		instrument := instruments[i]
+		if instrument.Exchange != "MOEX" {
+			t.Errorf("%s exchange = %q, want MOEX", instrument.Symbol, instrument.Exchange)
+		}
+		if instrument.Market == nil || *instrument.Market != row.market {
+			t.Errorf("%s market = %v, want %s", instrument.Symbol, instrument.Market, row.market)
+		}
+		wantType := "EQUITIES"
+		if row.market == "RTSX" {
+			wantType = "FUTURES"
+		}
+		if instrument.Type == nil || *instrument.Type != wantType {
+			t.Errorf("%s type = %v, want %s", instrument.Symbol, instrument.Type, wantType)
+		}
+	}
+}
+
+// TestFinamInstrumentsRejectsALoopingCursor keeps a truncated catalog out of
+// the sync: a cursor that repeats is a refusal, not an endless walk.
+func TestFinamInstrumentsRejectsALoopingCursor(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"jwt"}`))
+	})
+	mux.HandleFunc("GET /v1/assets/all", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"assets":[],"next_cursor":"page-2"}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	_, err := fetchFinamInstruments(context.Background(), server.Client(), server.URL, "api-token", mustSpec(t, "finam"))
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("err = %v, want ErrRefused", err)
+	}
+}

@@ -10,15 +10,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/finamcatalog"
 )
 
-// finamMOEX is the catalog exchange Finam instruments land on. The Finam asset
-// listing reports MIC codes; MISX is the only one the platform catalog maps.
-const (
-	finamProvider = "finam"
-	finamMIC      = "MISX"
-	finamExchange = "MOEX"
-)
+// finamProvider is the provider code of the Finam REST client.
+const finamProvider = "finam"
 
 // Finam request pacing: the REST documentation states a limit of 200 requests
 // per minute for every endpoint, so 300 ms between two calls keeps the whole
@@ -47,7 +44,11 @@ const (
 // keeps a long run from re-opening one per call.
 const finamSessionTTL = 10 * time.Minute
 
-// finamAsset is one row of GET /v1/assets.
+// finamMaxPages bounds the cursor walk of one listing: the live listing takes
+// about fifty pages, so the cap only catches a cursor that never ends.
+const finamMaxPages = 200
+
+// finamAsset is one row of GET /v1/assets/all.
 type finamAsset struct {
 	Symbol     string  `json:"symbol"`
 	Ticker     string  `json:"ticker"`
@@ -57,7 +58,8 @@ type finamAsset struct {
 }
 
 type finamAssets struct {
-	Assets []finamAsset `json:"assets"`
+	Assets     []finamAsset `json:"assets"`
+	NextCursor string       `json:"next_cursor"`
 }
 
 // finamSession is the answer of POST /v1/sessions.
@@ -110,8 +112,13 @@ type Finam struct {
 
 // NewFinam builds the Finam client over its credentials and HTTP client.
 func NewFinam(creds Credentials, httpClient *http.Client) *Finam {
+	finamClient := newClient(finamProvider, finamRequestInterval, httpClient)
+	// The Finam gateway drops a reused keep-alive connection after about fifteen
+	// requests, and the listing walk spans dozens of pages; every request opens
+	// its own connection instead of losing a page with unexpected EOF.
+	finamClient.closeConn = true
 	return &Finam{
-		client: newClient(finamProvider, finamRequestInterval, httpClient),
+		client: finamClient,
 		creds:  creds,
 		now:    time.Now,
 	}
@@ -121,21 +128,23 @@ func NewFinam(creds Credentials, httpClient *http.Client) *Finam {
 func (*Finam) Provider() string { return finamProvider }
 
 // Resolve builds the catalog identity of a job symbol. Finam names an
-// instrument as ticker@mic; a bare ticker means the Moscow exchange, the only
-// MIC the catalog maps onto an exchange.
+// instrument as ticker@mic; a bare ticker means the Moscow exchange. Both
+// markets the catalog accepts (MISX stocks and RTSX futures) resolve onto
+// MOEX; a MIC the catalog does not map is refused.
 func (*Finam) Resolve(symbol string) (Instrument, error) {
 	ticker, mic := splitFinamSymbol(symbol)
-	mic = firstNonEmpty(mic, finamMIC)
+	mic = firstNonEmpty(mic, finamcatalog.MICMoscow)
 	if ticker == "" {
 		return Instrument{}, fmt.Errorf("%w: пустой символ Finam", ErrRefused)
 	}
-	if mic != finamMIC {
+	exchange, ok := finamcatalog.Exchange(mic)
+	if !ok {
 		return Instrument{}, fmt.Errorf(
-			"%w: Finam-загрузчик ведёт только площадку %s, символ %q называет %s",
-			ErrRefused, finamMIC, symbol, mic)
+			"%w: Finam-загрузчик ведёт только площадки %s и %s, символ %q называет %s",
+			ErrRefused, finamcatalog.MICMoscow, finamcatalog.MICDerivatives, symbol, mic)
 	}
 	return Instrument{
-		Exchange:       finamExchange,
+		Exchange:       exchange,
 		Symbol:         ticker,
 		ExternalSymbol: ticker,
 		ExternalMarket: mic,
@@ -156,24 +165,56 @@ func joinFinamSymbol(instrument Instrument) string {
 	return instrument.ExternalSymbol + "@" + instrument.ExternalMarket
 }
 
-// Instruments lists the tradable Moscow exchange assets of the API.
+// Instruments lists the tradable assets of the API in one cursor walk and
+// keeps only the classes the platform trades: Moscow stocks and futures (see
+// finamcatalog).
 func (f *Finam) Instruments(ctx context.Context) ([]Instrument, error) {
-	var listing finamAssets
-	if err := f.get(ctx, "/v1/assets", nil, &listing); err != nil {
-		return nil, err
-	}
-	instruments := make([]Instrument, 0, len(listing.Assets))
-	for _, asset := range listing.Assets {
-		if asset.IsArchived || asset.Ticker == "" || asset.MIC != finamMIC {
-			continue
+	instruments := []Instrument{}
+	seen := map[string]bool{}
+	cursor := ""
+	for page := 1; ; page++ {
+		query := url.Values{}
+		query.Set("only_active", "true")
+		if cursor != "" {
+			query.Set("cursor", cursor)
 		}
-		instruments = append(instruments, Instrument{
-			Exchange:       finamExchange,
-			Symbol:         strings.ToUpper(asset.Ticker),
-			ExternalSymbol: strings.ToUpper(asset.Ticker),
-			ExternalMarket: asset.MIC,
-			Kind:           asset.Type,
-		})
+		var listing finamAssets
+		err := f.get(ctx, "/v1/assets/all", query, &listing)
+		if isExpiredSession(err) {
+			// An expired session in the middle of the walk is dropped and the
+			// same page is asked once more.
+			f.forgetSession()
+			err = f.get(ctx, "/v1/assets/all", query, &listing)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, asset := range listing.Assets {
+			if asset.IsArchived || asset.Ticker == "" {
+				continue
+			}
+			exchange, ok := finamcatalog.Keep(asset.MIC, asset.Type)
+			if !ok {
+				continue
+			}
+			ticker := strings.ToUpper(asset.Ticker)
+			instruments = append(instruments, Instrument{
+				Exchange:       exchange,
+				Symbol:         ticker,
+				ExternalSymbol: ticker,
+				ExternalMarket: asset.MIC,
+				Kind:           asset.Type,
+			})
+		}
+		next := strings.TrimSpace(listing.NextCursor)
+		if next == "" || next == "0" {
+			break
+		}
+		if seen[next] || page >= finamMaxPages {
+			return nil, fmt.Errorf("%w: Finam не закончил список инструментов за %d страниц", ErrRefused, page)
+		}
+		seen[next] = true
+		cursor = next
 	}
 	if len(instruments) == 0 {
 		return nil, fmt.Errorf("%w: Finam вернул пустой список инструментов", ErrRefused)
