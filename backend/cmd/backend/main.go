@@ -159,6 +159,7 @@ func run() error {
 	indicatorsHandlers := &indicators.Handlers{Runtime: runtimeClient}
 	strategiesSvc := strategies.NewService(pool, strategies.Code418Config{
 		URL: cfg.Code418URL, Token: cfg.Code418Token, Repo: cfg.Code418Repo,
+		ReposDir: cfg.Code418ReposDir,
 	})
 	strategiesHandlers := &strategies.Handlers{Svc: strategiesSvc}
 	backtestsSvc := backtests.NewService(pool, marketStore, rdb)

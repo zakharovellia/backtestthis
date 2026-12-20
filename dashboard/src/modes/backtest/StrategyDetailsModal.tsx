@@ -43,6 +43,10 @@ export function StrategyDetailsModal({
     setVersions([])
     setVersion(null)
     setError(null)
+    if (strategy.generation_status && !strategy.active_version_hash) {
+      setLoading(false)
+      return
+    }
     setLoading(true)
     fetchStrategyVersions(strategy.id)
       .then((list) => {
@@ -67,7 +71,7 @@ export function StrategyDetailsModal({
     return () => {
       cancelled = true
     }
-  }, [strategy?.id])
+  }, [strategy?.id, strategy?.generation_status, strategy?.active_version_hash])
 
   useEffect(() => {
     if (!strategy) return
@@ -94,6 +98,7 @@ export function StrategyDetailsModal({
   }
 
   const publicKey: TranslationKey = strategy.is_public ? 'bt.mine.shared' : 'bt.mine.private'
+  const isPseudo = Boolean(strategy.generation_status && !strategy.active_version_hash)
 
   return createPortal(
     <div className="bt-modal-backdrop ns-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -133,11 +138,24 @@ export function StrategyDetailsModal({
               <dd>{version?.timeframes.length ? version.timeframes.join(', ') : t('sd.none' as TranslationKey)}</dd>
               <dt>{t('bt.bank.col.state')}</dt>
               <dd>
+                {strategy.generation_status
+                  ? `${t((
+                      strategy.generation_status === 'implementing'
+                        ? 'bt.gen.status.implementing'
+                        : strategy.generation_status === 'implemented'
+                          ? 'bt.gen.status.implemented'
+                          : strategy.generation_status === 'cancelled'
+                            ? 'bt.gen.status.cancelled'
+                            : 'bt.gen.status.failed'
+                    ) as TranslationKey)} · `
+                  : ''}
                 {strategy.islivetradingon ? `${t('bt.bank.badge.live' as TranslationKey)} · ` : ''}
                 {strategy.isexecutionon ? `${t('bt.bank.badge.exec' as TranslationKey)} · ` : ''}
-                {strategy.isactive
-                  ? t('bt.bank.state.active' as TranslationKey)
-                  : t('bt.bank.badge.inactive' as TranslationKey)}
+                {strategy.generation_status && !strategy.active_version_hash
+                  ? ''
+                  : strategy.isactive
+                    ? t('bt.bank.state.active' as TranslationKey)
+                    : t('bt.bank.badge.inactive' as TranslationKey)}
               </dd>
             </dl>
           </section>
@@ -189,27 +207,31 @@ export function StrategyDetailsModal({
           ) : null}
           {manageable ? (
             <>
-              <label className="bt-mine-share-toggle" title={t(publicKey)}>
-                <span className="switch sm">
-                  <input
-                    type="checkbox"
-                    checked={strategy.is_public}
-                    onChange={() => onTogglePublic(strategy)}
-                  />
-                  <span />
-                </span>
-                <small>{t(publicKey)}</small>
-              </label>
+              {!isPseudo ? (
+                <label className="bt-mine-share-toggle" title={t(publicKey)}>
+                  <span className="switch sm">
+                    <input
+                      type="checkbox"
+                      checked={strategy.is_public}
+                      onChange={() => onTogglePublic(strategy)}
+                    />
+                    <span />
+                  </span>
+                  <small>{t(publicKey)}</small>
+                </label>
+              ) : null}
               <button type="button" className="btn sm" onClick={() => onDelete(strategy)}>
                 <TrashIcon size={13} />
-                {t('ns.deleteOk' as TranslationKey)}
+                {t((isPseudo ? 'bt.gen.cancelTitle' : 'ns.deleteOk') as TranslationKey)}
               </button>
             </>
           ) : null}
-          <button type="button" className="btn sm" onClick={copyLink}>
-            <LinkIcon size={13} />
-            {t('sd.copyLink' as TranslationKey)}
-          </button>
+          {!isPseudo ? (
+            <button type="button" className="btn sm" onClick={copyLink}>
+              <LinkIcon size={13} />
+              {t('sd.copyLink' as TranslationKey)}
+            </button>
+          ) : null}
           <span className="bt-grow" />
           <button type="button" className="btn" onClick={onClose}>
             {t('ns.cancel' as TranslationKey)}

@@ -11,6 +11,8 @@ export interface Strategy {
   islivetradingon: boolean
   isexecutionon: boolean
   isactive: boolean
+  generation_status?: string | null
+  generation_task_id?: string | null
 }
 
 export interface ParamSchemaItem {
@@ -232,6 +234,8 @@ export function parseStrategy(raw: unknown): Strategy | null {
     islivetradingon: raw.islivetradingon === true,
     isexecutionon: raw.isexecutionon === true,
     isactive: raw.isactive !== false,
+    generation_status: optionalText(raw.generation_status),
+    generation_task_id: optionalText(raw.generation_task_id),
   }
 }
 
@@ -270,6 +274,8 @@ export interface StrategyDraft {
   strategySchema: ParamSchemaItem[]
   indicators: StrategyIndicator[]
   smokeSummary: unknown
+  strategyId: string | null
+  versionHash: string | null
 }
 
 export interface StrategyGenerationError {
@@ -313,6 +319,8 @@ function parseDraft(raw: unknown): StrategyDraft | null {
     strategySchema: parseParamSchema(raw.strategy_params_schema ?? raw.params_schema),
     indicators: parseStrategyIndicators(raw.indicators),
     smokeSummary: raw.smoke_summary ?? null,
+    strategyId: optionalText(raw.strategy_id),
+    versionHash: optionalText(raw.version_hash),
   }
 }
 
@@ -363,4 +371,8 @@ export async function fetchStrategyGeneration(taskId: string): Promise<StrategyG
 
 export async function cancelStrategyGeneration(taskId: string): Promise<void> {
   await apiClient.post('/api/CancelStrategyGeneration', { task_id: taskId })
+}
+
+export async function deleteStrategyGeneration(taskId: string): Promise<void> {
+  await apiClient.post('/api/DeleteStrategyGeneration', { task_id: taskId })
 }

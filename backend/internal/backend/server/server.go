@@ -113,6 +113,7 @@ func New(deps Deps) http.Handler {
 			web.Route{Method: http.MethodPost, Pattern: "/api/GenerateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Generate)},
 			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyGeneration", Handler: auth.RequireActor(deps.Auth, sh.FetchGeneration)},
 			web.Route{Method: http.MethodPost, Pattern: "/api/CancelStrategyGeneration", Handler: auth.RequireActor(deps.Auth, sh.CancelGeneration)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/DeleteStrategyGeneration", Handler: auth.RequireActor(deps.Auth, sh.DeleteGeneration)},
 		)
 	}
 	if deps.Backtests != nil {

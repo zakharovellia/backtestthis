@@ -21,6 +21,7 @@ interface NewStrategyModalProps {
   open: boolean
   onClose: () => void
   onCreated: (strategyId: string) => void
+  onStarted?: () => void
 }
 
 const CANCEL_STATUSES = ['cancelled', 'canceled']
@@ -33,7 +34,7 @@ function schemaRows(schema: ParamSchemaItem[]): Array<{ name: string; value: str
   }))
 }
 
-export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalProps) {
+export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStrategyModalProps) {
   const { t } = useI18n()
   const [prompt, setPrompt] = useState('')
   const [name, setName] = useState('')
@@ -83,14 +84,17 @@ export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalP
         setGeneration(next)
         if (next.status === 'done') {
           setPhase('done')
+          onStarted?.()
           return
         }
         if (ERROR_STATUSES.includes(next.status)) {
           setPhase('error')
+          onStarted?.()
           return
         }
         if (CANCEL_STATUSES.includes(next.status)) {
           setPhase('form')
+          onStarted?.()
           return
         }
         timer = window.setTimeout(() => void tick(), 1500)
@@ -105,7 +109,7 @@ export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalP
       window.clearTimeout(timer)
       pollRef.current += 1
     }
-  }, [phase, taskId, t])
+  }, [phase, taskId, t, onStarted])
 
   if (!open) return null
 
@@ -130,6 +134,7 @@ export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalP
       pollRef.current += 1
       setTaskId(result.taskId)
       setPhase('run')
+      onStarted?.()
     } catch (caught) {
       setFormError(apiErrorMessage(caught))
       setPhase('error')
@@ -148,11 +153,17 @@ export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalP
     setTaskId(null)
     setGeneration(null)
     setPhase('form')
+    onStarted?.()
   }
 
   const save = async () => {
     const draft = generation?.draft
     if (!draft) return
+    if (draft.strategyId) {
+      onCreated(draft.strategyId)
+      onClose()
+      return
+    }
     setSaving(true)
     setFormError(null)
     try {
@@ -350,7 +361,9 @@ export function NewStrategyModal({ open, onClose, onCreated }: NewStrategyModalP
                 {t('ns.cancel' as TranslationKey)}
               </button>
               <button type="button" className="btn primary" disabled={saving} onClick={() => void save()}>
-                {saving ? t('ns.saving' as TranslationKey) : t('ns.save' as TranslationKey)}
+                {saving
+                  ? t('ns.saving' as TranslationKey)
+                  : t((draft.strategyId ? 'ns.done' : 'ns.save') as TranslationKey)}
               </button>
             </footer>
           </>

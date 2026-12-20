@@ -35,20 +35,45 @@ function OwnerTag({ owner }: { owner: string | null }) {
   return <span className="bt-u-handle">@{owner}</span>
 }
 
+function isGenerationCard(strategy: Strategy): boolean {
+  return Boolean(strategy.generation_status && !strategy.active_version_hash)
+}
+
 function StateBadges({ strategy }: { strategy: Strategy }) {
   const { t } = useI18n()
+  const genStatus = strategy.generation_status
+  const isPseudo = isGenerationCard(strategy)
+  const genKey =
+    genStatus === 'implementing'
+      ? 'bt.gen.status.implementing'
+      : genStatus === 'implemented'
+        ? 'bt.gen.status.implemented'
+        : genStatus === 'cancelled'
+          ? 'bt.gen.status.cancelled'
+          : genStatus === 'failed'
+            ? 'bt.gen.status.failed'
+            : null
+  const genClass =
+    genStatus === 'implementing'
+      ? 'blue'
+      : genStatus === 'implemented'
+        ? 'long'
+        : 'gray'
   return (
     <div className="bt-bank-badges">
-      <span className={`badge${strategy.is_public ? ' blue' : ' gray'}`}>
-        {t((strategy.is_public ? 'bt.mine.shared' : 'bt.mine.private') as TranslationKey)}
-      </span>
+      {genKey ? <span className={`badge ${genClass}`}>{t(genKey as TranslationKey)}</span> : null}
+      {!isPseudo ? (
+        <span className={`badge${strategy.is_public ? ' blue' : ' gray'}`}>
+          {t((strategy.is_public ? 'bt.mine.shared' : 'bt.mine.private') as TranslationKey)}
+        </span>
+      ) : null}
       {strategy.islivetradingon ? (
         <span className="badge long">{t('bt.bank.badge.live' as TranslationKey)}</span>
       ) : null}
       {strategy.isexecutionon ? (
         <span className="badge long">{t('bt.bank.badge.exec' as TranslationKey)}</span>
       ) : null}
-      {!strategy.isactive ? (
+      {!strategy.isactive && !isPseudo ? (
         <span className="badge gray">{t('bt.bank.badge.inactive' as TranslationKey)}</span>
       ) : null}
     </div>
@@ -228,40 +253,52 @@ export function StrategyBank({
                     </td>
                     <td className="r">
                       <div className="bt-bank-actions">
-                        <button
-                          type="button"
-                          className="btn sm tinted"
-                          onClick={() => onRecalc(strategy)}
-                        >
-                          {t('bt.bank.recalc' as TranslationKey)}
-                        </button>
+                        {!isGenerationCard(strategy) ? (
+                          <button
+                            type="button"
+                            className="btn sm tinted"
+                            onClick={() => onRecalc(strategy)}
+                          >
+                            {t('bt.bank.recalc' as TranslationKey)}
+                          </button>
+                        ) : null}
                         {tab === 'mine' && strategy.owner === login ? (
                           <>
-                            <label
-                              className="bt-mine-share-toggle"
-                              title={t(
-                                (strategy.is_public
-                                  ? 'bt.mine.shared'
-                                  : 'bt.mine.private') as TranslationKey,
-                              )}
-                            >
-                              <span className="switch sm">
-                                <input
-                                  type="checkbox"
-                                  checked={strategy.is_public}
-                                  onChange={() => onTogglePublic(strategy)}
-                                />
-                                <span />
-                              </span>
-                            </label>
+                            {!isGenerationCard(strategy) ? (
+                              <label
+                                className="bt-mine-share-toggle"
+                                title={t(
+                                  (strategy.is_public
+                                    ? 'bt.mine.shared'
+                                    : 'bt.mine.private') as TranslationKey,
+                                )}
+                              >
+                                <span className="switch sm">
+                                  <input
+                                    type="checkbox"
+                                    checked={strategy.is_public}
+                                    onChange={() => onTogglePublic(strategy)}
+                                  />
+                                  <span />
+                                </span>
+                              </label>
+                            ) : null}
                             <button
                               type="button"
                               className="btn plain icon bt-mine-del"
                               onClick={() => onDelete(strategy)}
-                              title={t('ns.deleteTitle' as TranslationKey, { name: strategy.name })}
-                              aria-label={t('ns.deleteTitle' as TranslationKey, {
-                                name: strategy.name,
-                              })}
+                              title={t(
+                                (isGenerationCard(strategy)
+                                  ? 'bt.gen.cancelTitle'
+                                  : 'ns.deleteTitle') as TranslationKey,
+                                { name: strategy.name },
+                              )}
+                              aria-label={t(
+                                (isGenerationCard(strategy)
+                                  ? 'bt.gen.cancelTitle'
+                                  : 'ns.deleteTitle') as TranslationKey,
+                                { name: strategy.name },
+                              )}
                             >
                               <TrashIcon size={14} />
                             </button>

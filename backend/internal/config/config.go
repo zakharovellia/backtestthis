@@ -37,6 +37,7 @@ type Config struct {
 	Code418URL              string
 	Code418Token            string
 	Code418Repo             string
+	Code418ReposDir         string
 	TelegramBotToken        string
 	TelegramBotUsername     string
 	TelegramWebhookSecret   string
@@ -65,6 +66,7 @@ func Load(getenv func(string) string) (Config, error) {
 		Code418URL:            getenv("CODE418_URL"),
 		Code418Token:          getenv("CODE418_TOKEN"),
 		Code418Repo:           value(getenv, "CODE418_REPO", "backtestthis"),
+		Code418ReposDir:       value(getenv, "CODE418_REPOS_DIR", "/code418-repos"),
 		TelegramBotToken:      getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramBotUsername:   getenv("TELEGRAM_BOT_USERNAME"),
 		TelegramWebhookSecret: getenv("TELEGRAM_WEBHOOK_SECRET"),

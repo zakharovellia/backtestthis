@@ -24,7 +24,9 @@ import {
   type InstrumentTemplate,
 } from '@/components/templates/templateModel'
 import {
+  cancelStrategyGeneration,
   deleteStrategy,
+  deleteStrategyGeneration,
   fetchStrategies,
   fetchStrategyIndicators,
   fetchStrategyVersion,
@@ -396,6 +398,20 @@ export function BacktestMode({
       cancelled = true
     }
   }, [refreshSignal])
+
+  const hasGeneratingStrategy = useMemo(
+    () => strategies.some((strategy) => strategy.generation_status === 'implementing'),
+    [strategies],
+  )
+  useEffect(() => {
+    if (!hasGeneratingStrategy) return
+    const timer = window.setInterval(() => {
+      fetchStrategies()
+        .then((list) => setStrategies(list))
+        .catch(() => undefined)
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [hasGeneratingStrategy])
 
   useEffect(() => {
     // Символ из localStorage мог исчезнуть из каталога: такой сбрасываем на дефолт.
@@ -972,8 +988,11 @@ export function BacktestMode({
   }
 
   const handleDeleteStrategy = async (strategy: Strategy) => {
+    const generation = Boolean(strategy.generation_task_id && !strategy.active_version_hash)
     const ok = await confirmDialog({
-      title: t('ns.deleteTitle', { name: strategy.name }),
+      title: t((generation ? 'bt.gen.cancelTitle' : 'ns.deleteTitle') as TranslationKey, {
+        name: strategy.name,
+      }),
       message: t('ns.deleteMsg'),
       ok: t('ns.deleteOk'),
       cancel: t('ns.cancel'),
@@ -982,7 +1001,15 @@ export function BacktestMode({
     })
     if (!ok) return
     try {
-      await deleteStrategy(strategy.id)
+      if (generation && strategy.generation_task_id) {
+        if (strategy.generation_status === 'implementing') {
+          await cancelStrategyGeneration(strategy.generation_task_id)
+        } else {
+          await deleteStrategyGeneration(strategy.generation_task_id)
+        }
+      } else {
+        await deleteStrategy(strategy.id)
+      }
     } catch (error) {
       toast({ title: apiErrorMessage(error), type: 'error' })
       return
@@ -1198,7 +1225,12 @@ export function BacktestMode({
         />
       ) : null}
 
-      <NewStrategyModal open={newOpen} onClose={() => setNewOpen(false)} onCreated={handleCreated} />
+      <NewStrategyModal
+        open={newOpen}
+        onClose={() => setNewOpen(false)}
+        onCreated={handleCreated}
+        onStarted={() => setStrategiesVersion((value) => value + 1)}
+      />
       <StrategyDetailsModal
         strategy={detailId ? strategies.find((item) => item.id === detailId) ?? null : null}
         manageable={
