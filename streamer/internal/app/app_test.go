@@ -523,3 +523,61 @@ func appRandHex(t *testing.T) string {
 	}
 	return hex.EncodeToString(raw)
 }
+
+func TestStopWaitsForSocketAndFillGoroutines(t *testing.T) {
+	socketHold := make(chan struct{})
+	fillHold := make(chan struct{})
+	socketCtx, socketCancel := context.WithCancel(context.Background())
+	fillCtx, fillCancel := context.WithCancel(context.Background())
+	socketDone := make(chan struct{})
+	fillDone := make(chan struct{})
+
+	var socketFinished, fillFinished atomic.Bool
+	go func() {
+		<-socketCtx.Done()
+		<-socketHold
+		socketFinished.Store(true)
+		close(socketDone)
+	}()
+	go func() {
+		<-fillCtx.Done()
+		<-fillHold
+		fillFinished.Store(true)
+		close(fillDone)
+	}()
+
+	entry := &running{
+		socketCancel: socketCancel,
+		socketDone:   socketDone,
+		fillCancel:   fillCancel,
+		fillDone:     fillDone,
+	}
+	stopped := make(chan struct{})
+	go func() {
+		entry.stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("stop вернулся до завершения горутин сокета и догона")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(socketHold)
+	select {
+	case <-stopped:
+		t.Fatal("stop вернулся до завершения горутины догона")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(fillHold)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop не завершился после выхода обеих горутин")
+	}
+	if !socketFinished.Load() || !fillFinished.Load() {
+		t.Fatal("горутины не завершились до возврата stop")
+	}
+}
