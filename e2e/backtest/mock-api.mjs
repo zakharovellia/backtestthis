@@ -109,7 +109,7 @@ export function createMockState() {
       name: 'Range Fade',
       description: 'Продажа верхней границы диапазона и покупка нижней.',
       classname: 'RangeFade',
-      owner: 'maria',
+      owner: 'zakharovellia',
       is_public: true,
       active_version_hash: 'f1b2c3d4e5f60718293a4b5c6d7e8f95',
       islivetradingon: false,

@@ -53,7 +53,9 @@ function OwnerTag({ owner }: { owner: string | null }) {
       <span className="bt-owner-dot" aria-hidden="true">
         {owner.slice(0, 1).toUpperCase()}
       </span>
-      <span className="bt-u-handle">@{owner}</span>
+      <span className="bt-u-handle" title={`@${owner}`}>
+        @{owner}
+      </span>
     </span>
   )
 }
@@ -315,6 +317,11 @@ export function StrategyBank({
                                 <span className="switch sm">
                                   <input
                                     type="checkbox"
+                                    aria-label={t(
+                                      (strategy.is_public
+                                        ? 'bt.mine.shared'
+                                        : 'bt.mine.private') as TranslationKey,
+                                    )}
                                     checked={strategy.is_public}
                                     onChange={() => onTogglePublic(strategy)}
                                   />

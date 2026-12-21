@@ -514,3 +514,37 @@ test('responsive rail toggle hides and restores the launch panel', async ({ page
 
   expect(errors).toEqual([])
 })
+
+test('long author handles stay inside their column at laptop widths', async ({ page, errors }) => {
+  const state = await boot(page)
+  for (const width of [1440, 1280, 1152]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/dashboard#backtest')
+    await expect(page.locator('.bt-bank-table tbody tr')).toHaveCount(5)
+    const geometry = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('.bt-bank-table tbody tr')]
+      const owners = rows.map((row) => {
+        const owner = row.querySelector('.bt-owner')
+        const version = row.querySelector('.bt-ver')
+        if (!owner || !version) return null
+        const ownerRect = owner.getBoundingClientRect()
+        const versionCellRect = version.closest('td').getBoundingClientRect()
+        return {
+          overlaps: ownerRect.right > versionCellRect.left + 0.5,
+          clipped:
+            owner.querySelector('.bt-u-handle') !== null &&
+            owner.querySelector('.bt-u-handle').getBoundingClientRect().right >
+              owner.closest('td').getBoundingClientRect().right,
+        }
+      })
+      return {
+        overlaps: owners.some((entry) => entry?.overlaps),
+        clipped: owners.some((entry) => entry?.clipped),
+      }
+    })
+    expect(geometry.overlaps, `author overlaps version at ${width}px`).toBe(false)
+    expect(geometry.clipped, `author is clipped at ${width}px`).toBe(false)
+  }
+  expect(state.strategies.some((item) => item.owner === 'zakharovellia')).toBe(true)
+  expect(errors).toEqual([])
+})
