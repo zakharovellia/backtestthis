@@ -3,11 +3,17 @@ import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { apiErrorMessage } from '@/api/client'
 import {
+  confirmLiveSignal,
+  EXECUTION_MODES,
   fetchLiveJournal,
   fetchLiveState,
+  parseExecutionMode,
   pauseLiveStrategy,
   restartLiveStrategy,
   resumeLiveStrategy,
+  stopLiveStrategy,
+  updateLiveStrategyMode,
+  type ExecutionMode,
   type LiveJournal,
   type LivePosition,
   type LiveState,
@@ -22,6 +28,9 @@ import {
 } from '@/modes/backtest/backtestFormat'
 import { useSettings } from '@/settings/SettingsContext'
 import { LiveInstrumentsModal } from './LiveInstrumentsModal'
+import { LiveStartModal } from './LiveStartModal'
+import { LiveTelegramModal } from './LiveTelegramModal'
+import { formatMoney, formatSignedMoney, parseLiveAccount } from './liveControl'
 import './live.css'
 
 const KIND_FILTERS: { value: string; key: TranslationKey }[] = [
@@ -36,6 +45,7 @@ const INSTRUMENT_PREVIEW = 6
 const STATUS_KEYS: Record<string, TranslationKey> = {
   running: 'live.status.running',
   paused: 'live.status.paused',
+  stopped: 'live.status.stopped',
   error: 'live.status.error',
 }
 
@@ -116,6 +126,14 @@ export function LiveMode() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [editing, setEditing] = useState<LiveStrategy | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [telegramOpen, setTelegramOpen] = useState(false)
+  const [signalId, setSignalId] = useState('')
+  const [signalBusy, setSignalBusy] = useState<'confirm' | 'skip' | null>(null)
+  // FetchLiveState answers strategyView, which carries no execution_mode: the
+  // stored mode is only visible on the liveCard a control route answers with.
+  // A mode this page was not told is unknown ('') rather than "confirm".
+  const [modes, setModes] = useState<Record<string, ExecutionMode | ''>>({})
   const alive = useRef(true)
 
   const load = useCallback(async () => {
@@ -146,12 +164,21 @@ export function LiveMode() {
     }
   }, [load, settings.liveRefresh])
 
+  const harvestMode = useCallback((card: unknown) => {
+    if (typeof card !== 'object' || card === null) return
+    const { id, execution_mode: mode } = card as { id?: unknown; execution_mode?: unknown }
+    if (typeof id !== 'string' || !id) return
+    setModes((current) => ({ ...current, [id]: parseExecutionMode(mode) }))
+  }, [])
+
   const act = useCallback(
     async (strategyId: string, action: (id: string) => Promise<unknown>) => {
       setBusy(strategyId)
       setError(null)
       try {
-        await action(strategyId)
+        // Every control route answers the liveCard, which is the only place the
+        // stored execution_mode is visible.
+        harvestMode(await action(strategyId))
         await load()
       } catch (err) {
         setError(apiErrorMessage(err))
@@ -159,12 +186,62 @@ export function LiveMode() {
         if (alive.current) setBusy(null)
       }
     },
-    [load],
+    [load, harvestMode],
+  )
+
+  const changeMode = useCallback(
+    async (strategyId: string, next: ExecutionMode) => {
+      setBusy(strategyId)
+      setError(null)
+      // The select flips immediately: the mutation is what the operator asked
+      // for, and a failure rolls it back together with the error banner.
+      const previous = modes[strategyId]
+      setModes((current) => ({ ...current, [strategyId]: next }))
+      try {
+        // The control endpoints answer the liveCard, which carries the mode the
+        // service actually stored (it normalizes an empty one to confirm).
+        harvestMode(await updateLiveStrategyMode(strategyId, next))
+        await load()
+      } catch (err) {
+        setModes((current) => {
+          const rolled = { ...current }
+          if (previous) rolled[strategyId] = previous
+          else delete rolled[strategyId]
+          return rolled
+        })
+        setError(apiErrorMessage(err))
+      } finally {
+        if (alive.current) setBusy(null)
+      }
+    },
+    [harvestMode, load, modes],
+  )
+
+  const decideSignal = useCallback(
+    async (action: 'confirm' | 'skip') => {
+      const id = signalId.trim()
+      if (!id) return
+      setSignalBusy(action)
+      setError(null)
+      try {
+        await confirmLiveSignal(id, action)
+        setSignalId('')
+        await load()
+      } catch (err) {
+        setError(apiErrorMessage(err))
+      } finally {
+        if (alive.current) setSignalBusy(null)
+      }
+    },
+    [load, signalId],
   )
 
   const strategies = state?.strategies ?? []
   const positions = state?.positions ?? []
   const entries = journal?.entries ?? []
+  const account = useMemo(() => parseLiveAccount(state?.account), [state?.account])
+  const equity = account?.equity ?? null
+  const dayPnl = account?.dayPnl ?? null
 
   const openPnl = useMemo(
     () =>
@@ -191,6 +268,7 @@ export function LiveMode() {
   const renderStrategy = (strategy: LiveStrategy) => {
     const isBusy = busy === strategy.id
     const isRunning = strategy.status === 'running'
+    const mode = modes[strategy.id] ?? ''
     return (
       <div className="lv-strategy" key={strategy.id}>
         <div className="lv-strategy-row">
@@ -218,6 +296,29 @@ export function LiveMode() {
         {strategy.requires_manual && (
           <div className="lv-strategy-manual">{t('live.strategy.manual')}</div>
         )}
+        <div className="lv-strategy-mode">
+          <span className="lv-strategy-meta-label">{t('live.mode.label')}</span>
+          <select
+            className="input lv-mode-select"
+            aria-label={t('live.mode.label')}
+            value={mode}
+            disabled={isBusy}
+            onChange={(event) => {
+              const next = event.target.value
+              if (!next) return
+              void changeMode(strategy.id, parseExecutionMode(next))
+            }}
+          >
+            {/* FetchLiveState carries no execution_mode: until a control card
+                reports the stored one, "—" marks it as not yet read. */}
+            {mode === '' ? <option value="">—</option> : null}
+            {EXECUTION_MODES.map((item) => (
+              <option key={item} value={item}>
+                {t(`live.mode.${item}` as TranslationKey)}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="lv-strategy-actions">
           {isRunning ? (
             <button
@@ -249,6 +350,14 @@ export function LiveMode() {
           <button
             type="button"
             className="lv-btn lv-btn--ghost"
+            disabled={isBusy || strategy.status === 'stopped'}
+            onClick={() => act(strategy.id, stopLiveStrategy)}
+          >
+            {t('live.strategy.stop')}
+          </button>
+          <button
+            type="button"
+            className="lv-btn lv-btn--ghost"
             onClick={() => setEditing(strategy)}
           >
             {t('live.instruments.manage')}
@@ -269,7 +378,21 @@ export function LiveMode() {
               : t('auth.loading')}
           </div>
         </div>
-        <div className="lv-head-note">{t('live.signalsNote')}</div>
+        <div className="lv-head-right">
+          <div className="lv-head-actions">
+            <button type="button" className="lv-btn" onClick={() => setStarting(true)}>
+              {t('live.start.open')}
+            </button>
+            <button
+              type="button"
+              className="lv-btn lv-btn--ghost"
+              onClick={() => setTelegramOpen(true)}
+            >
+              {t('live.tg.link')}
+            </button>
+          </div>
+          <div className="lv-head-note">{t('live.signalsNote')}</div>
+        </div>
       </header>
 
       {error && (
@@ -281,11 +404,15 @@ export function LiveMode() {
       <section className="lv-kpis">
         <div className="lv-kpi">
           <span className="lv-kpi-label">{t('live.kpi.equity')}</span>
-          <span className="lv-kpi-value">—</span>
+          <span className="lv-kpi-value">
+            {formatMoney(equity, locale, account?.currency ?? '')}
+          </span>
         </div>
-        <div className="lv-kpi">
+        <div className={`lv-kpi ${dayPnl !== null && dayPnl < 0 ? 'is-down' : ''}`}>
           <span className="lv-kpi-label">{t('live.kpi.dayPnl')}</span>
-          <span className="lv-kpi-value">—</span>
+          <span className="lv-kpi-value">
+            {formatSignedMoney(dayPnl, locale, account?.currency ?? '')}
+          </span>
         </div>
         <div className={`lv-kpi ${openPnl !== null && openPnl < 0 ? 'is-down' : ''}`}>
           <span className="lv-kpi-label">{t('live.kpi.openPnl')}</span>
@@ -302,6 +429,39 @@ export function LiveMode() {
           <span className="lv-kpi-value">
             {running}/{strategies.length}
           </span>
+        </div>
+      </section>
+
+      <section className="glass lv-card lv-signal-card">
+        <div className="lv-card-head">
+          <span>{t('live.signal.title')}</span>
+          <span className="lv-card-hint">{t('live.signal.hint')}</span>
+        </div>
+        <div className="lv-signal-row">
+          <input
+            className="input lv-signal-input"
+            value={signalId}
+            placeholder={t('live.signal.id')}
+            aria-label={t('live.signal.id')}
+            spellCheck={false}
+            onChange={(event) => setSignalId(event.target.value)}
+          />
+          <button
+            type="button"
+            className="lv-btn"
+            disabled={!signalId.trim() || signalBusy !== null}
+            onClick={() => void decideSignal('confirm')}
+          >
+            {t('live.signal.confirm')}
+          </button>
+          <button
+            type="button"
+            className="lv-btn lv-btn--ghost"
+            disabled={!signalId.trim() || signalBusy !== null}
+            onClick={() => void decideSignal('skip')}
+          >
+            {t('live.signal.skip')}
+          </button>
         </div>
       </section>
 
@@ -429,6 +589,19 @@ export function LiveMode() {
           }}
         />
       )}
+
+      {starting && (
+        <LiveStartModal
+          onClose={() => setStarting(false)}
+          onStarted={(card) => {
+            harvestMode(card)
+            setStarting(false)
+            void load()
+          }}
+        />
+      )}
+
+      {telegramOpen && <LiveTelegramModal onClose={() => setTelegramOpen(false)} />}
     </div>
   )
 }
