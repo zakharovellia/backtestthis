@@ -352,6 +352,7 @@ test('eventKindFilter maps log groups to the event kinds sent to the server', ()
   assert.deepEqual(result.eventKindFilter(['entry']), [
     'trigger_armed',
     'entry_skipped',
+    'entry_market',
     'entry_break',
     'entry_touch',
   ])
@@ -384,4 +385,88 @@ test('resultIsCurrent rejects a stale run that resolved after the next one opene
   assert.equal(result.resultIsCurrent(1, 2, 'run-a', 'run-b'), false)
   assert.equal(result.resultIsCurrent(2, 2, 'run-a', 'run-b'), false)
   assert.equal(result.resultIsCurrent(2, 2, 'run-b', null), false)
+})
+
+test('quoteWindowBounds keeps an ISO timestamp and only pads a bare date', () => {
+  assert.deepEqual(result.quoteWindowBounds('2026-01-01', '2026-03-01'), {
+    from: '2026-01-01T00:00:00Z',
+    to: '2026-03-01T23:59:59Z',
+  })
+  // The run stores its range as a date, but a timestamp must pass untouched:
+  // `${from}T00:00:00Z` would build `...ZT00:00:00Z` and FetchQuotes 422s it.
+  assert.deepEqual(result.quoteWindowBounds('2026-01-01T09:30:00Z', '2026-03-01T17:45:00Z'), {
+    from: '2026-01-01T09:30:00Z',
+    to: '2026-03-01T17:45:00Z',
+  })
+  assert.deepEqual(result.quoteWindowBounds('2026-01-01T09:30:00', '2026-03-01T17:45:00'), {
+    from: '2026-01-01T09:30:00',
+    to: '2026-03-01T17:45:00',
+  })
+})
+
+test('boundQuoteWindow keeps a window under the bar limit as requested', () => {
+  const window = { from: '2026-01-01T00:00:00Z', to: '2026-01-10T00:00:00Z' }
+  assert.deepEqual(result.boundQuoteWindow(window, '1h'), window)
+  assert.deepEqual(result.boundQuoteWindow(window, '1D'), window)
+  // A window that cannot be parsed is passed through so FetchQuotes explains.
+  const broken = { from: 'nope', to: '2026-01-10T00:00:00Z' }
+  assert.deepEqual(result.boundQuoteWindow(broken, '1h'), broken)
+})
+
+test('boundQuoteWindow clips a wide intraday range to the newest limit bars', () => {
+  const window = result.quoteWindowBounds('2026-01-01', '2026-03-01')
+  const clipped = result.boundQuoteWindow(window, '1min')
+  assert.ok(clipped.from > window.from, 'a 2-month 1min range must be clipped')
+  assert.equal(clipped.to, window.to)
+  const start = Date.parse(clipped.from)
+  const end = Date.parse(clipped.to)
+  const bars = Math.floor((end - start) / 60_000) + 1
+  assert.ok(bars <= result.QUOTE_BAR_LIMIT, `clipped window holds ${bars} bars`)
+  // 2026-03-01T23:59:59Z minus 9999 minutes, snapped forward to the minute grid.
+  assert.equal(clipped.from, '2026-02-23T01:21:00Z')
+  assert.ok(bars >= result.QUOTE_BAR_LIMIT - 1, `clipped window keeps ${bars} of the last bars`)
+  // An explicit limit is honoured too: the last 24 hourly buckets end here,
+  // snapped forward to the hour grid.
+  const tiny = result.boundQuoteWindow(window, '1h', 24)
+  assert.equal(tiny.from, '2026-03-01T01:00:00Z')
+  assert.equal(tiny.to, window.to)
+  assert.ok(Math.floor((Date.parse(tiny.to) - Date.parse(tiny.from)) / 3_600_000) + 1 <= 24)
+})
+
+test('parseMarkerKind and eventGroup support the runtime entry_market marker', () => {
+  assert.equal(result.parseMarkerKind('entry_market'), 'entry_market')
+  assert.equal(result.eventGroup('entry_market'), 'entry')
+  assert.ok(result.MARKER_KINDS.includes('entry_market'))
+  assert.ok(result.EVENT_KINDS.includes('entry_market'))
+  const parsed = result.parseMarkers([
+    {
+      ordinal: 1,
+      time: '2026-01-02T00:00:00Z',
+      kind: 'entry_market',
+      side: 'short',
+      trade_ordinal: 4,
+      price: 101.5,
+      qty: 2,
+      message: 'market',
+    },
+  ])
+  assert.equal(parsed[0].kind, 'entry_market')
+  assert.equal(parsed[0].side, 'short')
+  assert.equal(parsed[0].tradeOrdinal, 4)
+  const events = result.parseEventsPage({
+    items: [
+      {
+        ordinal: 7,
+        time: '2026-01-02T00:00:00Z',
+        kind: 'entry_market',
+        is_marker: true,
+        side: 'long',
+        message: 'market',
+      },
+    ],
+  })
+  assert.equal(events.items[0].kind, 'entry_market')
+  assert.equal(result.eventGroup(events.items[0].kind), 'entry')
+  const counts = result.eventKindCounts(events.items)
+  assert.equal(counts.entry, 1)
 })

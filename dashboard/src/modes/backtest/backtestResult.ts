@@ -2,6 +2,7 @@ export type BacktestStatus = 'pending' | 'running' | 'done' | 'error' | 'cancell
 export type BacktestSide = 'long' | 'short'
 
 export type BacktestMarkerKind =
+  | 'entry_market'
   | 'entry_break'
   | 'entry_touch'
   | 'exit_tp'
@@ -22,6 +23,7 @@ export type LogGroup = 'entry' | 'exit' | 'stop' | 'be' | 'timeout' | 'note'
 export const LOG_GROUPS: LogGroup[] = ['entry', 'exit', 'stop', 'be', 'timeout', 'note']
 
 export const MARKER_KINDS: BacktestMarkerKind[] = [
+  'entry_market',
   'entry_break',
   'entry_touch',
   'exit_tp',
@@ -543,6 +545,7 @@ export function progressPercent(run: {
 
 export function eventGroup(kind: BacktestEventKind): LogGroup {
   switch (kind) {
+    case 'entry_market':
     case 'entry_break':
     case 'entry_touch':
     case 'trigger_armed':
@@ -639,6 +642,72 @@ export function intervalForTimeframe(timeframe: string): string {
     default:
       return '1D'
   }
+}
+
+/// FetchQuotes answers 422 above this many bars in the requested range.
+export const QUOTE_BAR_LIMIT = 10000
+
+export interface QuoteWindow {
+  from: string
+  to: string
+}
+
+/// What the results screen says about the candles when they are not the whole
+/// run: clipped to the API bar limit, or not loaded at all.
+export type QuoteWindowNotice =
+  | { kind: 'clipped'; from: string; limit: number }
+  | { kind: 'failed'; reason: string }
+
+const INTERVAL_SECONDS: Record<string, number> = {
+  '1min': 60,
+  '3min': 180,
+  '5min': 300,
+  '15min': 900,
+  '30min': 1800,
+  '1h': 3600,
+  '2h': 7200,
+  '4h': 14400,
+  '1D': 86400,
+}
+
+function quoteIntervalSeconds(interval: string): number {
+  return INTERVAL_SECONDS[interval] ?? INTERVAL_SECONDS['1D']
+}
+
+/// The run stores its range as a date (`2026-01-01`) or as a full timestamp.
+/// Appending `T00:00:00Z` to a timestamp would build `...ZT00:00:00Z`, which
+/// FetchQuotes answers with 422, so already-ISO bounds pass through untouched.
+function isIsoTimestamp(value: string): boolean {
+  return value.includes('T') || value.endsWith('Z')
+}
+
+export function quoteWindowBounds(dateFrom: string, dateTo: string): QuoteWindow {
+  return {
+    from: isIsoTimestamp(dateFrom) ? dateFrom : `${dateFrom}T00:00:00Z`,
+    to: isIsoTimestamp(dateTo) ? dateTo : `${dateTo}T23:59:59Z`,
+  }
+}
+
+/// Clips a window that holds more than the API's bar limit down to its last
+/// `limit` bars, aligned to the interval grid, so the chart still gets the
+/// newest candles instead of a 422. A window that already fits, or whose
+/// bounds do not parse, comes back untouched.
+export function boundQuoteWindow(
+  window: QuoteWindow,
+  interval: string,
+  limit = QUOTE_BAR_LIMIT,
+): QuoteWindow {
+  const start = Date.parse(window.from)
+  const end = Date.parse(window.to)
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return window
+  const step = quoteIntervalSeconds(interval) * 1000
+  if (Math.floor((end - start) / step) + 1 <= limit) return window
+  const alignedFrom = Math.ceil((end - (limit - 1) * step) / step) * step
+  return { from: isoSecond(alignedFrom), to: window.to }
+}
+
+function isoSecond(epochMs: number): string {
+  return new Date(epochMs).toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
 function monotonicPoints(points: WavePoint[]): WavePoint[] {

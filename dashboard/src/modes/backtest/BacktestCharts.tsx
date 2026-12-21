@@ -232,6 +232,7 @@ interface TooltipState {
 }
 
 const MARKER_GROUPS: Record<BacktestMarkerKind, "entry" | "exit" | "stop"> = {
+  entry_market: "entry",
   entry_break: "entry",
   entry_touch: "entry",
   exit_tp: "exit",
@@ -250,12 +251,20 @@ function markerStyle(
   color: string;
   text: string;
 } {
+  const blue = cssVar("--blue", "#0a84ff");
   const green = cssVar("--green", "#30d158");
   const red = cssVar("--red", "#ff453a");
   const orange = cssVar("--orange", "#ff9f0a");
   const teal = cssVar("--teal", "#64d2ff");
   const purple = cssVar("--purple", "#bf5af2");
   switch (kind) {
+    case "entry_market":
+      return {
+        position: side === "long" ? "belowBar" : "aboveBar",
+        shape: side === "long" ? "arrowUp" : "arrowDown",
+        color: blue,
+        text: "M",
+      };
     case "entry_break":
       return side === "long"
         ? { position: "belowBar", shape: "arrowUp", color: green, text: "L" }

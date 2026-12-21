@@ -70,14 +70,18 @@ import {
   type BankTab,
 } from './bankModel'
 import {
+  QUOTE_BAR_LIMIT,
+  boundQuoteWindow,
   eventKindFilter,
   intervalForTimeframe,
   mergeEventsPage,
   periodRange,
+  quoteWindowBounds,
   resultIsCurrent,
   runInProgress,
   tradesToCsv,
   type PeriodPreset,
+  type QuoteWindowNotice,
 } from './backtestResult'
 import { readStoredString, writeStoredString } from '@/utils/localStorage'
 import './backtest.css'
@@ -268,6 +272,7 @@ export function BacktestMode({
   }, [])
   const [result, setResult] = useState<BacktestResult | null>(null)
   const [quotes, setQuotes] = useState<Quote[]>([])
+  const [quotesNotice, setQuotesNotice] = useState<QuoteWindowNotice | null>(null)
   const [eventsPage, setEventsPage] = useState<EventsPage>({
     items: [],
     total: 0,
@@ -546,33 +551,60 @@ export function BacktestMode({
     [],
   )
 
+  /// Свечи для графика — вспомогательные данные: FetchQuotes отвечает 422 на
+  /// диапазон шире 10 000 баров, и отчёт прогона не должен из-за этого
+  /// пропадать. Сначала просим окно в границах лимита, а если сервер всё
+  /// равно отказал — показываем результаты с пометкой о недоступных свечах.
+  const loadQuotes = useCallback(
+    async (run: BacktestRun): Promise<{ candles: Quote[]; notice: QuoteWindowNotice | null }> => {
+      const interval = intervalForTimeframe(run.timeframe)
+      const requested = quoteWindowBounds(run.dateFrom, run.dateTo)
+      const window = boundQuoteWindow(requested, interval)
+      const clipped: QuoteWindowNotice | null =
+        window.from === requested.from
+          ? null
+          : { kind: 'clipped', from: window.from, limit: QUOTE_BAR_LIMIT }
+      try {
+        const candles = await fetchQuotes(
+          run.symbol,
+          window.from,
+          window.to,
+          interval,
+          run.exchange ?? undefined,
+        )
+        return { candles, notice: clipped }
+      } catch (error) {
+        return { candles: [], notice: { kind: 'failed', reason: apiErrorMessage(error) } }
+      }
+    },
+    [],
+  )
+
   const loadResults = useCallback(
     async (run: BacktestRun, token: number) => {
       setLoadingResults(true)
+      setQuotesNotice(null)
+      const candlesPromise = loadQuotes(run)
       try {
-        const [detail, candles] = await Promise.all([
-          fetchBacktestResult(run.runId),
-          fetchQuotes(
-            run.symbol,
-            `${run.dateFrom}T00:00:00Z`,
-            `${run.dateTo}T23:59:59Z`,
-            intervalForTimeframe(run.timeframe),
-            run.exchange ?? undefined,
-          ),
-        ])
+        const detail = await fetchBacktestResult(run.runId)
         if (!resultIsCurrent(token, pollTokenRef.current, run.runId, activeRunIdRef.current)) {
           return
         }
         setResult(detail)
-        setQuotes(candles)
         setEventsPage(detail.eventsPage)
+        const candles = await candlesPromise
+        if (!resultIsCurrent(token, pollTokenRef.current, run.runId, activeRunIdRef.current)) {
+          return
+        }
+        setQuotes(candles.candles)
+        setQuotesNotice(candles.notice)
       } catch (error) {
         if (pollTokenRef.current === token) setPollError(apiErrorMessage(error))
       } finally {
         if (pollTokenRef.current === token) setLoadingResults(false)
       }
     },
-    [],
+    [loadQuotes],
   )
 
   const pollRun = useCallback(
@@ -610,6 +642,7 @@ export function BacktestMode({
       setPollError(null)
       setResult(null)
       setQuotes([])
+      setQuotesNotice(null)
       setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
       setEventFilter({ groups: [], side: 'all', query: '' })
       setSelectedTrade(null)
@@ -696,6 +729,7 @@ export function BacktestMode({
     setBatchRuns([])
     setResult(null)
     setQuotes([])
+    setQuotesNotice(null)
     setLaunchError(null)
     clearRunParam()
   }
@@ -726,6 +760,7 @@ export function BacktestMode({
     setLaunchError(null)
     setResult(null)
     setQuotes([])
+    setQuotesNotice(null)
     setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
     setSelectedTrade(null)
     setSelectedTradeOrdinal(null)
@@ -829,6 +864,7 @@ export function BacktestMode({
       applyActiveRun(null)
       setResult(null)
       setQuotes([])
+      setQuotesNotice(null)
       clearRunParam()
     }
   }
@@ -1183,6 +1219,7 @@ export function BacktestMode({
             <ResultsDashboard
               result={result as BacktestResult}
               quotes={quotes}
+              quotesNotice={quotesNotice}
               eventsPage={eventsPage}
               eventFilter={eventFilter}
               onEventFilterChange={(patch) =>

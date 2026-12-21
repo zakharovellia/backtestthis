@@ -28,7 +28,12 @@ import type { TranslationKey } from '@/i18n/translations'
 import { EquityChart, MonthlyHeatmap, PnlHistogram, WaveChart } from './BacktestCharts'
 import { ActionLogPanel } from './ActionLogPanel'
 import { formatBars, formatNumber, formatPercent, formatPrice, formatRatio, formatUtcTime } from './backtestFormat'
-import { filterTrades, intervalForTimeframe, sortTrades } from './backtestResult'
+import {
+  filterTrades,
+  intervalForTimeframe,
+  sortTrades,
+  type QuoteWindowNotice,
+} from './backtestResult'
 
 type KpiKind = 'money' | 'pct' | 'ratio' | 'int' | 'days'
 
@@ -73,6 +78,7 @@ function indicatorErrorText(error: unknown): string {
 interface ResultsDashboardProps {
   result: BacktestResult
   quotes: Quote[]
+  quotesNotice: QuoteWindowNotice | null
   eventsPage: EventsPage
   eventFilter: EventFilterState
   onEventFilterChange: (patch: Partial<EventFilterState>) => void
@@ -92,6 +98,7 @@ interface ResultsDashboardProps {
 export function ResultsDashboard({
   result,
   quotes,
+  quotesNotice,
   eventsPage,
   eventFilter,
   onEventFilterChange,
@@ -281,6 +288,16 @@ export function ResultsDashboard({
             <span className="bt-card-sub">{t('bt.chart.wavesSub')}</span>
           </div>
           <div className="bt-card-body bt-card-body-lg">
+            {quotesNotice ? (
+              <p className="bt-note" role="status">
+                {quotesNotice.kind === 'clipped'
+                  ? t('bt.chart.quotesClipped', {
+                      from: quotesNotice.from.slice(0, 16).replace('T', ' '),
+                      limit: quotesNotice.limit,
+                    })
+                  : t('bt.chart.quotesFailed', { reason: quotesNotice.reason })}
+              </p>
+            ) : null}
             {graphError ? <div className="bt-note">{graphError}</div> : null}
             <WaveChart
               quotes={quotes}
