@@ -9,6 +9,7 @@ import {
   fetchLiveState,
   parseExecutionMode,
   pauseLiveStrategy,
+  readExecutionMode,
   restartLiveStrategy,
   resumeLiveStrategy,
   stopLiveStrategy,
@@ -166,9 +167,13 @@ export function LiveMode() {
 
   const harvestMode = useCallback((card: unknown) => {
     if (typeof card !== 'object' || card === null) return
-    const { id, execution_mode: mode } = card as { id?: unknown; execution_mode?: unknown }
+    const { id, execution_mode: raw } = card as { id?: unknown; execution_mode?: unknown }
     if (typeof id !== 'string' || !id) return
-    setModes((current) => ({ ...current, [id]: parseExecutionMode(mode) }))
+    // A card that omits execution_mode says nothing about the stored mode:
+    // keeping the earlier answer is the only honest option.
+    const mode = readExecutionMode(raw)
+    if (!mode) return
+    setModes((current) => ({ ...current, [id]: mode }))
   }, [])
 
   const act = useCallback(
@@ -268,7 +273,9 @@ export function LiveMode() {
   const renderStrategy = (strategy: LiveStrategy) => {
     const isBusy = busy === strategy.id
     const isRunning = strategy.status === 'running'
-    const mode = modes[strategy.id] ?? ''
+    // A mode this page was told wins; otherwise a state card that does carry a
+    // valid execution_mode is better than a dash, and an unread one stays ''.
+    const mode = modes[strategy.id] ?? readExecutionMode(strategy.execution_mode) ?? ''
     return (
       <div className="lv-strategy" key={strategy.id}>
         <div className="lv-strategy-row">

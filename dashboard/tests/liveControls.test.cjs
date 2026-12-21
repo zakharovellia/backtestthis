@@ -63,9 +63,12 @@ async function renderLive(options = {}) {
     failState: options.failState ?? null,
     failLink: options.failLink ?? null,
     failMode: options.failMode ?? null,
+    omitModeOnUpdate: options.omitModeOnUpdate ?? false,
   }
   const api = {
     EXECUTION_MODES: ['confirm', 'autopilot', 'notify_only'],
+    readExecutionMode: (value) =>
+      value === 'confirm' || value === 'autopilot' || value === 'notify_only' ? value : null,
     parseExecutionMode: (value) =>
       value === 'autopilot' || value === 'notify_only' ? value : 'confirm',
     fetchLiveState: async () => {
@@ -106,7 +109,9 @@ async function renderLive(options = {}) {
     updateLiveStrategyMode: async (id, mode) => {
       requests.push({ call: 'updateLiveStrategyMode', id, mode })
       if (backend.failMode) throw backend.failMode
-      return strategy({ id, execution_mode: mode })
+      return backend.omitModeOnUpdate
+        ? strategy({ id })
+        : strategy({ id, execution_mode: mode })
     },
     setLiveStrategyInstruments: async (id, instruments) => {
       requests.push({ call: 'setLiveStrategyInstruments', id, instruments })
@@ -414,6 +419,49 @@ test('an unread mode shows as unknown instead of claiming Confirm', async () => 
   }
 })
 
+test('a control card that omits execution_mode does not invent Confirm', async () => {
+  // Pause/Resume/Restart answer a card that can omit execution_mode. Reading
+  // that as the default would report the stored mode wrongly — an unread mode
+  // would claim "confirm" — so the selector must keep what it already knew.
+  const unread = await renderLive()
+  try {
+    assert.equal(unread.find('.lv-mode-select').value, '')
+    await unread.click(unread.button('Pause'))
+    assert.deepEqual(
+      unread.requests.filter((item) => item.call === 'pauseLiveStrategy'),
+      [{ call: 'pauseLiveStrategy', id: 's1' }],
+    )
+    assert.equal(unread.find('.lv-mode-select').value, '')
+  } finally {
+    await unread.unmount()
+  }
+
+  // A mode this session did read (autopilot) must survive the same card too.
+  const known = await renderLive()
+  try {
+    await known.select(known.find('.lv-mode-select'), 'autopilot')
+    assert.equal(known.find('.lv-mode-select').value, 'autopilot')
+    await known.click(known.button('Pause'))
+    assert.equal(known.find('.lv-mode-select').value, 'autopilot')
+  } finally {
+    await known.unmount()
+  }
+})
+
+test('a mode FetchLiveState does carry renders instead of a dash', async () => {
+  const view = await renderLive({
+    state: state({ strategies: [strategy({ execution_mode: 'notify_only' })] }),
+  })
+  try {
+    const select = view.find('.lv-mode-select')
+    assert.equal(select.value, 'notify_only')
+    assert.equal(select.selectedOptions[0].textContent, 'Notify only')
+    assert.equal(select.querySelector('option[value=""]'), null, 'the dash stayed after a real mode')
+  } finally {
+    await view.unmount()
+  }
+})
+
 test('the mode selector posts UpdateLiveStrategyMode and keeps the picked mode', async () => {
   const view = await renderLive()
   try {
@@ -426,6 +474,23 @@ test('the mode selector posts UpdateLiveStrategyMode and keeps the picked mode',
     // The card the route answers with carries the stored mode, and FetchLiveState
     // does not, so that card is what keeps the selector off the dash.
     assert.equal(view.find('.lv-mode-select').value, 'notify_only')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('a mode change card that omits execution_mode keeps the picked mode', async () => {
+  // Normal mode changes well: the card carries the stored mode. When it does
+  // not, the optimistic pick must stay — resetting to confirm would report a
+  // mode the service never stored.
+  const view = await renderLive({ omitModeOnUpdate: true })
+  try {
+    await view.select(view.find('.lv-mode-select'), 'autopilot')
+    assert.deepEqual(
+      view.requests.filter((item) => item.call === 'updateLiveStrategyMode'),
+      [{ call: 'updateLiveStrategyMode', id: 's1', mode: 'autopilot' }],
+    )
+    assert.equal(view.find('.lv-mode-select').value, 'autopilot')
   } finally {
     await view.unmount()
   }

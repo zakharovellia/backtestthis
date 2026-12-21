@@ -10,9 +10,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/**
+ * Reads a stored execution_mode, or null when the value is missing, empty or
+ * unknown. A card that omits the field says nothing about the stored mode, so
+ * callers must not read that silence as the confirm default.
+ */
+export function readExecutionMode(value: unknown): ExecutionMode | null {
+  return value === 'confirm' || value === 'autopilot' || value === 'notify_only' ? value : null
+}
+
 /** Reads a stored execution_mode; anything unknown falls back to confirm. */
 export function parseExecutionMode(value: unknown): ExecutionMode {
-  return value === 'autopilot' || value === 'notify_only' ? value : 'confirm'
+  return readExecutionMode(value) ?? 'confirm'
 }
 
 export interface LiveInstrument {

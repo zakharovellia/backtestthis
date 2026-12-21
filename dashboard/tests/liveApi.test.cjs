@@ -175,6 +175,20 @@ test('parseExecutionMode accepts only the three modes the backend stores', () =>
   assert.equal(api.parseExecutionMode('bogus'), 'confirm')
 })
 
+test('readExecutionMode answers null for a card that omits the mode', () => {
+  // A control card may omit execution_mode. parseExecutionMode would call that
+  // "confirm", which is a mode the operator never picked, so the reader keeps
+  // the difference and answers null.
+  const { load } = createLoader()
+  const api = load('api/live.ts', { './client': { apiClient: {} } })
+  assert.equal(api.readExecutionMode('confirm'), 'confirm')
+  assert.equal(api.readExecutionMode('autopilot'), 'autopilot')
+  assert.equal(api.readExecutionMode('notify_only'), 'notify_only')
+  for (const missing of [undefined, null, '', 'bogus', 0, {}, []]) {
+    assert.equal(api.readExecutionMode(missing), null)
+  }
+})
+
 test('the five live-control routes match the backend router exactly', () => {
   // Guards the pair of files that have to agree: the client is the only place
   // the dashboard names these routes, and server.go is where they exist.
