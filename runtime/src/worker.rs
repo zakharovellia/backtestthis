@@ -27,7 +27,6 @@ struct ClaimedRun {
     id: Uuid,
     version_hash: String,
     symbol_id: Uuid,
-    timeframe: String,
     date_from: DateTime<Utc>,
     date_to: DateTime<Utc>,
     initial_capital: f64,
@@ -293,7 +292,7 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
                stage = 'running'
            FROM picked
            WHERE r.id = picked.id
-           RETURNING r.id, r.version_hash, r.symbol_id, r.timeframe, r.date_from, r.date_to,
+           RETURNING r.id, r.version_hash, r.symbol_id, r.date_from, r.date_to,
                      r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
                      r.params_snapshot"#,
     )
@@ -304,7 +303,6 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
         id: r.get("id"),
         version_hash: r.get("version_hash"),
         symbol_id: r.get("symbol_id"),
-        timeframe: r.get("timeframe"),
         date_from: r.get("date_from"),
         date_to: r.get("date_to"),
         initial_capital: r.get("initial_capital"),
@@ -323,7 +321,7 @@ async fn process_run(
     worker_id: &str,
     run: ClaimedRun,
 ) {
-    tracing::info!(run_id = %run.id, version = %run.version_hash, timeframe = %run.timeframe, "claimed backtest run");
+    tracing::info!(run_id = %run.id, version = %run.version_hash, "claimed backtest run");
     let sym_row =
         sqlx::query("SELECT symbol, exchange_code FROM backtestthis.symbols WHERE id = $1")
             .bind(run.symbol_id)
@@ -377,7 +375,6 @@ async fn process_run(
         version_hash: run.version_hash.clone(),
         symbol: symbol.clone(),
         exchange: Some(exchange.clone()),
-        timeframe: run.timeframe.clone(),
         date_from: run.date_from,
         date_to: run.date_to,
         initial_capital: run.initial_capital,

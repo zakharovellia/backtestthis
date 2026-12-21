@@ -465,8 +465,8 @@ fn annotate_bars_marks_session_ends_in_one_pass() {
     let to_end: Vec<i64> = bars.iter().map(|b| b.seconds_to_session_end).collect();
     assert_eq!(
         to_end,
-        [300, 300, 0, 300, 300, 0],
-        "до конца сессии — до следующего бара"
+        [600, 300, 0, 600, 300, 0],
+        "до конца сессии — время до последнего бара того же торгового дня"
     );
 }
 
@@ -675,4 +675,296 @@ return M
         after <= baseline + 1024 * 1024,
         "память Lua растёт на каждом баре: бар 200 = {baseline} байт, бар 5999 = {after} байт"
     );
+}
+
+#[test]
+fn annotate_live_tail_keeps_in_progress_session_open() {
+    // Day 1 completes at 20:00 UTC; Day 2 is live at 11:00 UTC.
+    let mut bars = bars_at(&[
+        (14, 10, 0),
+        (14, 15, 0),
+        (14, 20, 0),
+        (15, 10, 0),
+        (15, 11, 0),
+    ]);
+    crate::model::annotate_bars(&mut bars, 3600);
+    crate::model::annotate_live_tail(&mut bars, 3600);
+
+    // Day 1 still ends cleanly at 20:00.
+    assert!(bars[2].is_session_end);
+    assert_eq!(bars[2].seconds_to_session_end, 0);
+    assert_eq!(bars[0].seconds_to_session_end, 10 * 3600);
+
+    // Day 2 live bar at 11:00 has 9h left until the 20:00 close, NOT 0!
+    assert!(!bars[4].is_session_end);
+    assert_eq!(bars[4].seconds_to_session_end, 9 * 3600);
+    assert_eq!(bars[3].seconds_to_session_end, 10 * 3600);
+
+    // Once Day 2 reaches 20:00, it marks session end properly.
+    let mut closed = bars_at(&[(14, 10, 0), (14, 20, 0), (15, 20, 0)]);
+    crate::model::annotate_bars(&mut closed, 3600);
+    crate::model::annotate_live_tail(&mut closed, 3600);
+    assert!(closed[2].is_session_end);
+    assert_eq!(closed[2].seconds_to_session_end, 0);
+}
+
+#[test]
+fn live_tick_update_reaches_on_bar_within_the_same_minute() {
+    let strategy = r#"
+local M = {}
+function M.on_bar(state, bar, ctx)
+  if ctx:position() == nil and bar.close >= 105 then
+    ctx:enter_market({ side = "long", reason = "TICK_BREAK" })
+  end
+end
+return M
+"#;
+    let run = |close: f64| -> Vec<Value> {
+        let resolver = ArtifactResolver::new(None, None, HashMap::new());
+        let mut program = Program::build_strategy(
+            resolver,
+            "1min",
+            strategy,
+            Map::new(),
+            Map::new(),
+            0,
+            50,
+            5000,
+        )
+        .unwrap();
+        let mut bars = bars_at(&[(14, 10, 0), (14, 10, 1)]);
+        bars[1].close = close;
+        bars[1].high = close;
+        crate::engine::run_live_bars(&mut program, &bars, None).unwrap()
+    };
+    assert!(run(104.0).is_empty(), "below the level must stay silent");
+    let actions = run(105.5);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["reason"], json!("TICK_BREAK"));
+}
+
+#[test]
+fn live_request_accepts_a_tick_snapshot() {
+    let req: crate::engine::LiveRequest = serde_json::from_value(json!({
+        "version_hash": "v1",
+        "symbol": "SBER",
+        "tick": {
+            "datetime": "2026-01-01T10:00:00Z",
+            "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 10.0,
+            "closed": false
+        }
+    }))
+    .unwrap();
+    let tick = req.tick.expect("tick snapshot parsed");
+    assert!((tick.close - 1.5).abs() < 1e-9);
+    assert!(!tick.closed);
+}
+
+#[test]
+fn strategy_meta_params_defaults_are_applied_and_overridable() {
+    let strategy = r#"
+local M = {}
+M.meta = {
+  params = {
+    { name = "window", type = "int", default = 3 },
+    { name = "min_trend_pct", type = "float", default = 0.02 },
+  },
+}
+function M.init(ctx)
+  return {
+    w = ctx:param("window"),
+    t = ctx:param("min_trend_pct"),
+  }
+end
+function M.on_bar(state, bar, ctx)
+  if state.w ~= 5 or math.abs(state.t - 0.02) > 1e-9 then
+    error("unexpected params: " .. tostring(state.w) .. " / " .. tostring(state.t))
+  end
+  if bar.ts_epoch ~= bar.ts then
+    error("bar.ts_epoch mismatch")
+  end
+  ctx:enter_market({ side = "long", reason = "DEFAULTS_OK" })
+end
+return M
+"#;
+    let resolver = ArtifactResolver::new(None, None, HashMap::new());
+    let mut overrides = Map::new();
+    overrides.insert("window".into(), json!(5));
+    let mut program =
+        Program::build_strategy(resolver, "1h", strategy, overrides, Map::new(), 0, 50, 5000)
+            .unwrap();
+    let bars = synth_bars(5);
+    let actions = crate::engine::run_live_bars(&mut program, &bars, None).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["reason"], json!("DEFAULTS_OK"));
+}
+
+#[test]
+fn backtest_working_stop_order_persists_across_bars_and_cancels() {
+    let strategy = r#"
+local M = {}
+function M.init(ctx)
+  return { placed = false }
+end
+function M.on_bar(state, bar, ctx)
+  if not state.placed and ctx:position() == nil then
+    state.placed = true
+    -- Trigger at 105.0: bar 1..3 stay below 105, bar 4 breaks above 105.
+    ctx:order_stop({ side = "long", price = 105.0, stop_loss = 99.0, take_profit = 120.0, reason = "BREAK" })
+  end
+end
+return M
+"#;
+    let prices = [
+        (100.0, 101.0, 99.5, 100.5),
+        (100.5, 102.0, 100.0, 101.5),
+        (101.5, 103.0, 101.0, 102.0),
+        (102.0, 104.0, 101.5, 103.5),
+        (104.0, 106.5, 103.5, 106.0),
+        (106.0, 108.0, 105.5, 107.0),
+    ];
+    let mut bars: Vec<Bar> = prices
+        .iter()
+        .enumerate()
+        .map(|(i, &(o, h, l, c))| Bar {
+            datetime: Utc
+                .with_ymd_and_hms(2026, 1, 10, 10 + i as u32, 0, 0)
+                .single()
+                .unwrap(),
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: 100.0,
+            index: 0,
+            is_session_start: false,
+            is_session_end: false,
+            seconds_to_session_end: 0,
+            trading_date: String::new(),
+        })
+        .collect();
+    crate::model::annotate_bars(&mut bars, 3600);
+    let req = crate::engine::BacktestRequest {
+        version_hash: "v1".into(),
+        symbol: "TEST".into(),
+        exchange: None,
+        date_from: bars[0].datetime,
+        date_to: bars[5].datetime,
+        initial_capital: 100_000.0,
+        position_size_pct: 10.0,
+        commission_pct: 0.0,
+        slippage_pct: 0.0,
+        params: Map::new(),
+        indicator_params: Map::new(),
+    };
+    let resolver = ArtifactResolver::new(None, None, HashMap::new());
+    let mut program = Program::build_strategy(
+        resolver,
+        "1h",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 3600, |_, _, _| Ok(()))
+            .unwrap();
+    assert_eq!(
+        outcome.trade_count, 1,
+        "stop order must persist until bar 4 breaks 105"
+    );
+    assert_eq!(outcome.trades[0].entry_time, bars[4].datetime);
+    assert!((outcome.trades[0].entry_price - 105.0).abs() < 1e-6);
+}
+
+#[test]
+fn backtest_pre_window_warms_up_stateful_pattern_without_early_trades() {
+    // Strategy requires 20 bars accumulated inside `on_bar` before it can enter.
+    let strategy = r#"
+local M = {}
+function M.init(ctx)
+  return { seen = 0 }
+end
+function M.on_bar(state, bar, ctx)
+  state.seen = state.seen + 1
+  if state.seen >= 20 and ctx:position() == nil and bar.seconds_to_session_end > 3600 then
+    ctx:enter_market({ side = "long", reason = "WARM_STATE" })
+  end
+end
+return M
+"#;
+    // 25 hourly bars: first 20 before date_from, last 5 inside window on one day.
+    let mut bars = Vec::new();
+    for i in 0..25 {
+        let day = 10 + (i / 10) as u32;
+        let hour = 8 + (i % 10) as u32;
+        bars.push(Bar {
+            datetime: Utc
+                .with_ymd_and_hms(2026, 1, day, hour, 0, 0)
+                .single()
+                .unwrap(),
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 50.0,
+            index: 0,
+            is_session_start: false,
+            is_session_end: false,
+            seconds_to_session_end: 0,
+            trading_date: String::new(),
+        });
+    }
+    crate::model::annotate_bars(&mut bars, 3600);
+    let req = crate::engine::BacktestRequest {
+        version_hash: "v1".into(),
+        symbol: "TEST".into(),
+        exchange: None,
+        date_from: bars[20].datetime,
+        date_to: bars[24].datetime,
+        initial_capital: 100_000.0,
+        position_size_pct: 10.0,
+        commission_pct: 0.0,
+        slippage_pct: 0.0,
+        params: Map::new(),
+        indicator_params: Map::new(),
+    };
+    let resolver = ArtifactResolver::new(None, None, HashMap::new());
+    let mut program = Program::build_strategy(
+        resolver,
+        "1h",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 3600, |_, _, _| Ok(()))
+            .unwrap();
+    assert_eq!(
+        outcome.trade_count, 1,
+        "pre-window replay should warm up state before date_from"
+    );
+    assert!(
+        outcome.trades[0].entry_time >= req.date_from,
+        "no trades may open before date_from"
+    );
+}
+
+#[test]
+fn warmup_calendar_lookback_scales_for_non_24_7_markets() {
+    let h1 = crate::db::warmup_calendar_lookback(60, 3600);
+    assert!(
+        h1.num_days() >= 14,
+        "60 H1 bars need at least 2 weeks of calendar lookback for equities/MOEX, got {}d",
+        h1.num_days()
+    );
+    let d1 = crate::db::warmup_calendar_lookback(60, 86400);
+    assert!(d1.num_days() >= 110, "60 D1 bars need >= 110 calendar days");
 }

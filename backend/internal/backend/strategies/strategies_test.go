@@ -3,7 +3,7 @@ package strategies
 import "testing"
 
 func TestExtractDraftFromReport(t *testing.T) {
-	report := "Готово.\n```json\n{\"name\":\"Breakout\",\"source\":\"local M={}\\nreturn M\\n\",\"timeframes\":[\"H1\"]}\n```"
+	report := "Готово.\n```json\n{\"name\":\"Breakout\",\"source\":\"local M={}\\nreturn M\\n\"}\n```"
 	raw, err := extractDraft(report)
 	if err != nil {
 		t.Fatalf("extractDraft: %v", err)

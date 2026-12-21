@@ -70,7 +70,6 @@ type InstrumentInput struct {
 type StartInput struct {
 	VersionHash     string            `json:"version_hash"`
 	Instruments     []InstrumentInput `json:"instruments"`
-	Timeframe       string            `json:"timeframe"`
 	DateFrom        string            `json:"date_from"`
 	DateTo          string            `json:"date_to"`
 	InitialCapital  float64           `json:"initial_capital"`
@@ -98,7 +97,6 @@ type runSummary struct {
 	VersionHash  string         `json:"version_hash"`
 	Symbol       string         `json:"symbol"`
 	Exchange     *string        `json:"exchange"`
-	Timeframe    string         `json:"timeframe"`
 	DateFrom     web.Timestamp  `json:"date_from"`
 	DateTo       web.Timestamp  `json:"date_to"`
 	Status       string         `json:"status"`
@@ -124,7 +122,7 @@ type runDetail struct {
 
 const runSelect = `
 SELECT r.id, r.batch_id, r.batch_ordinal, r.strategy_id, r.strategy_name,
-       r.version_hash, s.symbol, s.exchange_code, r.timeframe, r.date_from, r.date_to,
+       r.version_hash, s.symbol, s.exchange_code, r.date_from, r.date_to,
        r.status, r.net_profit_pct, r.trade_count, r.created_at, r.started_at, r.finished_at
 FROM backtestthis.backtest_runs r
 JOIN backtestthis.symbols s ON s.id = r.symbol_id`
@@ -135,7 +133,7 @@ func scanSummary(row pgx.Row) (runSummary, error) {
 	var dateFrom, dateTo, createdAt time.Time
 	err := row.Scan(
 		&out.RunID, &out.BatchID, &out.BatchOrdinal, &out.StrategyID, &out.StrategyName,
-		&out.VersionHash, &out.Symbol, &out.Exchange, &out.Timeframe, &dateFrom, &dateTo,
+		&out.VersionHash, &out.Symbol, &out.Exchange, &dateFrom, &dateTo,
 		&out.Status, &out.NetProfitPct, &out.TradeCount, &createdAt, &started, &finished,
 	)
 	if err != nil {
@@ -153,14 +151,6 @@ func scanSummary(row pgx.Row) (runSummary, error) {
 		out.FinishedAt = &v
 	}
 	return out, nil
-}
-
-func allowedTimeframes(tf string) bool {
-	switch strings.ToUpper(strings.TrimSpace(tf)) {
-	case "M1", "M5", "M15", "M30", "H1", "H2", "H4", "D1", "1MIN", "3MIN", "5MIN", "15MIN", "30MIN", "1H", "2H", "4H", "1D":
-		return true
-	}
-	return false
 }
 
 func parseBound(raw string, endOfDay bool) (time.Time, error) {
@@ -197,9 +187,6 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 	}
 	if len(in.Instruments) > 200 {
 		return startResponse{}, &ValidationError{"Слишком много инструментов за один запуск"}
-	}
-	if !allowedTimeframes(in.Timeframe) {
-		return startResponse{}, &ValidationError{"Неизвестный таймфрейм: " + in.Timeframe}
 	}
 	dateFrom, err := parseBound(in.DateFrom, false)
 	if err != nil {
@@ -288,12 +275,12 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 		err = tx.QueryRow(ctx, `
 			INSERT INTO backtestthis.backtest_runs
 				(batch_id, batch_ordinal, user_id, strategy_id, strategy_name, version_hash, symbol_id,
-				 timeframe, date_from, date_to, initial_capital, position_size_pct, commission_pct,
+				 date_from, date_to, initial_capital, position_size_pct, commission_pct,
 				 slippage_pct, params_snapshot, status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending')
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'pending')
 			RETURNING id`,
 			batchID, i, userID, strategyID, strategyName, in.VersionHash, item.symbolID,
-			in.Timeframe, dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, in.CommissionPct,
+			dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, in.CommissionPct,
 			in.SlippagePct, json.RawMessage(paramsSnapshot),
 		).Scan(&runID)
 		if err != nil {
@@ -415,7 +402,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 	var snapshot json.RawMessage
 	err = s.pool.QueryRow(ctx, `
 		SELECT r.id, r.batch_id, r.batch_ordinal, r.strategy_id, r.strategy_name,
-		       r.version_hash, s.symbol, s.exchange_code, r.timeframe, r.date_from, r.date_to,
+		       r.version_hash, s.symbol, s.exchange_code, r.date_from, r.date_to,
 		       r.status, r.net_profit_pct, r.trade_count, r.created_at, r.started_at, r.finished_at,
 		       r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
 		       r.params_snapshot, r.progress_completed, r.progress_total, r.stage, r.error
@@ -423,7 +410,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 		JOIN backtestthis.symbols s ON s.id = r.symbol_id
 		WHERE r.id = $1 AND r.user_id = $2`, runID, userID).Scan(
 		&out.RunID, &out.BatchID, &out.BatchOrdinal, &out.StrategyID, &out.StrategyName,
-		&out.VersionHash, &out.Symbol, &out.Exchange, &out.Timeframe, &dateFrom, &dateTo,
+		&out.VersionHash, &out.Symbol, &out.Exchange, &dateFrom, &dateTo,
 		&out.Status, &out.NetProfitPct, &out.TradeCount, &createdAt, &started, &finished,
 		&out.InitialCapital, &out.PositionSizePct, &out.CommissionPct, &out.SlippagePct,
 		&snapshot, &out.ProgressCompleted, &out.ProgressTotal, &out.Stage, &out.Error,

@@ -1,8 +1,11 @@
 use crate::artifacts::ArtifactResolver;
-use crate::db::{append_live_redis_bars, load_quotes};
+use crate::db::{
+    append_live_redis_bars, load_live_open, load_quotes, load_quotes_with_warmup,
+    warmup_calendar_lookback,
+};
 use crate::lua_engine::{defaults_from_schema, Program, RootSpec};
 use crate::model::{
-    aggregate_bars, annotate_bars, bucket_ts, is_daily_timeframe, timeframe_step_secs, Bar,
+    aggregate_bars, annotate_bars, annotate_live_tail, bucket_ts, timeframe_step_secs, Bar,
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use redis::AsyncCommands;
@@ -16,13 +19,23 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
+/// Minimum pre-window / live-replay trading bars fed into stateful strategies
+/// (such as multi-swing wave patterns with 60-bar trend lookback + 4 swings +
+/// up to 150-bar wait) so strategy-internal state is warmed up before live
+/// evaluation or `date_from`.
+pub const STATEFUL_REPLAY_BARS: usize = 350;
+
+/// Every strategy runs on one-minute bars; higher-timeframe indicators
+/// aggregate from them via `ctx.indicator(..., { timeframe = ... })`.
+pub const STRATEGY_BASE_TIMEFRAME: &str = "1min";
+pub const STRATEGY_BASE_STEP_SECS: i64 = 60;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BacktestRequest {
     pub version_hash: String,
     pub symbol: String,
     #[serde(default)]
     pub exchange: Option<String>,
-    pub timeframe: String,
     pub date_from: DateTime<Utc>,
     pub date_to: DateTime<Utc>,
     pub initial_capital: f64,
@@ -404,53 +417,93 @@ fn check_cancel(handle: &Handle, redis_url: &str, run_id: Option<Uuid>) -> bool 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn execute_backtest_blocking(
-    handle: &Handle,
-    pool: &PgPool,
-    redis_url: &str,
-    run_id: Option<Uuid>,
-    resolver: ArtifactResolver,
-    req: &BacktestRequest,
-    source: &str,
-    cancel: Arc<AtomicBool>,
-) -> Result<BacktestOutcome, String> {
-    let deadline = crate::lua_engine::Deadline::new(50, 60_000);
-    let program_deadline = deadline.clone();
-    let _ = program_deadline;
-    let mut program = Program::build_strategy(
-        resolver,
-        &req.timeframe,
-        source,
-        req.params.clone(),
-        req.indicator_params.clone(),
-        0,
-        50,
-        60_000,
-    )?;
-    let warmup = program.warmup_bars;
-    let step = timeframe_step_secs(&req.timeframe)?;
-    let (symbol_id, _exchange) = handle.block_on(crate::db::resolve_symbol(
-        pool,
-        &req.symbol,
-        req.exchange.as_deref(),
-    ))?;
-    let from = req.date_from - Duration::seconds((warmup as i64 + 2) * step);
-    let to = req.date_to + Duration::seconds(step);
-    let bars = handle.block_on(load_quotes(pool, symbol_id, &req.timeframe, from, to))?;
-    if bars.is_empty() {
-        return Err(format!("нет котировок {} {}", req.symbol, req.timeframe));
+fn try_fill_entry(action: &Value, bar: &Bar) -> Option<(f64, &'static str)> {
+    let side = sval(action, "side", "long");
+    let order_type = sval(action, "order_type", "market");
+    let trigger = fnum(action, "price");
+    match order_type.as_str() {
+        "market" => Some((trigger.unwrap_or(bar.open), "entry_market")),
+        "stop" => {
+            let t = trigger?;
+            if side == "long" && bar.high >= t {
+                Some((bar.open.max(t), "entry_break"))
+            } else if side == "short" && bar.low <= t {
+                Some((bar.open.min(t), "entry_break"))
+            } else {
+                None
+            }
+        }
+        "limit" => {
+            let t = trigger?;
+            if side == "long" && bar.low <= t {
+                Some((bar.open.min(t), "entry_touch"))
+            } else if side == "short" && bar.high >= t {
+                Some((bar.open.max(t), "entry_touch"))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    program.prepare_htf(&bars);
+}
+
+fn route_on_bar_actions(
+    out: Vec<Value>,
+    immediate_actions: &mut Vec<Value>,
+    working_orders: &mut Vec<Value>,
+) {
+    let mut next_working: Vec<Value> = Vec::new();
+    let mut replace_working = false;
+    for action in out {
+        let kind = sval(&action, "action", "");
+        match kind.as_str() {
+            "cancel_orders" => {
+                replace_working = true;
+                next_working.clear();
+            }
+            "enter" => {
+                let order_type = sval(&action, "order_type", "market");
+                if order_type == "stop" || order_type == "limit" {
+                    replace_working = true;
+                    next_working.push(action);
+                } else {
+                    replace_working = true;
+                    next_working.clear();
+                    immediate_actions.push(action);
+                }
+            }
+            _ => {
+                immediate_actions.push(action);
+            }
+        }
+    }
+    if replace_working {
+        *working_orders = next_working;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_bars(
+    program: &mut Program,
+    bars: &[Bar],
+    req: &BacktestRequest,
+    step: i64,
+    mut on_progress: impl FnMut(usize, usize, &str) -> Result<(), String>,
+) -> Result<BacktestOutcome, String> {
+    if bars.is_empty() {
+        return Err(format!("нет котировок {}", req.symbol));
+    }
+    let warmup = program.warmup_bars;
+    program.prepare_htf(bars);
 
     let total_bars = bars.len().max(1);
     let sample_stride = (total_bars / 1500).max(1);
-    let mut progress_conn = None;
-    publish_progress(handle, &mut progress_conn, run_id, 0, total_bars, "running");
+    on_progress(0, total_bars, "running")?;
 
     let mut cash = req.initial_capital;
     let mut position: Option<OpenPosition> = None;
-    let mut pending_actions: Vec<Value> = Vec::new();
+    let mut immediate_actions: Vec<Value> = Vec::new();
+    let mut working_orders: Vec<Value> = Vec::new();
     let mut trades: Vec<TradeRow> = Vec::new();
     let mut events: Vec<EventRow> = Vec::new();
     let mut trade_ordinal = 0i32;
@@ -479,27 +532,17 @@ pub fn execute_backtest_blocking(
 
     for (idx, bar) in bars.iter().enumerate() {
         if idx % 500 == 0 {
-            if cancel.load(Ordering::SeqCst) || check_cancel(handle, redis_url, run_id) {
-                return Err("cancelled".to_string());
-            }
-            publish_progress(
-                handle,
-                &mut progress_conn,
-                run_id,
-                idx,
-                total_bars,
-                "running",
-            );
+            on_progress(idx, total_bars, "running")?;
         }
         let in_window = bar.datetime >= req.date_from && bar.datetime <= req.date_to;
 
-        // 1. Execute pending orders from previous bar on this bar.
-        let actions = std::mem::take(&mut pending_actions);
+        // 1. Execute pending immediate actions and check working stop/limit orders.
+        let actions = std::mem::take(&mut immediate_actions);
         for action in actions {
             let kind = sval(&action, "action", "");
             match kind.as_str() {
                 "cancel_orders" => {
-                    pending_actions.clear();
+                    working_orders.clear();
                 }
                 "move_sl_be" => {
                     if let Some(pos) = position.as_mut() {
@@ -540,41 +583,8 @@ pub fn execute_backtest_blocking(
                 }
                 "enter" => {
                     if position.is_none() {
-                        let side = sval(&action, "side", "long");
-                        let order_type = sval(&action, "order_type", "market");
-                        let trigger = fnum(&action, "price");
-                        let mut fill: Option<f64> = None;
-                        let mut fill_kind = "entry_trace";
-                        match order_type.as_str() {
-                            "market" => {
-                                fill = Some(trigger.unwrap_or(bar.open));
-                                fill_kind = "entry_market";
-                            }
-                            "stop" => {
-                                if let Some(t) = trigger {
-                                    if side == "long" && bar.high >= t {
-                                        fill = Some(bar.open.max(t));
-                                        fill_kind = "entry_break";
-                                    } else if side == "short" && bar.low <= t {
-                                        fill = Some(bar.open.min(t));
-                                        fill_kind = "entry_break";
-                                    }
-                                }
-                            }
-                            "limit" => {
-                                if let Some(t) = trigger {
-                                    if side == "long" && bar.low <= t {
-                                        fill = Some(bar.open.min(t));
-                                        fill_kind = "entry_touch";
-                                    } else if side == "short" && bar.high >= t {
-                                        fill = Some(bar.open.max(t));
-                                        fill_kind = "entry_touch";
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if let Some(price) = fill {
+                        if let Some((price, fill_kind)) = try_fill_entry(&action, bar) {
+                            let side = sval(&action, "side", "long");
                             trade_ordinal += 1;
                             let equity_now = equity_at(&position, bar.close, cash);
                             let pos = open_position(
@@ -595,6 +605,7 @@ pub fn execute_backtest_blocking(
                             );
                             if pos.qty > 0.0 {
                                 position = Some(pos);
+                                working_orders.clear();
                             } else {
                                 trade_ordinal -= 1;
                             }
@@ -603,6 +614,45 @@ pub fn execute_backtest_blocking(
                 }
                 _ => {}
             }
+        }
+
+        if position.is_none() && !working_orders.is_empty() {
+            let mut filled = false;
+            for order in &working_orders {
+                if let Some((price, fill_kind)) = try_fill_entry(order, bar) {
+                    let side = sval(order, "side", "long");
+                    trade_ordinal += 1;
+                    let equity_now = equity_at(&position, bar.close, cash);
+                    let pos = open_position(
+                        &side,
+                        price,
+                        bar.datetime,
+                        &sval(order, "reason", "ENTRY"),
+                        fnum(order, "stop_loss"),
+                        fnum(order, "take_profit"),
+                        equity_now,
+                        req.position_size_pct,
+                        req.commission_pct,
+                        req.slippage_pct,
+                        &mut cash,
+                        trade_ordinal,
+                        &mut events,
+                        fill_kind,
+                    );
+                    if pos.qty > 0.0 {
+                        position = Some(pos);
+                        filled = true;
+                        break;
+                    } else {
+                        trade_ordinal -= 1;
+                    }
+                }
+            }
+            if filled {
+                working_orders.clear();
+            }
+        } else if position.is_some() && !working_orders.is_empty() {
+            working_orders.clear();
         }
 
         // 2. Stops and take-profits on this bar.
@@ -631,24 +681,33 @@ pub fn execute_backtest_blocking(
         program.deadline.reset_bar();
         program.update_indicators(bar)?;
 
-        // 4. Strategy on_bar for bars in the trading window after warmup.
-        if in_window && idx >= warmup {
-            let pos_json = position.as_ref().map(|p| {
-                serde_json::json!({
-                    "side": p.side,
-                    "qty": p.qty,
-                    "entry_price": p.entry_price,
-                    "stop_loss": p.stop_loss,
-                    "take_profit": p.take_profit,
-                    "bars": p.bars,
-                })
-            });
-            program.deadline.reset_bar();
-            let out = program.call_on_bar(bar, pos_json)?;
-            pending_actions = out;
-            traded_bars += 1;
-            if position.is_some() {
-                exposure_bars += 1;
+        // 4. Strategy on_bar:
+        //    - Pre-window bars (after indicator warmup): replay state silently
+        //      (discarding trade actions) so stateful strategies like Krechetov
+        //      Waves have a warm pattern buffer right at `date_from`.
+        //    - In-window bars (after indicator warmup): route actions normally.
+        if idx >= warmup {
+            if in_window {
+                let pos_json = position.as_ref().map(|p| {
+                    serde_json::json!({
+                        "side": p.side,
+                        "qty": p.qty,
+                        "entry_price": p.entry_price,
+                        "stop_loss": p.stop_loss,
+                        "take_profit": p.take_profit,
+                        "bars": p.bars,
+                    })
+                });
+                program.deadline.reset_bar();
+                let out = program.call_on_bar(bar, pos_json)?;
+                route_on_bar_actions(out, &mut immediate_actions, &mut working_orders);
+                traded_bars += 1;
+                if position.is_some() {
+                    exposure_bars += 1;
+                }
+            } else if bar.datetime < req.date_from {
+                program.deadline.reset_bar();
+                let _ = program.call_on_bar(bar, None)?;
             }
         }
 
@@ -889,14 +948,7 @@ pub fn execute_backtest_blocking(
         })
         .collect();
 
-    publish_progress(
-        handle,
-        &mut progress_conn,
-        run_id,
-        total_bars,
-        total_bars,
-        "done",
-    );
+    on_progress(total_bars, total_bars, "done")?;
 
     Ok(BacktestOutcome {
         kpis,
@@ -912,6 +964,55 @@ pub fn execute_backtest_blocking(
         events,
         warmup_bars: warmup,
         resolved_deps: Value::Object(program.resolved_deps.clone()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_backtest_blocking(
+    handle: &Handle,
+    pool: &PgPool,
+    redis_url: &str,
+    run_id: Option<Uuid>,
+    resolver: ArtifactResolver,
+    req: &BacktestRequest,
+    source: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<BacktestOutcome, String> {
+    let mut program = Program::build_strategy(
+        resolver,
+        STRATEGY_BASE_TIMEFRAME,
+        source,
+        req.params.clone(),
+        req.indicator_params.clone(),
+        0,
+        50,
+        60_000,
+    )?;
+    let warmup = program.warmup_bars;
+    let step = STRATEGY_BASE_STEP_SECS;
+    let (symbol_id, _exchange) = handle.block_on(crate::db::resolve_symbol(
+        pool,
+        &req.symbol,
+        req.exchange.as_deref(),
+    ))?;
+    let pre_bars = warmup.max(STATEFUL_REPLAY_BARS);
+    let bars = handle.block_on(load_quotes_with_warmup(
+        pool,
+        symbol_id,
+        STRATEGY_BASE_TIMEFRAME,
+        req.date_from,
+        req.date_to,
+        pre_bars,
+    ))?;
+    let mut progress_conn = None;
+    run_backtest_bars(&mut program, &bars, req, step, |completed, total, stage| {
+        if stage != "done"
+            && (cancel.load(Ordering::SeqCst) || check_cancel(handle, redis_url, run_id))
+        {
+            return Err("cancelled".to_string());
+        }
+        publish_progress(handle, &mut progress_conn, run_id, completed, total, stage);
+        Ok(())
     })
 }
 
@@ -932,8 +1033,6 @@ pub struct SmokeRequest {
     #[serde(default)]
     pub exchange: Option<String>,
     #[serde(default)]
-    pub timeframe: Option<String>,
-    #[serde(default)]
     pub bars: Option<usize>,
     #[serde(default)]
     pub params: Map<String, Value>,
@@ -949,12 +1048,12 @@ pub fn run_smoke_blocking(
     resolver: ArtifactResolver,
     req: &SmokeRequest,
 ) -> Value {
-    let timeframe = req.timeframe.clone().unwrap_or_else(|| "5min".to_string());
+    let timeframe = STRATEGY_BASE_TIMEFRAME;
     let limit_bars = req.bars.unwrap_or(500).clamp(50, 5000);
     let run = || -> Result<Value, String> {
         let mut program = Program::build_strategy(
             resolver.clone(),
-            &timeframe,
+            timeframe,
             &req.source,
             req.params.clone(),
             req.indicator_params.clone(),
@@ -963,7 +1062,7 @@ pub fn run_smoke_blocking(
             5000,
         )?;
         let warmup = program.warmup_bars;
-        let step = timeframe_step_secs(&timeframe)?;
+        let step = STRATEGY_BASE_STEP_SECS;
         let needed = warmup + limit_bars + 2;
         let symbol = req.symbol.clone().unwrap_or_else(|| "BTCUSDT".to_string());
         let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
@@ -972,11 +1071,11 @@ pub fn run_smoke_blocking(
             req.exchange.as_deref(),
         ))?;
         let date_to = req.date_to.unwrap_or_else(Utc::now);
-        let from = date_to - Duration::seconds((needed as i64 + 5) * step);
+        let from = date_to - warmup_calendar_lookback(needed + 5, step);
         let mut bars = handle.block_on(load_quotes(
             pool,
             symbol_id,
-            &timeframe,
+            timeframe,
             from,
             date_to + Duration::seconds(step),
         ))?;
@@ -984,7 +1083,7 @@ pub fn run_smoke_blocking(
             bars = bars.split_off(bars.len() - needed);
         }
         if bars.is_empty() {
-            return Err(format!("нет котировок для {symbol} {timeframe}"));
+            return Err(format!("нет котировок для {symbol}"));
         }
         annotate_bars(&mut bars, step);
         program.prepare_htf(&bars);
@@ -1038,6 +1137,36 @@ pub fn run_smoke_blocking(
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveTick {
+    pub datetime: DateTime<Utc>,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    #[serde(default)]
+    pub closed: bool,
+}
+
+impl LiveTick {
+    fn to_bar(&self) -> Bar {
+        Bar {
+            datetime: self.datetime,
+            open: self.open,
+            high: self.high,
+            low: self.low,
+            close: self.close,
+            volume: self.volume,
+            index: 0,
+            is_session_start: false,
+            is_session_end: false,
+            seconds_to_session_end: 0,
+            trading_date: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct LiveRequest {
     pub version_hash: String,
@@ -1046,8 +1175,6 @@ pub struct LiveRequest {
     pub symbol: String,
     #[serde(default)]
     pub exchange: Option<String>,
-    #[serde(default)]
-    pub timeframe: Option<String>,
     #[serde(default)]
     pub params: Map<String, Value>,
     #[serde(default)]
@@ -1058,6 +1185,37 @@ pub struct LiveRequest {
     pub bar_time: Option<DateTime<Utc>>,
     #[serde(default)]
     pub now: Option<DateTime<Utc>>,
+    /// The streamer's current tick snapshot. When absent the runtime reads
+    /// `live:open:{symbol}` from Redis.
+    #[serde(default, alias = "bar")]
+    pub tick: Option<LiveTick>,
+}
+
+pub fn run_live_bars(
+    program: &mut Program,
+    bars: &[Bar],
+    position: Option<Value>,
+) -> Result<Vec<Value>, String> {
+    if bars.is_empty() {
+        return Ok(Vec::new());
+    }
+    let warmup = program.warmup_bars;
+    program.prepare_htf(bars);
+    let last_idx = bars.len() - 1;
+    let mut actions = Vec::new();
+    for (idx, bar) in bars.iter().enumerate() {
+        program.deadline.reset_bar();
+        program.update_indicators(bar)?;
+        let is_last = idx == last_idx;
+        if idx >= warmup || is_last {
+            let pos_arg = if is_last { position.clone() } else { None };
+            let out = program.call_on_bar(bar, pos_arg)?;
+            if is_last {
+                actions = out;
+            }
+        }
+    }
+    Ok(actions)
 }
 
 pub fn evaluate_live_blocking(
@@ -1068,71 +1226,75 @@ pub fn evaluate_live_blocking(
     source: &str,
     req: &LiveRequest,
 ) -> Result<Value, String> {
-    let timeframe = req.timeframe.clone().unwrap_or_else(|| "5min".to_string());
-    let step = timeframe_step_secs(&timeframe)?;
+    let step = STRATEGY_BASE_STEP_SECS;
     let mut program = Program::build_strategy(
         resolver,
-        &timeframe,
+        STRATEGY_BASE_TIMEFRAME,
         source,
         req.params.clone(),
         req.indicator_params.clone(),
         0,
         50,
-        5000,
+        15_000,
     )?;
     let warmup = program.warmup_bars;
+    let replay_bars = warmup.saturating_add(STATEFUL_REPLAY_BARS).max(400);
     let now = req.now.unwrap_or_else(Utc::now);
-    let target_start = match req.bar_time {
-        Some(t) => bucket_ts(t.timestamp(), step),
-        None => bucket_ts(now.timestamp(), step) - step,
+    let tick_bar = match req.tick.as_ref() {
+        Some(tick) => Some(tick.to_bar()),
+        None if !redis_url.is_empty() => handle
+            .block_on(load_live_open(redis_url, &req.symbol))
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let target_start = if let Some(tick) = tick_bar.as_ref() {
+        bucket_ts(tick.ts(), step)
+    } else if let Some(bar_time) = req.bar_time {
+        bucket_ts(bar_time.timestamp(), step)
+    } else {
+        bucket_ts(now.timestamp(), step)
     };
     let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
         pool,
         &req.symbol,
         req.exchange.as_deref(),
     ))?;
-    let from = DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now)
-        - Duration::seconds((warmup as i64 + 8) * step);
-    let to =
-        DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now) + Duration::seconds(step);
-    let mut bars = if is_daily_timeframe(&timeframe) {
-        handle.block_on(load_quotes(pool, symbol_id, "1D", from, to))?
-    } else {
-        let mut base = handle.block_on(load_quotes(pool, symbol_id, "1min", from, to))?;
-        if !redis_url.is_empty() {
-            let _ = handle.block_on(async {
-                append_live_redis_bars(redis_url, &req.symbol, &mut base, "1min").await
-            });
-        }
-        if step == 60 {
-            base
-        } else {
-            aggregate_bars(&base, step)
-        }
-    };
+    let target_dt = DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now);
+    let from = target_dt - warmup_calendar_lookback(replay_bars, step);
+    let to = target_dt + Duration::seconds(step);
+    let mut bars = handle.block_on(load_quotes(
+        pool,
+        symbol_id,
+        STRATEGY_BASE_TIMEFRAME,
+        from,
+        to,
+    ))?;
+    if !redis_url.is_empty() {
+        let _ = handle.block_on(async {
+            append_live_redis_bars(redis_url, &req.symbol, &mut bars, STRATEGY_BASE_TIMEFRAME).await
+        });
+    }
     let target_end = target_start + step;
     bars.retain(|b| b.ts() < target_end);
+    let max_keep = replay_bars.saturating_add(32);
+    if bars.len() > max_keep {
+        bars = bars.split_off(bars.len() - max_keep);
+    }
+    if let Some(tick) = tick_bar {
+        let tick_start = bucket_ts(tick.ts(), step);
+        bars.retain(|b| bucket_ts(b.ts(), step) != tick_start);
+        bars.push(tick);
+        bars.sort_by_key(|b| b.datetime);
+    }
     if bars.is_empty() {
-        return Err(format!("нет котировок для {} {}", req.symbol, timeframe));
+        return Err(format!("нет котировок для {}", req.symbol));
     }
     annotate_bars(&mut bars, step);
-    program.prepare_htf(&bars);
-    let last_idx = bars.len() - 1;
-    let mut actions = Vec::new();
-    for (idx, bar) in bars.iter().enumerate() {
-        program.deadline.reset_bar();
-        program.update_indicators(bar)?;
-        let is_last = idx == last_idx;
-        if idx >= warmup || is_last {
-            let pos_arg = if is_last { req.position.clone() } else { None };
-            let out = program.call_on_bar(bar, pos_arg)?;
-            if is_last {
-                actions = out;
-            }
-        }
-    }
+    annotate_live_tail(&mut bars, step);
+    let actions = run_live_bars(&mut program, &bars, req.position.clone())?;
     let last_bar = bars.last().cloned().unwrap_or_else(|| Bar {
-        datetime: DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now),
+        datetime: target_dt,
         open: 0.0,
         high: 0.0,
         low: 0.0,
@@ -1231,7 +1393,7 @@ pub fn compute_series_blocking(
     }
     let mut program = Program::build_indicators(resolver, &req.interval, roots_spec, 50, 5000)?;
     let warmup = program.warmup_bars.max(1);
-    let from = req.date_from - Duration::seconds((warmup as i64 + 2) * step);
+    let from = req.date_from - warmup_calendar_lookback(warmup + 2, step);
     let to = req.date_to + Duration::seconds(step);
     let (symbol_id, exchange) = handle.block_on(crate::db::resolve_symbol(
         pool,

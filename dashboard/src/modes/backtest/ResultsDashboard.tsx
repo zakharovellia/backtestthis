@@ -31,7 +31,6 @@ import { ActionLogPanel } from './ActionLogPanel'
 import { formatBars, formatNumber, formatPercent, formatPrice, formatRatio, formatUtcTime } from './backtestFormat'
 import {
   filterTrades,
-  intervalForTimeframe,
   sortTrades,
   type QuoteWindowNotice,
 } from './backtestResult'
@@ -177,7 +176,7 @@ export function ResultsDashboard({
     const base = {
       symbol: run.symbol,
       exchange: run.exchange || undefined,
-      interval: intervalForTimeframe(run.timeframe),
+      interval: '1min',
       date_from: clampSeriesFrom(quotes[0].datetime, quotes[quotes.length - 1].datetime),
       date_to: quotes[quotes.length - 1].datetime,
     }
@@ -210,7 +209,7 @@ export function ResultsDashboard({
     return () => {
       cancelled = true
     }
-  }, [quotes, definitions, settings.graphIndicators, run.symbol, run.exchange, run.timeframe])
+  }, [quotes, definitions, settings.graphIndicators, run.symbol, run.exchange])
 
   const toggleSort = (key: TradeSortKey) => {
     if (sortKey === key) {
@@ -269,7 +268,7 @@ export function ResultsDashboard({
         </span>
         <div className="bt-results-title">
           <b>
-            {run.strategyName || run.versionHash.slice(0, 12)} · {run.symbol} · {run.timeframe}
+            {run.strategyName || run.versionHash.slice(0, 12)} · {run.symbol}
           </b>
           <small>
             {run.dateFrom} — {run.dateTo} · {t('bt.results.version')}: {run.versionHash.slice(0, 12)} ·{' '}

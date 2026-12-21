@@ -15,14 +15,3 @@ func TestParseBoundDateOnly(t *testing.T) {
 		t.Fatalf("unexpected bounds %v %v", start, end)
 	}
 }
-
-func TestAllowedTimeframes(t *testing.T) {
-	for _, tf := range []string{"M5", "H1", "D1", "5min", "1h"} {
-		if !allowedTimeframes(tf) {
-			t.Fatalf("timeframe %s rejected", tf)
-		}
-	}
-	if allowedTimeframes("BOGUS") {
-		t.Fatal("unknown timeframe accepted")
-	}
-}

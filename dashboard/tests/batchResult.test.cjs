@@ -51,7 +51,6 @@ function entry(symbol, overrides = {}) {
       versionHash: 'a'.repeat(64),
       symbol,
       exchange: overrides.exchange ?? 'MOEX',
-      timeframe: 'H1',
       dateFrom: '2026-01-01',
       dateTo: '2026-03-01',
       status,
@@ -93,7 +92,6 @@ test('batchTrades tags every trade with its run and instrument', () => {
   // Символ подставляется из прогона, если движок его не проставил.
   assert.deepEqual(trades.map((item) => item.symbol), ['SBER', 'SBER', 'GAZP'])
   assert.deepEqual(trades.map((item) => item.exchange), ['MOEX', 'MOEX', 'MOEX'])
-  assert.equal(trades[0].timeframe, 'H1')
   assert.equal(trades[2].runId, 'r2')
 })
 

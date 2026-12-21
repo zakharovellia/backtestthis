@@ -17,7 +17,6 @@ function runDetail(overrides = {}) {
     versionHash: 'a'.repeat(64),
     symbol: 'BTC',
     exchange: 'HYPERLIQUID',
-    timeframe: 'M1',
     dateFrom: '2026-01-01',
     dateTo: '2026-03-01',
     status: 'done',
@@ -217,7 +216,6 @@ test('a 422 from FetchQuotes still renders the finished run', async () => {
     assert.match(text, /Candles unavailable: Слишком большой диапазон/)
     assert.match(text, /The run report is shown in full/)
     assert.deepEqual(view.errors(), [], 'the candle failure was reported as a run error')
-    assert.match(text, /M1/)
     assert.match(text, /12,500/, 'the net profit KPI is missing')
   } finally {
     await view.unmount()

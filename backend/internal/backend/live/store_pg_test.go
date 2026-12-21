@@ -54,7 +54,7 @@ func TestStrategyOwnershipAndReads(t *testing.T) {
 	strategyID := uuid.New()
 	_, err := pool.Exec(ctx,
 		`INSERT INTO strategy_runtime (id, user_id, name, status, instruments)
-		VALUES ($1, $2, 'Breakout', 'running', '[{"symbol":"SBER","timeframe":null}]')`,
+		VALUES ($1, $2, 'Breakout', 'running', '[{"symbol":"SBER"}]')`,
 		strategyID, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestStrategyOwnershipAndReads(t *testing.T) {
 	if len(strategies) != 1 || strategies[0].Name != "Breakout" || strategies[0].Status != "running" {
 		t.Fatalf("strategies %+v", strategies)
 	}
-	if got := strategies[0].Instruments; len(got) != 1 || got[0].Symbol != "SBER" || got[0].Timeframe != nil {
+	if got := strategies[0].Instruments; len(got) != 1 || got[0].Symbol != "SBER" {
 		t.Fatalf("instruments %+v", got)
 	}
 	if _, err := pool.Exec(ctx,
@@ -155,12 +155,12 @@ func TestSetInstrumentsRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := store.SetInstruments(ctx, owner, strategyID, []live.Instrument{
-		{Symbol: "SBER"}, {Symbol: "GAZP", Timeframe: strPtr("1min")},
+		{Symbol: "SBER"}, {Symbol: "GAZP"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := updated.Instruments; len(got) != 2 || got[1].Timeframe == nil || *got[1].Timeframe != "1min" {
+	if got := updated.Instruments; len(got) != 2 || got[1].Symbol != "GAZP" {
 		t.Fatalf("instruments %+v", got)
 	}
 	_, err = store.SetInstruments(ctx, owner, uuid.New(), nil)

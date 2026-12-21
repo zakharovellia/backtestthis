@@ -13,7 +13,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +81,7 @@ type ControlConfig struct {
 	Redis    *redis.Client
 	Runtime  *runtimeclient.Client
 	Catalog  market.Store
+	Hot      market.Hot      // streamer's live snapshots for tick evaluation
 	Accounts ControlAccounts // optional: Risk Gate metrics without a dashboard
 	Telegram TelegramConfig
 	Broker   Broker
@@ -95,6 +95,7 @@ type ControlService struct {
 	redis    *redis.Client
 	runtime  *runtimeclient.Client
 	resolver market.SymbolResolver
+	hot      market.Hot
 	accounts ControlAccounts
 	watches  *RedisLive
 	tg       TelegramConfig
@@ -114,6 +115,7 @@ func NewControl(cfg ControlConfig) *ControlService {
 	}
 	svc := &ControlService{
 		pool: cfg.Pool, redis: cfg.Redis, runtime: cfg.Runtime,
+		hot:      cfg.Hot,
 		accounts: cfg.Accounts,
 		tg:       cfg.Telegram, broker: cfg.Broker,
 		http: &http.Client{Timeout: 15 * time.Second},
@@ -166,7 +168,6 @@ type StartLiveInput struct {
 	Name           string                `json:"name" presence:"optional"`
 	AccountID      *uuid.UUID            `json:"account_id" presence:"optional"`
 	ExecutionMode  string                `json:"execution_mode" presence:"optional"`
-	Timeframe      string                `json:"timeframe" presence:"optional"`
 	Instruments    []LiveInstrumentInput `json:"instruments"`
 	Params         map[string]any        `json:"params" presence:"optional"`
 	ConfirmTTL     *int                  `json:"confirm_ttl_seconds" presence:"optional"`
@@ -183,7 +184,6 @@ type liveCard struct {
 	RequiresManual bool           `json:"requires_manual"`
 	PnlHistory     []any          `json:"pnl_history"`
 	ExecutionMode  string         `json:"execution_mode"`
-	Timeframe      string         `json:"timeframe"`
 	StrategyID     *uuid.UUID     `json:"strategy_id"`
 	VersionHash    *string        `json:"version_hash"`
 	AccountID      *uuid.UUID     `json:"account_id"`
@@ -224,13 +224,6 @@ func (s *ControlService) StartLive(ctx context.Context, actor auth.Actor, in Sta
 	mode, err := normalizeMode(in.ExecutionMode)
 	if err != nil {
 		return liveCard{}, err
-	}
-	tf := strings.TrimSpace(in.Timeframe)
-	if tf == "" {
-		tf = "5min"
-	}
-	if _, err := timeframeSecs(tf); err != nil {
-		return liveCard{}, &ValidationError{err.Error()}
 	}
 	var versionStrategyID *uuid.UUID
 	var strategyName string
@@ -290,8 +283,7 @@ func (s *ControlService) StartLive(ctx context.Context, actor auth.Actor, in Sta
 			}
 			return liveCard{}, &ValidationError{"Символ " + item.Symbol + " не найден в каталоге"}
 		}
-		t := tf
-		instruments = append(instruments, Instrument{Symbol: row.Symbol, Timeframe: &t})
+		instruments = append(instruments, Instrument{Symbol: row.Symbol})
 	}
 	instrumentsJSON, _ := json.Marshal(instruments)
 	params := in.Params
@@ -311,11 +303,11 @@ func (s *ControlService) StartLive(ctx context.Context, actor auth.Actor, in Sta
 	err = s.pool.QueryRow(ctx, `
 		INSERT INTO backtestthis.strategy_runtime
 			(user_id, name, status, paused, requires_manual, instruments, strategy_id, version_hash,
-			 account_id, execution_mode, timeframe, params, confirm_ttl_seconds, max_slippage_pct, heartbeat_at)
-		VALUES ($1, $2, 'running', false, false, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+			 account_id, execution_mode, params, confirm_ttl_seconds, max_slippage_pct, heartbeat_at)
+		VALUES ($1, $2, 'running', false, false, $3, $4, $5, $6, $7, $8, $9, $10, now())
 		RETURNING id`,
 		user.ID, name, instrumentsJSON, strategyID, in.VersionHash, in.AccountID,
-		mode, tf, paramsJSON, ttl, slippage).Scan(&id)
+		mode, paramsJSON, ttl, slippage).Scan(&id)
 	if err != nil {
 		return liveCard{}, err
 	}
@@ -335,10 +327,10 @@ func (s *ControlService) card(ctx context.Context, id uuid.UUID) (liveCard, erro
 	var hb *time.Time
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, name, instruments, status, heartbeat_at, error, requires_manual,
-		       execution_mode, timeframe, strategy_id, version_hash, account_id
+		       execution_mode, strategy_id, version_hash, account_id
 		FROM backtestthis.strategy_runtime WHERE id = $1`, id).Scan(
 		&c.ID, &c.Name, &instrumentsRaw, &c.Status, &hb, &c.Error, &c.RequiresManual,
-		&c.ExecutionMode, &c.Timeframe, &c.StrategyID, &c.VersionHash, &c.AccountID)
+		&c.ExecutionMode, &c.StrategyID, &c.VersionHash, &c.AccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return liveCard{}, ErrNotFound
 	}
@@ -979,30 +971,6 @@ func abs(v float64) float64 {
 	return v
 }
 
-func timeframeSecs(tf string) (int64, error) {
-	switch strings.ToUpper(strings.TrimSpace(tf)) {
-	case "M1", "1MIN", "1M":
-		return 60, nil
-	case "M3", "3MIN", "3M":
-		return 180, nil
-	case "M5", "5MIN", "5M":
-		return 300, nil
-	case "M15", "15MIN", "15M":
-		return 900, nil
-	case "M30", "30MIN", "30M":
-		return 1800, nil
-	case "H1", "1H", "60MIN":
-		return 3600, nil
-	case "H2", "2H":
-		return 7200, nil
-	case "H4", "4H":
-		return 14400, nil
-	case "D1", "1D", "D":
-		return 86400, nil
-	}
-	return 0, fmt.Errorf("неизвестный таймфрейм %s", tf)
-}
-
 // Tick expires stale confirmations, keeps the streamer feeding the symbols of
 // the active strategies, and evaluates every running strategy. One failing
 // runtime never stops the rest: the errors are collected and answered
@@ -1012,7 +980,7 @@ func (s *ControlService) Tick(ctx context.Context) error {
 	s.keepWatch(ctx)
 	rows, err := s.pool.Query(ctx, `
 		SELECT sr.id, sr.user_id, sr.name, sr.version_hash, sr.account_id, sr.execution_mode,
-		       sr.timeframe, sr.params, sr.instruments, sr.last_bar_at,
+		       sr.params, sr.instruments, sr.last_bar_at,
 		       sr.confirm_ttl_seconds, sr.max_slippage_pct, u.telegram_chat_id
 		FROM backtestthis.strategy_runtime sr
 		JOIN backtestthis.users u ON u.id = sr.user_id
@@ -1029,7 +997,6 @@ func (s *ControlService) Tick(ctx context.Context) error {
 		versionHash    string
 		accountID      *uuid.UUID
 		mode           string
-		timeframe      string
 		params         json.RawMessage
 		instruments    json.RawMessage
 		lastBar        json.RawMessage
@@ -1041,7 +1008,7 @@ func (s *ControlService) Tick(ctx context.Context) error {
 	for rows.Next() {
 		var r runtimeRow
 		if err := rows.Scan(&r.id, &r.userID, &r.name, &r.versionHash, &r.accountID, &r.mode,
-			&r.timeframe, &r.params, &r.instruments, &r.lastBar, &r.confirmTTL, &r.maxSlippage,
+			&r.params, &r.instruments, &r.lastBar, &r.confirmTTL, &r.maxSlippage,
 			&r.telegramChatID); err != nil {
 			return err
 		}
@@ -1053,7 +1020,7 @@ func (s *ControlService) Tick(ctx context.Context) error {
 	var errs []error
 	for _, r := range list {
 		if err := s.tickRuntime(ctx, r.id, r.userID, r.name, r.versionHash, r.accountID, r.mode,
-			r.timeframe, r.params, r.instruments, r.lastBar, r.confirmTTL, r.telegramChatID); err != nil {
+			r.params, r.instruments, r.lastBar, r.confirmTTL, r.telegramChatID); err != nil {
 			slog.Warn("live runtime tick failed", "runtime_id", r.id, "error", err)
 			errs = append(errs, fmt.Errorf("runtime %s: %w", r.id, err))
 		}
@@ -1111,51 +1078,127 @@ func (s *ControlService) activeSymbols(ctx context.Context) ([]string, error) {
 	return symbols, rows.Err()
 }
 
+func splitLiveParams(raw json.RawMessage) (map[string]any, map[string]any) {
+	parsed := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &parsed)
+	}
+	strat, hasStrat := parsed["strategy"].(map[string]any)
+	inds, hasInds := parsed["indicators"].(map[string]any)
+	if hasStrat || hasInds {
+		if strat == nil {
+			strat = map[string]any{}
+		}
+		if inds == nil {
+			inds = map[string]any{}
+		}
+		return strat, inds
+	}
+	return parsed, map[string]any{}
+}
+
+// liveTickCursor remembers which streamer snapshot the coordinator already
+// evaluated for one symbol. last_bar_at stores this object per symbol; a
+// legacy numeric value (the last closed minute) is still read.
+type liveTickCursor struct {
+	Fingerprint string `json:"fingerprint,omitempty"`
+	UpdatedAt   int64  `json:"updated_at,omitempty"`
+	BarTime     int64  `json:"bar_time,omitempty"`
+	Closed      bool   `json:"closed,omitempty"`
+}
+
+// liveSnapshotMaxAge is the window in which a streamer snapshot still counts
+// as a live tick. A closed snapshot older than this is history replayed on
+// startup, not a tick a strategy should trade.
+const liveSnapshotMaxAge = 2 * time.Minute
+
+func snapshotFingerprint(snap market.OpenSnapshot) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d|%t|%s|%.10f|%.10f|%.10f|%.10f|%.10f",
+		snap.Bar.Datetime.UTC().Unix(), snap.Closed,
+		snap.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		snap.Bar.Open, snap.Bar.High, snap.Bar.Low, snap.Bar.Close, snap.Bar.Volume)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func parseTickCursors(raw json.RawMessage) map[string]liveTickCursor {
+	out := map[string]liveTickCursor{}
+	if len(raw) == 0 {
+		return out
+	}
+	var entries map[string]json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return out
+	}
+	for symbol, value := range entries {
+		var cursor liveTickCursor
+		if json.Unmarshal(value, &cursor) == nil {
+			out[symbol] = cursor
+			continue
+		}
+		var unix int64
+		if json.Unmarshal(value, &unix) == nil {
+			out[symbol] = liveTickCursor{BarTime: unix}
+		}
+	}
+	return out
+}
+
+func cursorForSnapshot(snap market.OpenSnapshot, fingerprint string) liveTickCursor {
+	barTime := snap.Bar.Datetime.UTC().Unix()
+	updatedAt := snap.UpdatedAt.UTC().Unix()
+	if updatedAt == 0 {
+		updatedAt = barTime
+	}
+	return liveTickCursor{
+		Fingerprint: fingerprint,
+		UpdatedAt:   updatedAt,
+		BarTime:     barTime,
+		Closed:      snap.Closed,
+	}
+}
+
+func snapshotIsFresh(snap market.OpenSnapshot, now time.Time) bool {
+	if snap.UpdatedAt.IsZero() {
+		return true
+	}
+	age := now.Sub(snap.UpdatedAt)
+	return age >= -time.Minute && age <= liveSnapshotMaxAge
+}
+
 func (s *ControlService) tickRuntime(
 	ctx context.Context, runtimeID, userID uuid.UUID, name, versionHash string,
-	accountID *uuid.UUID, mode, defaultTF string, params, instrumentsRaw, lastBarRaw json.RawMessage,
+	accountID *uuid.UUID, mode string, params, instrumentsRaw, lastBarRaw json.RawMessage,
 	confirmTTL int, telegramChatID *int64,
 ) error {
 	var instruments []Instrument
 	if err := json.Unmarshal(instrumentsRaw, &instruments); err != nil || len(instruments) == 0 {
 		return nil
 	}
-	paramsMap := map[string]any{}
-	if len(params) > 0 {
-		_ = json.Unmarshal(params, &paramsMap)
-	}
-	cursors := map[string]int64{}
-	if len(lastBarRaw) > 0 {
-		var raw map[string]any
-		if json.Unmarshal(lastBarRaw, &raw) == nil {
-			for k, v := range raw {
-				switch n := v.(type) {
-				case float64:
-					cursors[k] = int64(n)
-				case string:
-					if parsed, err := strconv.ParseInt(n, 10, 64); err == nil {
-						cursors[k] = parsed
-					}
-				}
-			}
-		}
-	}
+	paramsMap, indicatorParamsMap := splitLiveParams(params)
+	cursors := parseTickCursors(lastBarRaw)
 	now := s.now().UTC()
 	changed := false
 	var errs []error
 	for _, inst := range instruments {
-		tf := defaultTF
-		if inst.Timeframe != nil && strings.TrimSpace(*inst.Timeframe) != "" {
-			tf = *inst.Timeframe
-		}
-		step, err := timeframeSecs(tf)
-		if err != nil || step <= 0 {
+		if s.hot == nil {
 			continue
 		}
-		nowUnix := now.Unix()
-		bucket := nowUnix - nowUnix%step
-		lastClosed := bucket - step
-		if lastClosed <= 0 || cursors[inst.Symbol] >= lastClosed {
+		snapshot, ok, err := s.hot.OpenSnapshot(ctx, inst.Symbol)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
+			continue
+		}
+		if !ok || snapshot.Bar.Datetime.IsZero() {
+			continue
+		}
+		fingerprint := snapshotFingerprint(snapshot)
+		if cursors[inst.Symbol].Fingerprint == fingerprint {
+			continue
+		}
+		if !snapshotIsFresh(snapshot, now) {
+			cursors[inst.Symbol] = cursorForSnapshot(snapshot, fingerprint)
+			changed = true
 			continue
 		}
 		var position any
@@ -1174,16 +1217,32 @@ func (s *ControlService) tickRuntime(
 				"stop_loss": sl, "take_profit": tp,
 			}
 		}
-		barTime := time.Unix(lastClosed, 0).UTC().Format(time.RFC3339)
-		raw, err := s.runtime.LiveOnBar(ctx, map[string]any{
+		barTime := snapshot.Bar.Datetime.UTC().Format(time.RFC3339)
+		// The signal key stays keyed to the bar minute, not to every tick:
+		// a strategy that keeps emitting the same entry on each tick of the
+		// forming minute creates one pending signal, not one per second.
+		signalUnix := snapshot.Bar.Datetime.UTC().Unix()
+		payload := map[string]any{
 			"version_hash": versionHash,
 			"symbol":       inst.Symbol,
-			"timeframe":    tf,
 			"params":       paramsMap,
 			"position":     position,
 			"bar_time":     barTime,
 			"now":          now.Format(time.RFC3339),
-		})
+			"tick": map[string]any{
+				"datetime": barTime,
+				"open":     snapshot.Bar.Open,
+				"high":     snapshot.Bar.High,
+				"low":      snapshot.Bar.Low,
+				"close":    snapshot.Bar.Close,
+				"volume":   snapshot.Bar.Volume,
+				"closed":   snapshot.Closed,
+			},
+		}
+		if len(indicatorParamsMap) > 0 {
+			payload["indicator_params"] = indicatorParamsMap
+		}
+		raw, err := s.runtime.LiveOnBar(ctx, payload)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
 			continue
@@ -1199,24 +1258,22 @@ func (s *ControlService) tickRuntime(
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
 			continue
 		}
-		// The runtime answers with the last bar it has, not with the bar the
-		// wall clock expects: while the exchange is closed that bar stays the
-		// same for hours. Its own timestamp decides whether there is anything
-		// new, so a stale bar neither re-fires the same actions under a
-		// fabricated bar time nor moves the cursor past bars nobody traded.
+		// The runtime answers with the last bar of its replay. A bar older
+		// than the live tick means the tick never reached the strategy; do
+		// not fire actions under a stale bar and let the next tick retry.
 		barUnix, err := barTimeUnix(resp.Bar.Datetime)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
 			continue
 		}
-		if barUnix <= cursors[inst.Symbol] {
+		if barUnix < snapshot.Bar.Datetime.UTC().Unix() {
 			continue
 		}
 		for i, actionRaw := range resp.Actions {
-			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, barUnix, i, actionRaw, resp.Bar.Close,
+			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, signalUnix, i, actionRaw, resp.Bar.Close,
 				position, confirmTTL, telegramChatID)
 		}
-		cursors[inst.Symbol] = barUnix
+		cursors[inst.Symbol] = cursorForSnapshot(snapshot, fingerprint)
 		changed = true
 	}
 	if changed {

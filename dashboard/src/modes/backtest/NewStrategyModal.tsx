@@ -149,7 +149,6 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         prompt: trimmed,
         strategyId: undefined,
         symbol: undefined,
-        timeframe: undefined,
       })
       if (pollRef.current !== token) return
       if (!result) {
@@ -204,7 +203,6 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         isPublic: share,
         initialVersion: {
           source: draft.source ?? '',
-          timeframes: draft.timeframes,
           strategyParamsSchema: draft.strategySchema,
           indicators: draft.indicators.map((indicator) => ({
             alias: indicator.alias,
@@ -361,10 +359,6 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
             <div className="bt-modal-body ns-done">
               <b>{draft.name || t('ns.title' as TranslationKey)}</b>
               <small>{draft.description || t('ns.doneSub' as TranslationKey)}</small>
-              <div className="sd-kv">
-                <dt>{t('ns.draftTimeframes' as TranslationKey)}</dt>
-                <dd>{draft.timeframes.length ? draft.timeframes.join(', ') : t('sd.none' as TranslationKey)}</dd>
-              </div>
               <section className="sd-sec">
                 <h4>{t('ns.draftParams' as TranslationKey)}</h4>
                 {draft.strategySchema.length ? (

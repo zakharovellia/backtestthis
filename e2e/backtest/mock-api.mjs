@@ -154,15 +154,14 @@ export function createMockState() {
 
   const versionHash = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
   const versions = [
-    { version_hash: versionHash, strategy_id: 's1', created_at: '2026-12-01T10:00:00Z', timeframes: ['H1', 'D1'], is_active: true },
-    { version_hash: 'a1b2c3d4e5f60718293a4b5c6d7e8f00', strategy_id: 's1', created_at: '2026-11-15T10:00:00Z', timeframes: ['H1'], is_active: false },
+    { version_hash: versionHash, strategy_id: 's1', created_at: '2026-12-01T10:00:00Z', is_active: true },
+    { version_hash: 'a1b2c3d4e5f60718293a4b5c6d7e8f00', strategy_id: 's1', created_at: '2026-11-15T10:00:00Z', is_active: false },
   ]
   const detail = {
     version_hash: versionHash,
     strategy_id: 's1',
     source: '-- Channel breakout strategy\nlocal lookback = 20\nfunction onBar(bars, params)\n  return nil\nend',
     language: 'luau',
-    timeframes: ['H1', 'D1'],
     warmup_bars: 200,
     params_schema: {
       strategy: [
@@ -212,7 +211,6 @@ export function createMockState() {
       version_hash: versionHash,
       symbol: 'SBER',
       exchange: 'MISX',
-      timeframe: 'H1',
       date_from: '2026-06-21',
       date_to: '2026-12-21',
       status: 'done',
@@ -260,7 +258,6 @@ export function createMockState() {
   function buildQuotes(run) {
     const start = Date.parse(`${run.date_from}T00:00:00Z`)
     const end = Date.parse(`${run.date_to}T23:59:59Z`)
-    const step = run.timeframe === 'H1' ? HOUR * 4 : DAY
     const count = 260
     const dt = (end - start) / count
     const points = []
@@ -602,7 +599,6 @@ export async function installMockApi(page, state = createMockState()) {
             batch_ordinal: batchId ? index : null,
             symbol: instrument.symbol,
             exchange: instrument.exchange,
-            timeframe: body.timeframe ?? 'H1',
             date_from: body.date_from,
             date_to: body.date_to,
             status: 'running',
@@ -737,7 +733,6 @@ export async function installMockApi(page, state = createMockState()) {
             name: 'Сгенерированная стратегия',
             description: 'Вход по пробою с фильтром тренда',
             source: '-- generated\nfunction onBar()\n  return nil\nend',
-            timeframes: ['H1'],
             warmup_bars: 100,
             strategy_params_schema: [
               { name: 'period', type: 'integer', default: 14 },

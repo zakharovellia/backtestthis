@@ -146,8 +146,6 @@ struct InspectRequest {
     #[serde(default)]
     drafts: HashMap<String, String>,
     #[serde(default)]
-    timeframe: Option<String>,
-    #[serde(default)]
     kind: Option<String>,
 }
 
@@ -158,10 +156,14 @@ async fn inspect_artifact(
     let handle = state.handle.clone();
     let resolver =
         ArtifactResolver::new(Some(state.pool.clone()), Some(handle.clone()), req.drafts);
-    let tf = req.timeframe.unwrap_or_else(|| "5min".to_string());
     let is_indicator = req.kind.as_deref() == Some("indicator");
     let result = tokio::task::spawn_blocking(move || {
-        inspect_module(&req.source, resolver, &tf, is_indicator)
+        inspect_module(
+            &req.source,
+            resolver,
+            crate::engine::STRATEGY_BASE_TIMEFRAME,
+            is_indicator,
+        )
     })
     .await
     .unwrap_or_else(|e| Err(format!("join: {e}")));

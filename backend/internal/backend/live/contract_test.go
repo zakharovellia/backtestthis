@@ -219,7 +219,7 @@ func TestLiveState(t *testing.T) {
 		}
 		body := rec.Body.String()
 		for _, want := range []string{
-			`"name":"Breakout"`, `"status":"running"`, `"instruments":[{"symbol":"SBER","timeframe":null}]`,
+			`"name":"Breakout"`, `"status":"running"`, `"instruments":[{"symbol":"SBER"}]`,
 			`"pnl_pct":1.5`, `"entry_price":100`, `"side":"long"`, `"strategy_name":"Breakout"`,
 			`"current_price":101`, `"stop_loss":90`, `"requires_manual":false`,
 		} {
@@ -429,7 +429,7 @@ func TestLiveSetInstruments(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("set instruments %d %s", rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), `"instruments":[{"symbol":"GAZP","timeframe":null}]`) {
+		if !strings.Contains(rec.Body.String(), `"instruments":[{"symbol":"GAZP"}]`) {
 			t.Fatalf("card instruments wrong: %s", rec.Body.String())
 		}
 		if got := f.store.strategies[0].Instruments; len(got) != 1 || got[0].Symbol != "GAZP" {

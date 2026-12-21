@@ -76,7 +76,6 @@ type runtimeSpec struct {
 	instruments string
 	versionHash string
 	accountID   *uuid.UUID
-	timeframe   string
 	lastBar     string
 	mode        string
 }
@@ -92,9 +91,6 @@ func insertRuntime(t *testing.T, pool *pgxpool.Pool, spec runtimeSpec) uuid.UUID
 	if spec.instruments == "" {
 		spec.instruments = "[]"
 	}
-	if spec.timeframe == "" {
-		spec.timeframe = "1min"
-	}
 	if spec.lastBar == "" {
 		spec.lastBar = "{}"
 	}
@@ -108,11 +104,11 @@ func insertRuntime(t *testing.T, pool *pgxpool.Pool, spec runtimeSpec) uuid.UUID
 	var id uuid.UUID
 	err := pool.QueryRow(context.Background(), `
 		INSERT INTO strategy_runtime
-			(user_id, name, status, instruments, version_hash, account_id, timeframe, last_bar_at, execution_mode)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			(user_id, name, status, instruments, version_hash, account_id, last_bar_at, execution_mode)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id`,
 		spec.userID, spec.name, spec.status, spec.instruments, version, spec.accountID,
-		spec.timeframe, spec.lastBar, spec.mode).Scan(&id)
+		spec.lastBar, spec.mode).Scan(&id)
 	if err != nil {
 		t.Fatalf("insert runtime: %v", err)
 	}

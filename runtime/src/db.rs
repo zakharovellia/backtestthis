@@ -61,6 +61,49 @@ pub async fn load_quotes(
 ) -> Result<Vec<Bar>, String> {
     let step = timeframe_step_secs(timeframe)?;
     let is_daily = is_daily_timeframe(timeframe);
+    if !is_daily && step > 60 {
+        let rows = sqlx::query(
+            r#"SELECT to_timestamp((floor(extract(epoch from datetime))::bigint / $4) * $4) AS bucket,
+                      (array_agg(open::float8 ORDER BY datetime ASC))[1] AS open,
+                      max(high::float8) AS high,
+                      min(low::float8) AS low,
+                      (array_agg(close::float8 ORDER BY datetime DESC))[1] AS close,
+                      sum(volume::float8) AS volume
+               FROM backtestthis.quotes
+               WHERE symbol_id = $1 AND "interval" = '1min'
+                 AND datetime >= $2 AND datetime <= $3
+                 AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL
+                 AND close IS NOT NULL AND volume IS NOT NULL
+               GROUP BY 1
+               ORDER BY 1 ASC"#,
+        )
+        .bind(symbol_id)
+        .bind(from)
+        .bind(to)
+        .bind(step)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("read quotes: {e}"))?;
+        let mut bars = Vec::with_capacity(rows.len());
+        for row in rows {
+            bars.push(Bar {
+                datetime: row.get::<DateTime<Utc>, _>("bucket"),
+                open: row.get::<f64, _>("open"),
+                high: row.get::<f64, _>("high"),
+                low: row.get::<f64, _>("low"),
+                close: row.get::<f64, _>("close"),
+                volume: row.get::<f64, _>("volume"),
+                index: 0,
+                is_session_start: false,
+                is_session_end: false,
+                seconds_to_session_end: 0,
+                trading_date: String::new(),
+            });
+        }
+        annotate_bars(&mut bars, step);
+        return Ok(bars);
+    }
+
     let interval = if is_daily { "1D" } else { "1min" };
     let rows = sqlx::query(
         r#"SELECT datetime, open::float8 AS open, high::float8 AS high, low::float8 AS low,
@@ -102,6 +145,91 @@ pub async fn load_quotes(
     };
     annotate_bars(&mut aggregated, step);
     Ok(aggregated)
+}
+
+/// Converts a required number of trading bars into a conservative calendar
+/// lookback duration so markets with overnight closures, weekends and holidays
+/// (e.g. MOEX) still receive the full bar count.
+pub fn warmup_calendar_lookback(bars: usize, step_secs: i64) -> Duration {
+    let n = (bars as i64).max(1);
+    let step = step_secs.max(60);
+    if step >= 86400 {
+        let days = ((n as f64) * 1.7).ceil() as i64 + 14;
+        Duration::days(days)
+    } else {
+        // ~4x trading-to-calendar ratio plus a 7-day buffer for holiday weeks.
+        Duration::seconds(n.saturating_mul(step).saturating_mul(4)) + Duration::days(7)
+    }
+}
+
+/// Loads quotes for `[date_from, date_to]` preceded by at least `min_warmup_bars`
+/// trading bars (when available), trimming excess pre-window bars so 24/7
+/// markets do not pay for the conservative calendar multiplier.
+pub async fn load_quotes_with_warmup(
+    pool: &PgPool,
+    symbol_id: uuid::Uuid,
+    timeframe: &str,
+    date_from: DateTime<Utc>,
+    date_to: DateTime<Utc>,
+    min_warmup_bars: usize,
+) -> Result<Vec<Bar>, String> {
+    let step = timeframe_step_secs(timeframe)?;
+    let from = date_from - warmup_calendar_lookback(min_warmup_bars.max(2), step);
+    let to = date_to + Duration::seconds(step);
+    let mut bars = load_quotes(pool, symbol_id, timeframe, from, to).await?;
+    let keep_pre = min_warmup_bars.saturating_add(32);
+    let first_in_window = bars
+        .iter()
+        .position(|b| b.datetime >= date_from)
+        .unwrap_or(bars.len());
+    if first_in_window > keep_pre {
+        bars = bars.split_off(first_in_window - keep_pre);
+        annotate_bars(&mut bars, step);
+    }
+    Ok(bars)
+}
+
+/// Reads the streamer's live:open:{symbol} snapshot (forming or just-closed
+/// minute) for tick evaluation.
+pub async fn load_live_open(redis_url: &str, symbol: &str) -> Result<Option<Bar>, String> {
+    let client = redis::Client::open(redis_url).map_err(|e| format!("redis open: {e}"))?;
+    let mut conn = client
+        .get_multiplexed_tokio_connection()
+        .await
+        .map_err(|e| format!("redis connect: {e}"))?;
+    let key = format!("live:open:{symbol}");
+    let payload: Option<String> = conn
+        .get(&key)
+        .await
+        .map_err(|e| format!("get {key}: {e}"))?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&payload).map_err(|e| format!("parse {key}: {e}"))?;
+    let bar = value.get("bar").cloned().unwrap_or(serde_json::Value::Null);
+    let Some(datetime) = bar
+        .get("datetime")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+    else {
+        return Ok(None);
+    };
+    let num = |name: &str| bar.get(name).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    Ok(Some(Bar {
+        datetime,
+        open: num("open"),
+        high: num("high"),
+        low: num("low"),
+        close: num("close"),
+        volume: num("volume"),
+        index: 0,
+        is_session_start: false,
+        is_session_end: false,
+        seconds_to_session_end: 0,
+        trading_date: String::new(),
+    }))
 }
 
 pub async fn append_live_redis_bars(

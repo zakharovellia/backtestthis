@@ -166,7 +166,7 @@ func run() error {
 	backtestsHandlers := &backtests.Handlers{Svc: backtestsSvc}
 	liveControl := live.NewControl(live.ControlConfig{
 		Pool: pool, Redis: rdb, Runtime: runtimeClient, Catalog: marketStore,
-		Accounts: accountSvc,
+		Hot: marketHot, Accounts: accountSvc,
 		Telegram: live.TelegramConfig{
 			Token: cfg.TelegramBotToken, Username: cfg.TelegramBotUsername,
 			WebhookSecret: cfg.TelegramWebhookSecret,

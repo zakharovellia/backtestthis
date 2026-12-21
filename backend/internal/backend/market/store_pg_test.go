@@ -12,7 +12,7 @@ import (
 
 // newPgStore connects to TEST_DATABASE_URL with the backend's search_path
 // and empties the market tables. Without the variable the tests skip;
-// apply sql/backend/001_auth.sql and 002_market.sql first so the
+// apply sql/backend/001_init.sql first so the
 // backtestthis schema has the market tables.
 func newPgStore(t *testing.T) (*PgStore, *pgxpool.Pool) {
 	t.Helper()

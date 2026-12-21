@@ -7,7 +7,7 @@ function strategy(overrides = {}) {
   return {
     id: 's1',
     name: 'Krechetov Waves',
-    instruments: [{ symbol: 'BTC', timeframe: '5min' }],
+    instruments: [{ symbol: 'BTC' }],
     status: 'running',
     heartbeat_at: '2026-03-10T00:00:00Z',
     error: null,
@@ -145,7 +145,7 @@ async function renderLive(options = {}) {
         id: 's-new',
         name: payload.name ?? 'Waves live',
         status: 'running',
-        instruments: payload.instruments.map((item) => ({ symbol: item.symbol, timeframe: null })),
+        instruments: payload.instruments.map((item) => ({ symbol: item.symbol })),
         execution_mode: payload.executionMode ?? 'confirm',
       })
       backend.state.strategies = [...backend.state.strategies, { ...card, execution_mode: undefined }]
@@ -178,7 +178,6 @@ async function renderLive(options = {}) {
             versionHash: 'a'.repeat(64),
             strategyId: 'st-1',
             createdAt: '2026-03-01T00:00:00Z',
-            timeframes: ['M5'],
             isActive: true,
           },
         ]
@@ -355,12 +354,11 @@ test('the start control posts StartLiveStrategy and the started row joins the li
     assert.ok(dialog, 'the start form did not open')
 
     const selects = [...dialog.querySelectorAll('select')]
-    // strategy, version, timeframe, account, template
+    // strategy, version, account, template
     await view.select(selects[0], 'st-1')
     await view.select(selects[1], 'a'.repeat(64))
-    await view.select(selects[2], 'H1')
-    await view.select(selects[3], 'acc-1')
-    await view.select(selects[4], 'tpl-1')
+    await view.select(selects[2], 'acc-1')
+    await view.select(selects[3], 'tpl-1')
 
     const submit = [...dialog.querySelectorAll('button')].find((node) =>
       node.className.includes('primary'),
@@ -384,7 +382,6 @@ test('the start control posts StartLiveStrategy and the started row joins the li
     assert.deepEqual(payload, {
       versionHash: 'a'.repeat(64),
       instruments: [{ symbol: 'BTC', exchange: 'CRYPTO' }],
-      timeframe: 'H1',
       executionMode: 'autopilot',
       name: undefined,
       accountId: 'acc-1',
@@ -745,7 +742,7 @@ test('LiveStartModal filters inactive items, clears stale version on switch, and
     versionsByStrategy: (id) => {
       if (id === 'st-1') {
         return Promise.resolve([
-          { versionHash: 'a'.repeat(64), strategyId: 'st-1', createdAt: '2026-03-01', timeframes: ['M5'], isActive: true },
+          { versionHash: 'a'.repeat(64), strategyId: 'st-1', createdAt: '2026-03-01', isActive: true },
         ])
       }
       return new Promise((resolve) => {
@@ -764,12 +761,12 @@ test('LiveStartModal filters inactive items, clears stale version on switch, and
 
     const selects = [...dialog.querySelectorAll('select')]
     assert.doesNotMatch(selects[0].textContent, /Inactive Strategy/)
-    assert.doesNotMatch(selects[3].textContent, /Disabled Acc/)
+    assert.doesNotMatch(selects[2].textContent, /Disabled Acc/)
 
     // Pick st-1, add instrument, then switch to st-2 whose versions are pending.
     await view.select(selects[0], 'st-1')
     assert.equal(selects[1].value, 'a'.repeat(64))
-    await view.select(selects[4], 'tpl-1')
+    await view.select(selects[3], 'tpl-1')
     await view.click(view.button('Add'))
 
     await view.select(selects[0], 'st-2')
@@ -779,7 +776,7 @@ test('LiveStartModal filters inactive items, clears stale version on switch, and
 
     // Resolve st-2 versions and start submitting.
     resolveSecondVersions([
-      { versionHash: 'b'.repeat(64), strategyId: 'st-2', createdAt: '2026-03-02', timeframes: ['M5'], isActive: true },
+      { versionHash: 'b'.repeat(64), strategyId: 'st-2', createdAt: '2026-03-02', isActive: true },
     ])
     await view.settle()
     assert.equal(selects[1].value, 'b'.repeat(64))

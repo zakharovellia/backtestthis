@@ -26,7 +26,6 @@ export function parseExecutionMode(value: unknown): ExecutionMode {
 
 export interface LiveInstrument {
   symbol: string
-  timeframe: string | null
 }
 
 export interface PnlPoint {
@@ -46,7 +45,6 @@ export interface LiveStrategy {
   // The control endpoints answer the liveCard of the row, which carries the
   // stored mode; FetchLiveState answers strategyView, which does not.
   execution_mode?: string | null
-  timeframe?: string | null
 }
 
 export interface LivePosition {
@@ -147,7 +145,6 @@ export interface StartLiveStrategyPayload {
   instruments: LiveInstrumentInput[]
   name?: string
   executionMode?: ExecutionMode
-  timeframe?: string
   accountId?: string
   confirmTtlSeconds?: number
   maxSlippagePct?: number
@@ -161,7 +158,6 @@ export async function startLiveStrategy(payload: StartLiveStrategyPayload): Prom
   }
   if (payload.name) body.name = payload.name
   if (payload.executionMode) body.execution_mode = payload.executionMode
-  if (payload.timeframe) body.timeframe = payload.timeframe
   if (payload.accountId) body.account_id = payload.accountId
   if (payload.confirmTtlSeconds) body.confirm_ttl_seconds = payload.confirmTtlSeconds
   if (payload.maxSlippagePct !== undefined) body.max_slippage_pct = payload.maxSlippagePct

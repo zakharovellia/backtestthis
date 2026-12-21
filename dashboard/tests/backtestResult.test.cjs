@@ -33,7 +33,6 @@ const payload = {
     version_hash: 'a'.repeat(64),
     symbol: 'BTC',
     exchange: 'HYPERLIQUID',
-    timeframe: 'H1',
     date_from: '2026-01-01',
     date_to: '2026-03-01',
     status: 'done',
@@ -497,27 +496,6 @@ test('tradesToCsv neutralizes formula-leading strings while leaving negative num
   assert.ok(csv.includes(`"'+cmd\r\nline2"`))
   assert.ok(csv.includes("'@note"))
   assert.ok(csv.includes(',-10,-10,5,-12,1'))
-})
-
-test('intervalForTimeframe accepts both short and API interval forms', () => {
-  assert.equal(result.intervalForTimeframe('M1'), '1min')
-  assert.equal(result.intervalForTimeframe('1min'), '1min')
-  assert.equal(result.intervalForTimeframe('M3'), '3min')
-  assert.equal(result.intervalForTimeframe('3MIN'), '3min')
-  assert.equal(result.intervalForTimeframe('M5'), '5min')
-  assert.equal(result.intervalForTimeframe('5min'), '5min')
-  assert.equal(result.intervalForTimeframe('M15'), '15min')
-  assert.equal(result.intervalForTimeframe('15MIN'), '15min')
-  assert.equal(result.intervalForTimeframe('M30'), '30min')
-  assert.equal(result.intervalForTimeframe('30min'), '30min')
-  assert.equal(result.intervalForTimeframe('H1'), '1h')
-  assert.equal(result.intervalForTimeframe('1h'), '1h')
-  assert.equal(result.intervalForTimeframe('H2'), '2h')
-  assert.equal(result.intervalForTimeframe('2H'), '2h')
-  assert.equal(result.intervalForTimeframe('H4'), '4h')
-  assert.equal(result.intervalForTimeframe('4h'), '4h')
-  assert.equal(result.intervalForTimeframe('D1'), '1D')
-  assert.equal(result.intervalForTimeframe('1D'), '1D')
 })
 
 test('periodRange clamps end-of-month dates cleanly', () => {

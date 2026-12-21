@@ -25,7 +25,6 @@ export interface BatchTrade extends BacktestTrade {
   runId: string
   symbol: string
   exchange: string | null
-  timeframe: string
 }
 
 export interface BatchSummary {
@@ -111,7 +110,6 @@ export function batchTrades(entries: BatchRunEntry[]): BatchTrade[] {
         runId: entry.run.runId,
         symbol: trade.symbol || entry.run.symbol,
         exchange: entry.run.exchange,
-        timeframe: entry.run.timeframe,
       })
     }
   }
@@ -322,7 +320,6 @@ function tradeMatchesQuery(trade: BatchTrade, query: string): boolean {
   if (!needle) return true
   return [
     trade.symbol,
-    trade.timeframe,
     trade.side,
     trade.entryTime,
     trade.exitTime,

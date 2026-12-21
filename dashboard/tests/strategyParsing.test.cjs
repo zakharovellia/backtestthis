@@ -87,7 +87,6 @@ test('parseStrategyGeneration reads a completed draft with both param sections',
       name: 'Идея',
       description: 'тест',
       source: 'return 1',
-      timeframes: ['H1'],
       warmup_bars: 30,
       strategy_params_schema: [{ name: 'lookback', type: 'number', default: 30 }],
       indicators: [{ alias: 'wiggle', indicator: 'krechetov_waves', params: { n: 3 }, ordinal: 1 }],
@@ -100,7 +99,6 @@ test('parseStrategyGeneration reads a completed draft with both param sections',
   assert.equal(parsed.maxAttempts, 3)
   assert.equal(parsed.draft.name, 'Идея')
   assert.equal(parsed.draft.source, 'return 1')
-  assert.deepEqual(parsed.draft.timeframes, ['H1'])
   assert.equal(parsed.draft.warmupBars, 30)
   assert.equal(parsed.draft.strategySchema.length, 1)
   assert.equal(parsed.draft.strategySchema[0].name, 'lookback')

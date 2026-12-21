@@ -96,7 +96,6 @@ type VersionSummary struct {
 	VersionHash string        `json:"version_hash"`
 	StrategyID  *uuid.UUID    `json:"strategy_id"`
 	CreatedAt   web.Timestamp `json:"created_at"`
-	Timeframes  []string      `json:"timeframes"`
 	IsActive    bool          `json:"is_active"`
 }
 
@@ -115,7 +114,6 @@ type VersionView struct {
 	StrategyID     *uuid.UUID          `json:"strategy_id"`
 	Source         *string             `json:"source"`
 	Language       string              `json:"language"`
-	Timeframes     []string            `json:"timeframes"`
 	WarmupBars     int                 `json:"warmup_bars"`
 	StrategySchema json.RawMessage     `json:"strategy_schema"`
 	ParamsSchema   map[string]any      `json:"params_schema"`
@@ -133,7 +131,6 @@ type CreateIndicatorInput struct {
 
 type CreateVersionInput struct {
 	Source               string                 `json:"source"`
-	Timeframes           []string               `json:"timeframes"`
 	StrategyParamsSchema []map[string]any       `json:"strategy_params_schema" presence:"optional"`
 	Indicators           []CreateIndicatorInput `json:"indicators" presence:"optional"`
 	WarmupBars           int                    `json:"warmup_bars" presence:"optional"`
@@ -297,7 +294,7 @@ func (s *Service) Versions(ctx context.Context, actor auth.Actor, strategyID uui
 		return nil, ErrNotFound
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT version_hash, strategy_id, created_at, timeframes
+		SELECT version_hash, strategy_id, created_at
 		FROM backtestthis.strategy_versions WHERE strategy_id = $1 ORDER BY created_at DESC`, strategyID)
 	if err != nil {
 		return nil, err
@@ -307,7 +304,7 @@ func (s *Service) Versions(ctx context.Context, actor auth.Actor, strategyID uui
 	for rows.Next() {
 		var v VersionSummary
 		var created time.Time
-		if err := rows.Scan(&v.VersionHash, &v.StrategyID, &created, &v.Timeframes); err != nil {
+		if err := rows.Scan(&v.VersionHash, &v.StrategyID, &created); err != nil {
 			return nil, err
 		}
 		v.CreatedAt = web.Timestamp(created)
@@ -327,13 +324,13 @@ func (s *Service) Version(ctx context.Context, actor auth.Actor, hash string) (V
 	var isPublic bool
 	var warmup int
 	err := s.pool.QueryRow(ctx, `
-		SELECT sv.version_hash, sv.strategy_id, sv.source, sv.language, sv.timeframes,
+		SELECT sv.version_hash, sv.strategy_id, sv.source, sv.language,
 		       sv.warmup_bars, sv.params_schema, sv.indicators_manifest, sv.created_at,
 		       s.active_version_hash, s.owner_user_id, s.is_public
 		FROM backtestthis.strategy_versions sv
 		JOIN backtestthis.strategies s ON s.id = sv.strategy_id
 		WHERE sv.version_hash = $1`, hash).Scan(
-		&v.VersionHash, &v.StrategyID, &source, &v.Language, &v.Timeframes,
+		&v.VersionHash, &v.StrategyID, &source, &v.Language,
 		&warmup, &paramsRaw, &manifestRaw, &created, &active, &owner, &isPublic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return VersionView{}, ErrNotFound
@@ -408,9 +405,6 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 	if strings.TrimSpace(in.InitialVersion.Source) == "" {
 		return StrategyView{}, &ValidationError{"Исходный код стратегии не может быть пустым"}
 	}
-	if len(in.InitialVersion.Timeframes) == 0 {
-		return StrategyView{}, &ValidationError{"Укажите хотя бы один таймфрейм"}
-	}
 	indicators := make([]IndicatorManifest, 0, len(in.InitialVersion.Indicators))
 	for i, item := range in.InitialVersion.Indicators {
 		ordinal := item.Ordinal
@@ -437,7 +431,7 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 	paramsSchema, _ := json.Marshal(map[string]any{"strategy": schemaArray})
 	manifestJSON, _ := json.Marshal(indicators)
 	strategyID := uuid.New()
-	versionHash := hashVersion(strategyID, in.InitialVersion.Source, in.InitialVersion.Timeframes, paramsSchema, manifestJSON, in.InitialVersion.WarmupBars)
+	versionHash := hashVersion(strategyID, in.InitialVersion.Source, paramsSchema, manifestJSON, in.InitialVersion.WarmupBars)
 	public := in.IsPublic
 	desc := in.Description
 	tx, err := s.pool.Begin(ctx)
@@ -453,9 +447,9 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO backtestthis.strategy_versions
-			(version_hash, strategy_id, source, language, timeframes, warmup_bars, params_schema, indicators_manifest)
-		VALUES ($1, $2, $3, 'luau', $4, $5, $6, $7)`,
-		versionHash, strategyID, in.InitialVersion.Source, in.InitialVersion.Timeframes,
+			(version_hash, strategy_id, source, language, warmup_bars, params_schema, indicators_manifest)
+		VALUES ($1, $2, $3, 'luau', $4, $5, $6)`,
+		versionHash, strategyID, in.InitialVersion.Source,
 		in.InitialVersion.WarmupBars, json.RawMessage(paramsSchema), json.RawMessage(manifestJSON))
 	if err != nil {
 		return StrategyView{}, err
@@ -474,13 +468,11 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 	}, nil
 }
 
-func hashVersion(id uuid.UUID, source string, timeframes []string, paramsSchema, manifest []byte, warmup int) string {
+func hashVersion(id uuid.UUID, source string, paramsSchema, manifest []byte, warmup int) string {
 	h := sha256.New()
 	h.Write([]byte(id.String()))
 	h.Write([]byte{0})
 	h.Write([]byte(source))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(timeframes, ",")))
 	h.Write([]byte{0})
 	h.Write(paramsSchema)
 	h.Write([]byte{0})
@@ -563,7 +555,6 @@ type GenerateInput struct {
 	Prompt     string  `json:"prompt"`
 	StrategyID *string `json:"strategy_id" presence:"optional"`
 	Symbol     *string `json:"symbol" presence:"optional"`
-	Timeframe  *string `json:"timeframe" presence:"optional"`
 }
 
 func (s *Service) code418Ready() bool {
@@ -609,12 +600,13 @@ func generationPrompt(prompt string, taskID uuid.UUID) string {
 Требования к результату:
 1. Создай в корне репозитория файл %s/strategy.luau с кодом стратегии и файл %s/manifest.json с метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
 2. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
-3. В M.meta укажи name, description, timeframes и params (массив {name,type,default,min,max}).
-4. В M.init(ctx) запроси индикаторы через ctx.indicator(code, params, opts) (доступны стандартные: sma, ema, rsi, macd, bollinger, atr, donchian, adx, stochastic, williams_r, cci, mfi, obv, session_vwap, swings, keltner, supertrend).
-5. В on_bar используй ctx:position(), ctx:enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop.
-6. manifest.json содержит JSON:
-{"name":"...","description":"...","timeframes":["H1"],"warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
-7. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
+3. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest. Если индикатору нужен старший таймфрейм, передай opts.timeframe в ctx.indicator.
+4. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
+5. В M.init(ctx) запроси индикаторы через ctx.indicator(code, params, opts) (доступны стандартные: sma, ema, rsi, macd, bollinger, atr, donchian, adx, stochastic, williams_r, cci, mfi, obv, session_vwap, swings, keltner, supertrend).
+6. В on_bar используй ctx:position(), ctx:enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop.
+7. manifest.json содержит JSON:
+{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
+8. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
 `, prompt, rel, rel)
 }
 
@@ -650,14 +642,10 @@ func extractDraft(report string) (json.RawMessage, error) {
 			"name":                   stringOr(obj["name"], "AI Strategy"),
 			"description":            stringOr(obj["description"], ""),
 			"source":                 stringOr(obj["source"], ""),
-			"timeframes":             obj["timeframes"],
 			"warmup_bars":            obj["warmup_bars"],
 			"strategy_params_schema": obj["strategy_params_schema"],
 			"indicators":             obj["indicators"],
 			"smoke_summary":          obj["smoke_summary"],
-		}
-		if normalized["timeframes"] == nil {
-			normalized["timeframes"] = []string{"H1"}
 		}
 		if normalized["strategy_params_schema"] == nil {
 			normalized["strategy_params_schema"] = []any{}
@@ -702,9 +690,9 @@ func (s *Service) Generate(ctx context.Context, actor auth.Actor, in GenerateInp
 	expires := time.Now().UTC().Add(time.Hour)
 	_, err = s.pool.Exec(ctx, `
 		INSERT INTO backtestthis.strategy_generations
-			(task_id, user_id, strategy_id, symbol, timeframe, prompt, status, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)`,
-		taskID, user.ID, strategyID, in.Symbol, in.Timeframe, prompt, expires)
+			(task_id, user_id, strategy_id, symbol, prompt, status, expires_at)
+		VALUES ($1, $2, $3, $4, $5, 'pending', $6)`,
+		taskID, user.ID, strategyID, in.Symbol, prompt, expires)
 	if err != nil {
 		return nil, err
 	}
@@ -905,9 +893,6 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 				if _, ok := obj["strategy_params_schema"]; !ok {
 					obj["strategy_params_schema"] = []any{}
 				}
-				if _, ok := obj["timeframes"]; !ok {
-					obj["timeframes"] = []string{"H1"}
-				}
 				if b, err := json.Marshal(obj); err == nil {
 					return b, nil
 				}
@@ -921,7 +906,6 @@ type draftDoc struct {
 	Name                 string           `json:"name"`
 	Description          string           `json:"description"`
 	Source               string           `json:"source"`
-	Timeframes           []string         `json:"timeframes"`
 	WarmupBars           int              `json:"warmup_bars"`
 	StrategyParamsSchema []map[string]any `json:"strategy_params_schema"`
 	Indicators           []map[string]any `json:"indicators"`
@@ -951,9 +935,6 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 	}
 	if strings.TrimSpace(doc.Source) == "" {
 		return uuid.Nil, "", errors.New("в черновике нет source")
-	}
-	if len(doc.Timeframes) == 0 {
-		doc.Timeframes = []string{"H1"}
 	}
 	var login string
 	_ = s.pool.QueryRow(ctx, `SELECT login FROM backtestthis.users WHERE id = $1`, userID).Scan(&login)
@@ -991,7 +972,6 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 		IsPublic:    false,
 		InitialVersion: CreateVersionInput{
 			Source:               doc.Source,
-			Timeframes:           doc.Timeframes,
 			StrategyParamsSchema: doc.StrategyParamsSchema,
 			Indicators:           indicators,
 			WarmupBars:           doc.WarmupBars,

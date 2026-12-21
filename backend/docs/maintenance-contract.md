@@ -21,14 +21,15 @@
 | Загрузчики бирж | `maintenance/internal/quoteload/` | клиенты Finam, Bybit, Hyperliquid, нарезка окон, пейсинг, upsert свечей |
 | Точка входа | `maintenance/cmd/maintenance/main.go` | контейнер |
 | Конфиг контейнера | `maintenance/internal/maintenanceconfig/` | переменные окружения |
-| Миграция | `sql/backend/001_init.sql`, `sql/backend/002_incremental_schema.sql` | схема `scheduled_jobs`, `job_runs` и индексы исполнителя |
+| Миграция | `sql/backend/001_init.sql` | схема `scheduled_jobs`, `job_runs` и индексы исполнителя |
 
 ## Схема
 
 `scheduled_jobs` и `job_runs` создаются в `001_init.sql`: вид расписания, cron,
 timezone, interval, `next_run_at`, политики пересечения и пропуска, `params jsonb`.
-Колонки исполнителя и его индексы добавляет `002_incremental_schema.sql`: так их
-получают и свежая база, и уже инициализированная.
+Единственная миграция идемпотентна и применяется при каждом запуске `migrate`,
+поэтому колонки и индексы исполнителя получают и свежая, и уже инициализированная
+база.
 Колонки исполнителя в `job_runs`:
 
 | Колонка | Тип | Смысл |

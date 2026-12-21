@@ -22,7 +22,6 @@ export interface LaunchForm {
   templateId: string
   symbol: string
   exchange: string
-  timeframe: string
   dateFrom: string
   dateTo: string
   capital: string
@@ -759,7 +758,7 @@ export function LaunchPanel({
                           {run.strategyName || formatVersionHash(run.versionHash)} · {run.symbol}
                         </b>
                         <small>
-                          {run.dateFrom} — {run.dateTo} · {run.timeframe} ·{' '}
+                          {run.dateFrom} — {run.dateTo} ·{' '}
                           {t(`bt.status.${run.status}` as TranslationKey)}
                         </small>
                       </span>

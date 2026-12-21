@@ -910,9 +910,18 @@ impl Program {
             .map_err(|_| "у стратегии нет on_bar".to_string())?;
         let init: Option<Function> = module.get("init").ok();
         let mut strategy_declared = declared_warmup;
+        let mut effective_params = Map::new();
         if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
             if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("warmup_bars") {
                 strategy_declared = strategy_declared.max(n.max(0) as usize);
+            }
+            if let Ok(params_val) = meta.get::<LuaValue>("params") {
+                effective_params = defaults_from_schema(&lua_to_json(params_val));
+            }
+        }
+        for (k, v) in params {
+            if !v.is_null() {
+                effective_params.insert(k, v);
             }
         }
         if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("warmup_bars") {
@@ -923,7 +932,7 @@ impl Program {
             &lua,
             builder.clone(),
             store.clone(),
-            params.clone(),
+            effective_params.clone(),
             base_tf.to_string(),
         )
         .map_err(|e| e.to_string())?;
@@ -946,7 +955,7 @@ impl Program {
             builder,
             base_step_secs,
             base_tf,
-            params,
+            effective_params,
             deadline,
             strategy_declared,
             Some(on_bar_key),

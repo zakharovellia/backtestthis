@@ -12,7 +12,7 @@ import (
 
 // newTestStore connects to TEST_DATABASE_URL with the backend's search_path
 // and empties the auth tables. Without the variable the tests skip; apply
-// sql/backend/001_auth.sql first so the backtestthis schema exists.
+// sql/backend/001_init.sql first so the backtestthis schema exists.
 func newTestStore(t *testing.T) *PgStore {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")

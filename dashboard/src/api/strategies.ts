@@ -40,7 +40,6 @@ export interface StrategyVersionSummary {
   versionHash: string
   strategyId: string | null
   createdAt: string
-  timeframes: string[]
   isActive: boolean
 }
 
@@ -49,7 +48,6 @@ export interface StrategyVersion {
   strategyId: string | null
   source: string | null
   language: string
-  timeframes: string[]
   warmupBars: number
   strategySchema: ParamSchemaItem[]
   indicators: StrategyIndicator[]
@@ -67,10 +65,6 @@ function text(value: unknown): string {
 
 function optionalText(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null
-}
-
-function stringList(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
 function numberValue(value: unknown): number | null {
@@ -138,7 +132,6 @@ export function parseStrategyVersionSummary(raw: unknown): StrategyVersionSummar
     versionHash,
     strategyId: optionalText(raw.strategy_id),
     createdAt: text(raw.created_at),
-    timeframes: stringList(raw.timeframes),
     isActive: raw.is_active === true,
   }
 }
@@ -153,7 +146,6 @@ export function parseStrategyVersion(raw: unknown): StrategyVersion | null {
     strategyId: optionalText(raw.strategy_id),
     source: optionalText(raw.source),
     language: text(raw.language) || 'luau',
-    timeframes: stringList(raw.timeframes),
     warmupBars: numberValue(raw.warmup_bars) ?? 0,
     strategySchema: parseParamSchema(schema.strategy),
     indicators: parseStrategyIndicators(raw.indicators ?? schema.indicators),
@@ -200,7 +192,6 @@ export interface CreateStrategyPayload {
   isPublic?: boolean
   initialVersion: {
     source: string
-    timeframes: string[]
     strategyParamsSchema?: ParamSchemaItem[]
     indicators?: Array<{
       alias: string
@@ -256,7 +247,6 @@ function serializeParamSchemaItem(item: ParamSchemaItem): Record<string, unknown
 export async function createStrategy(payload: CreateStrategyPayload): Promise<Strategy | null> {
   const version: Record<string, unknown> = {
     source: payload.initialVersion.source,
-    timeframes: payload.initialVersion.timeframes,
     warmup_bars: payload.initialVersion.warmupBars ?? 0,
   }
   if (payload.initialVersion.strategyParamsSchema) {
@@ -284,7 +274,6 @@ export interface StrategyDraft {
   name: string
   description: string
   source: string | null
-  timeframes: string[]
   warmupBars: number
   strategySchema: ParamSchemaItem[]
   indicators: StrategyIndicator[]
@@ -314,7 +303,6 @@ export interface GenerateStrategyPayload {
   prompt: string
   strategyId?: string
   symbol?: string
-  timeframe?: string
 }
 
 export interface GenerateStrategyResult {
@@ -329,7 +317,6 @@ function parseDraft(raw: unknown): StrategyDraft | null {
     name: text(raw.name),
     description: text(raw.description),
     source: optionalText(raw.source),
-    timeframes: stringList(raw.timeframes),
     warmupBars: numberValue(raw.warmup_bars) ?? 0,
     strategySchema: parseParamSchema(raw.strategy_params_schema ?? raw.params_schema),
     indicators: parseStrategyIndicators(raw.indicators),
@@ -369,7 +356,6 @@ export async function generateStrategy(
   const body: Record<string, unknown> = { prompt: payload.prompt }
   if (payload.strategyId) body.strategy_id = payload.strategyId
   if (payload.symbol) body.symbol = payload.symbol
-  if (payload.timeframe) body.timeframe = payload.timeframe
   const { data } = await apiClient.post<unknown>('/api/GenerateStrategy', body)
   if (!isRecord(data)) return null
   const taskId = text(data.task_id)

@@ -1,19 +1,9 @@
 package live
 
-import "testing"
-
-func TestTimeframeSecsAliases(t *testing.T) {
-	cases := map[string]int64{"M1": 60, "M5": 300, "H1": 3600, "D1": 86400, "5min": 300, "1h": 3600}
-	for tf, want := range cases {
-		got, err := timeframeSecs(tf)
-		if err != nil || got != want {
-			t.Fatalf("timeframeSecs(%q) = %d, %v; want %d", tf, got, err, want)
-		}
-	}
-	if _, err := timeframeSecs("bogus"); err == nil {
-		t.Fatal("unknown timeframe accepted")
-	}
-}
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestNormalizeMode(t *testing.T) {
 	if mode, err := normalizeMode(""); err != nil || mode != "confirm" {
@@ -31,5 +21,21 @@ func TestNewControlWithoutCatalog(t *testing.T) {
 	svc := NewControl(ControlConfig{Tick: 0})
 	if svc.resolver.Store != nil {
 		t.Fatalf("resolver store %#v, want nil for a nil catalog", svc.resolver.Store)
+	}
+}
+
+func TestSplitLiveParams(t *testing.T) {
+	flatStrat, flatInd := splitLiveParams(json.RawMessage(`{"window":3,"min_trend_pct":0.02}`))
+	if flatStrat["window"] != float64(3) || len(flatInd) != 0 {
+		t.Fatalf("flat params = %#v / %#v", flatStrat, flatInd)
+	}
+
+	nestedStrat, nestedInd := splitLiveParams(json.RawMessage(`{"strategy":{"use_stop":true},"indicators":{"swings":{"window":4}}}`))
+	if nestedStrat["use_stop"] != true {
+		t.Fatalf("nested strategy params = %#v", nestedStrat)
+	}
+	swings, ok := nestedInd["swings"].(map[string]any)
+	if !ok || swings["window"] != float64(4) {
+		t.Fatalf("nested indicator params = %#v", nestedInd)
 	}
 }

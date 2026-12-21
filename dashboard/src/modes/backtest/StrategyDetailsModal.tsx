@@ -158,8 +158,6 @@ export function StrategyDetailsModal({
                   ? formatVersionHash(strategy.active_version_hash)
                   : t('sd.none' as TranslationKey)}
               </dd>
-              <dt>{t('sd.timeframe')}</dt>
-              <dd>{version?.timeframes.length ? version.timeframes.join(', ') : t('sd.none' as TranslationKey)}</dd>
               <dt>{t('bt.bank.col.state')}</dt>
               <dd>
                 {strategy.generation_status
@@ -199,7 +197,7 @@ export function StrategyDetailsModal({
                   <li key={item.versionHash}>
                     <code>{formatVersionHash(item.versionHash)}</code>
                     <small>
-                      {item.timeframes.join(', ')}
+                      {item.createdAt}
                       {item.versionHash === strategy.active_version_hash
                         ? ` · ${t('bt.launch.versionActive' as TranslationKey)}`
                         : ''}

@@ -48,14 +48,13 @@ function card(overrides = {}) {
   return {
     id: 's1',
     name: 'Waves',
-    instruments: [{ symbol: 'BTC', timeframe: '5min' }],
+    instruments: [{ symbol: 'BTC' }],
     status: 'running',
     heartbeat_at: null,
     error: null,
     requires_manual: false,
     pnl_history: [],
     execution_mode: 'confirm',
-    timeframe: '5min',
     ...overrides,
   }
 }
@@ -68,7 +67,6 @@ test('StartLiveStrategy posts snake_case fields and omits the optional ones', as
     versionHash: 'abc123',
     instruments: [{ symbol: 'BTC', exchange: 'CRYPTO' }, { symbol: 'SBER' }],
     executionMode: 'autopilot',
-    timeframe: 'M5',
     accountId: 'acc-1',
     name: 'Waves live',
   })
@@ -81,14 +79,13 @@ test('StartLiveStrategy posts snake_case fields and omits the optional ones', as
     version_hash: 'abc123',
     instruments: [{ symbol: 'BTC', exchange: 'CRYPTO' }, { symbol: 'SBER' }],
     execution_mode: 'autopilot',
-    timeframe: 'M5',
     account_id: 'acc-1',
     name: 'Waves live',
   })
   assert.equal(started.id, 's-new')
 
-  // Backend defaults (timeframe 5min, mode confirm, no account) come from the
-  // server, so the dashboard sends only what the operator picked.
+  // Backend defaults (mode confirm, no account) come from the server, so the
+  // dashboard sends only what the operator picked.
   await api.startLiveStrategy({ versionHash: 'abc123', instruments: [{ symbol: 'BTC' }] })
   assert.deepEqual(fake.calls[1].body, {
     version_hash: 'abc123',

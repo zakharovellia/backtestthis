@@ -135,7 +135,7 @@ func Load(getenv func(string) string) (Config, error) {
 		*rule.target = time.Duration(value) * time.Second
 	}
 
-	tickSeconds, err := integer(getenv, "LIVE_TICK_SECONDS", 15)
+	tickSeconds, err := integer(getenv, "LIVE_TICK_SECONDS", 1)
 	if err != nil {
 		return Config{}, err
 	}

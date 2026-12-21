@@ -31,6 +31,7 @@ impl Bar {
         serde_json::json!({
             "datetime": self.datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "ts": self.ts(),
+            "ts_epoch": self.ts(),
             "open": self.open,
             "high": self.high,
             "low": self.low,
@@ -111,19 +112,58 @@ pub fn annotate_bars(bars: &mut [Bar], base_step_secs: i64) {
     for idx in 0..bars.len() {
         bars[idx].is_session_start =
             idx == 0 || bars[idx].trading_date != bars[idx - 1].trading_date;
+    }
+    // Backward pass computes the real seconds remaining until the last bar of
+    // each contiguous trading_date session (not just the next bar).
+    let mut session_end_ts: i64 = 0;
+    for idx in (0..bars.len()).rev() {
         let next_same_day = bars
             .get(idx + 1)
             .map(|next| next.trading_date == bars[idx].trading_date)
             .unwrap_or(false);
         bars[idx].is_session_end = !next_same_day;
-        bars[idx].seconds_to_session_end = if next_same_day {
-            let next_ts = bars[idx + 1].ts();
-            (next_ts - bars[idx].ts()).max(0)
+        if !next_same_day {
+            session_end_ts = bars[idx].ts();
+            bars[idx].seconds_to_session_end = 0;
         } else {
-            0
-        };
+            bars[idx].seconds_to_session_end = (session_end_ts - bars[idx].ts()).max(0);
+        }
     }
     let _ = base_step_secs;
+}
+
+/// Adjusts the trailing in-progress session in live replay so the latest closed
+/// live bar is not falsely marked `is_session_end = true` / `seconds_to_session_end = 0`
+/// in the middle of the trading day.
+pub fn annotate_live_tail(bars: &mut [Bar], base_step_secs: i64) {
+    let Some(last) = bars.last() else {
+        return;
+    };
+    if base_step_secs >= 86400 {
+        return;
+    }
+    let current_date = last.trading_date.clone();
+    // Estimate the normal session end time-of-day (seconds since UTC midnight)
+    // from the most recent completed previous trading day in the buffer.
+    let completed_end_tod = bars
+        .iter()
+        .rev()
+        .find(|b| b.trading_date != current_date && b.is_session_end)
+        .map(|b| b.ts().rem_euclid(86400));
+    let fallback_tod = (86400 - base_step_secs.clamp(60, 86400)).max(0);
+    let session_end_tod = completed_end_tod.unwrap_or(fallback_tod);
+
+    let last_day_start = bucket_ts(last.ts(), 86400);
+    let est_session_end = last_day_start + session_end_tod;
+
+    for bar in bars.iter_mut().rev() {
+        if bar.trading_date != current_date {
+            break;
+        }
+        let remaining = (est_session_end - bar.ts()).max(0);
+        bar.seconds_to_session_end = remaining;
+        bar.is_session_end = remaining == 0;
+    }
 }
 
 pub fn json_f64(v: &Value) -> Option<f64> {

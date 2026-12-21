@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
@@ -22,6 +23,42 @@ import (
 // fixedClock pins the coordinator clock, so the expected closed bar is stable.
 func fixedClock(at time.Time) func() time.Time {
 	return func() time.Time { return at }
+}
+
+// seedSnapshot writes style-identical live:open JSON into the test Redis.
+func seedSnapshot(t *testing.T, rdb *redis.Client, symbol string, bar market.Bar, updated time.Time, closed bool) {
+	t.Helper()
+	payload, err := json.Marshal(struct {
+		Bar       market.Bar `json:"bar"`
+		UpdatedAt time.Time  `json:"updated_at"`
+		Closed    bool       `json:"closed"`
+	}{Bar: bar, UpdatedAt: updated.UTC(), Closed: closed})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if err := rdb.Set(context.Background(), "live:open:"+symbol, payload, time.Minute).Err(); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+}
+
+func openBar(at time.Time, close float64) market.Bar {
+	return market.Bar{
+		Datetime: at.UTC(), Open: close - 0.5, High: close + 0.5, Low: close - 1, Close: close, Volume: 10,
+	}
+}
+
+func readCursors(t *testing.T, pool *pgxpool.Pool, runtimeID uuid.UUID) map[string]liveTickCursor {
+	t.Helper()
+	var raw []byte
+	if err := pool.QueryRow(context.Background(),
+		`SELECT last_bar_at FROM strategy_runtime WHERE id=$1`, runtimeID).Scan(&raw); err != nil {
+		t.Fatalf("read cursor: %v", err)
+	}
+	out := map[string]liveTickCursor{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("parse cursor %s: %v", raw, err)
+	}
+	return out
 }
 
 // TestKeepWatchRenewsRunningStrategies proves fix 1: the coordinator renews
@@ -35,17 +72,17 @@ func TestKeepWatchRenewsRunningStrategies(t *testing.T) {
 	insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		status:      "running",
-		instruments: `[{"symbol":"SBER","timeframe":"1min"},{"symbol":"GAZP","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"},{"symbol":"GAZP"}]`,
 	})
 	insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		status:      "paused",
-		instruments: `[{"symbol":"LKOH","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"LKOH"}]`,
 	})
 	insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		status:      "stopped",
-		instruments: `[{"symbol":"GMKN","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"GMKN"}]`,
 	})
 
 	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Tick: time.Second})
@@ -79,7 +116,7 @@ func TestTickRenewsWatch(t *testing.T) {
 	insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		status:      "running",
-		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"}]`,
 	})
 	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Tick: time.Second})
 	if err := svc.Tick(context.Background()); err != nil {
@@ -102,21 +139,23 @@ func TestTickSkipsStaleBar(t *testing.T) {
 	owner := quoteUser(t, pool, "stale-owner", "trader")
 	hash := "stale-version-hash"
 	insertVersion(t, pool, &owner.ID, hash)
+	rdb := controlRedis(t)
 	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
-	// The last processed bar is 10:28; the closed bar of this tick is 10:29.
+	// The last processed bar is 10:28; the live tick of this round is 10:29.
 	lastBar := jsonRawInt64(t, now.Add(-2*time.Minute).Unix())
 	runtimeID := insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		versionHash: hash,
-		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"}]`,
 		lastBar:     lastBar,
 	})
-	// The runtime is stuck on the 10:28 bar: its venue has no 10:29 print.
+	seedSnapshot(t, rdb, "SBER", openBar(now.Add(-time.Minute), 100), now.Add(-10*time.Second), false)
+	// The runtime is stuck on the 10:28 bar: its replay never saw the tick.
 	runtimeClient, fake := newFakeRuntime(t, func(map[string]any) (int, string) {
 		return 200, barAnswer(now.Add(-2*time.Minute).Format(time.RFC3339), 100,
 			`{"action":"enter","side":"long","stop_loss":95}`)
 	})
-	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
 	svc.now = fixedClock(now)
 	if err := svc.Tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)
@@ -150,17 +189,20 @@ func TestTickAdvancesCursorToRuntimeBar(t *testing.T) {
 	owner := quoteUser(t, pool, "fresh-owner", "trader")
 	hash := "fresh-version-hash"
 	insertVersion(t, pool, &owner.ID, hash)
+	rdb := controlRedis(t)
 	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
 	runtimeID := insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		versionHash: hash,
-		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"}]`,
 	})
 	bar := now.Add(-time.Minute)
+	updated := now.Add(-10 * time.Second)
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 100), updated, false)
 	runtimeClient, fake := newFakeRuntime(t, func(map[string]any) (int, string) {
 		return 200, barAnswer(bar.Format(time.RFC3339), 100, `{"action":"enter","side":"long","stop_loss":95}`)
 	})
-	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
 	svc.now = fixedClock(now)
 	if err := svc.Tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)
@@ -168,13 +210,10 @@ func TestTickAdvancesCursorToRuntimeBar(t *testing.T) {
 	if seen := fake.seen(); len(seen) != 1 {
 		t.Fatalf("runtime calls %d, want 1", len(seen))
 	}
-	var stored map[string]float64
-	if err := pool.QueryRow(context.Background(),
-		`SELECT last_bar_at FROM strategy_runtime WHERE id=$1`, runtimeID).Scan(&stored); err != nil {
-		t.Fatalf("read cursor: %v", err)
-	}
-	if stored["SBER"] != float64(bar.Unix()) {
-		t.Fatalf("cursor %v, want %d", stored["SBER"], bar.Unix())
+	cursors := readCursors(t, pool, runtimeID)
+	got, ok := cursors["SBER"]
+	if !ok || got.BarTime != bar.Unix() || got.UpdatedAt != updated.Unix() {
+		t.Fatalf("cursor %+v, want bar %d updated %d", got, bar.Unix(), updated.Unix())
 	}
 }
 
@@ -186,40 +225,40 @@ func TestTickContinuesAfterOneRuntimeFails(t *testing.T) {
 	brokenHash, healthyHash := "broken-version-hash", "healthy-version-hash"
 	insertVersion(t, pool, &owner.ID, brokenHash)
 	insertVersion(t, pool, &owner.ID, healthyHash)
+	rdb := controlRedis(t)
 	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
 	insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		name:        "Broken",
 		versionHash: brokenHash,
-		instruments: `[{"symbol":"BROKEN","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"BROKEN"}]`,
 	})
 	healthyID := insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		name:        "Healthy",
 		versionHash: healthyHash,
-		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"}]`,
 	})
 	bar := now.Add(-time.Minute)
+	updated := now.Add(-10 * time.Second)
+	seedSnapshot(t, rdb, "BROKEN", openBar(bar, 100), updated, false)
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 100), updated, false)
 	runtimeClient, _ := newFakeRuntime(t, func(body map[string]any) (int, string) {
 		if body["symbol"] == "BROKEN" {
 			return 500, `{"detail":"strategy blew up"}`
 		}
 		return 200, barAnswer(bar.Format(time.RFC3339), 100)
 	})
-	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
 	svc.now = fixedClock(now)
 	err := svc.Tick(context.Background())
 	if err == nil {
 		t.Fatal("a failing runtime must be reported, got a clean tick")
 	}
-	var stored map[string]float64
-	if err := pool.QueryRow(context.Background(),
-		`SELECT last_bar_at FROM strategy_runtime WHERE id=$1`, healthyID).Scan(&stored); err != nil {
-		t.Fatalf("read cursor: %v", err)
-	}
-	if stored["SBER"] != float64(bar.Unix()) {
-		t.Fatalf("healthy cursor %v, want %d despite the other runtime failing",
-			stored["SBER"], bar.Unix())
+	cursors := readCursors(t, pool, healthyID)
+	if cursors["SBER"].BarTime != bar.Unix() {
+		t.Fatalf("healthy cursor %+v, want bar %d despite the other runtime failing",
+			cursors["SBER"], bar.Unix())
 	}
 }
 
@@ -231,36 +270,147 @@ func TestTickKeepsCursorsOfEarlierInstruments(t *testing.T) {
 	owner := quoteUser(t, pool, "partial-instrument", "trader")
 	hash := "partial-instrument-hash"
 	insertVersion(t, pool, &owner.ID, hash)
+	rdb := controlRedis(t)
 	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
 	runtimeID := insertRuntime(t, pool, runtimeSpec{
 		userID:      &owner.ID,
 		versionHash: hash,
-		instruments: `[{"symbol":"AAA","timeframe":"1min"},{"symbol":"BBB","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"AAA"},{"symbol":"BBB"}]`,
 	})
 	bar := now.Add(-time.Minute)
+	updated := now.Add(-10 * time.Second)
+	seedSnapshot(t, rdb, "AAA", openBar(bar, 100), updated, false)
+	seedSnapshot(t, rdb, "BBB", openBar(bar, 100), updated, false)
 	runtimeClient, _ := newFakeRuntime(t, func(body map[string]any) (int, string) {
 		if body["symbol"] == "BBB" {
 			return 500, `{"detail":"indicator exploded"}`
 		}
 		return 200, barAnswer(bar.Format(time.RFC3339), 100)
 	})
-	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
 	svc.now = fixedClock(now)
 	tickErr := svc.Tick(context.Background())
-	var stored map[string]float64
-	if err := pool.QueryRow(context.Background(),
-		`SELECT last_bar_at FROM strategy_runtime WHERE id=$1`, runtimeID).Scan(&stored); err != nil {
-		t.Fatalf("read cursor: %v", err)
-	}
-	if stored["AAA"] != float64(bar.Unix()) {
-		t.Fatalf("cursor of the succeeded instrument %v, want %d",
-			stored["AAA"], bar.Unix())
+	cursors := readCursors(t, pool, runtimeID)
+	if cursors["AAA"].BarTime != bar.Unix() {
+		t.Fatalf("cursor of the succeeded instrument %+v, want %d",
+			cursors["AAA"], bar.Unix())
 	}
 	if tickErr == nil {
 		t.Fatal("the failing instrument must be reported")
 	}
-	if _, ok := stored["BBB"]; ok {
-		t.Fatalf("the failing instrument must not advance its cursor: %v", stored)
+	if _, ok := cursors["BBB"]; ok {
+		t.Fatalf("the failing instrument must not advance its cursor: %v", cursors)
+	}
+}
+
+// TestTickReactsToFormingTickUpdates proves the coordinator evaluates the
+// forming snapshot on every changed tick, not only on a closed minute.
+func TestTickReactsToFormingTickUpdates(t *testing.T) {
+	pool := controlPool(t)
+	rdb := controlRedis(t)
+	owner := quoteUser(t, pool, "tick-forming", "trader")
+	hash := "tick-forming-hash"
+	insertVersion(t, pool, &owner.ID, hash)
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+	runtimeID := insertRuntime(t, pool, runtimeSpec{
+		userID:      &owner.ID,
+		versionHash: hash,
+		instruments: `[{"symbol":"SBER"}]`,
+	})
+	bar := now.Add(-30 * time.Second).Truncate(time.Minute)
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 100), now.Add(-20*time.Second), false)
+	runtimeClient, fake := newFakeRuntime(t, func(map[string]any) (int, string) {
+		return 200, barAnswer(bar.Format(time.RFC3339), 100)
+	})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
+	svc.now = fixedClock(now)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("first tick: %v", err)
+	}
+
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 101), now.Add(-5*time.Second), false)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	seen := fake.seen()
+	if len(seen) != 2 {
+		t.Fatalf("runtime calls %d, want 2 for two ticks of the same forming minute", len(seen))
+	}
+	if _, ok := seen[0]["timeframe"]; ok {
+		t.Fatalf("live request must not carry a timeframe: %v", seen[0])
+	}
+	tick, ok := seen[1]["tick"].(map[string]any)
+	if !ok || tick["close"] != float64(101) {
+		t.Fatalf("second tick payload %v", seen[1]["tick"])
+	}
+	cursors := readCursors(t, pool, runtimeID)
+	if cursors["SBER"].UpdatedAt != now.Add(-5*time.Second).Unix() {
+		t.Fatalf("cursor %+v, want the newest tick time", cursors["SBER"])
+	}
+}
+
+// TestTickSkipsUnchangedSnapshot proves an unchanged live snapshot is not
+// re-evaluated on every coordinator poll.
+func TestTickSkipsUnchangedSnapshot(t *testing.T) {
+	pool := controlPool(t)
+	rdb := controlRedis(t)
+	owner := quoteUser(t, pool, "tick-unchanged", "trader")
+	hash := "tick-unchanged-hash"
+	insertVersion(t, pool, &owner.ID, hash)
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+	bar := now.Add(-time.Minute)
+	insertRuntime(t, pool, runtimeSpec{
+		userID:      &owner.ID,
+		versionHash: hash,
+		instruments: `[{"symbol":"SBER"}]`,
+	})
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 100), now.Add(-10*time.Second), false)
+	runtimeClient, fake := newFakeRuntime(t, func(map[string]any) (int, string) {
+		return 200, barAnswer(bar.Format(time.RFC3339), 100)
+	})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
+	svc.now = fixedClock(now)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("first tick: %v", err)
+	}
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	if seen := fake.seen(); len(seen) != 1 {
+		t.Fatalf("runtime calls %d, want 1 for an unchanged snapshot", len(seen))
+	}
+}
+
+// TestTickIgnoresStaleSnapshotOnStartup proves an old closed snapshot left in
+// Redis is recorded but never turned into a trading decision.
+func TestTickIgnoresStaleSnapshotOnStartup(t *testing.T) {
+	pool := controlPool(t)
+	rdb := controlRedis(t)
+	owner := quoteUser(t, pool, "tick-stale-startup", "trader")
+	hash := "tick-stale-startup-hash"
+	insertVersion(t, pool, &owner.ID, hash)
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+	runtimeID := insertRuntime(t, pool, runtimeSpec{
+		userID:      &owner.ID,
+		versionHash: hash,
+		instruments: `[{"symbol":"SBER"}]`,
+	})
+	oldBar := now.Add(-2 * time.Hour).Truncate(time.Minute)
+	seedSnapshot(t, rdb, "SBER", openBar(oldBar, 100), now.Add(-2*time.Hour), true)
+	runtimeClient, fake := newFakeRuntime(t, func(map[string]any) (int, string) {
+		return 200, barAnswer(oldBar.Format(time.RFC3339), 100,
+			`{"action":"enter","side":"long","stop_loss":95}`)
+	})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
+	svc.now = fixedClock(now)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if seen := fake.seen(); len(seen) != 0 {
+		t.Fatalf("a stale startup snapshot called the runtime: %v", seen)
+	}
+	if cursors := readCursors(t, pool, runtimeID); cursors["SBER"].BarTime != oldBar.Unix() {
+		t.Fatalf("stale cursor not recorded: %+v", cursors)
 	}
 }
 
@@ -357,16 +507,18 @@ func TestTickMoveSLBeRoutesToModify(t *testing.T) {
 		userID:      &owner.ID,
 		accountID:   &accountID,
 		versionHash: hash,
-		instruments: `[{"symbol":"SBER","timeframe":"1min"}]`,
+		instruments: `[{"symbol":"SBER"}]`,
 		mode:        "autopilot",
 	})
 	positionID := insertPosition(t, pool, runtimeID, "SBER", "long", 10, 100, floatPtr(95), floatPtr(120))
+	rdb := controlRedis(t)
 	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
 	bar := now.Add(-time.Minute)
+	seedSnapshot(t, rdb, "SBER", openBar(bar, 110), now.Add(-10*time.Second), false)
 	runtimeClient, _ := newFakeRuntime(t, func(map[string]any) (int, string) {
 		return 200, barAnswer(bar.Format(time.RFC3339), 110, `{"action":"move_sl_be"}`)
 	})
-	svc := NewControl(ControlConfig{Pool: pool, Runtime: runtimeClient, Tick: time.Second})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
 	svc.now = fixedClock(now)
 	if err := svc.Tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)

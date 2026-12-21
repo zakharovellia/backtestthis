@@ -50,7 +50,6 @@ export interface BacktestRunSummary {
   versionHash: string
   symbol: string
   exchange: string | null
-  timeframe: string
   dateFrom: string
   dateTo: string
   status: BacktestStatus
@@ -279,7 +278,6 @@ function parseRunSummary(raw: unknown): BacktestRunSummary {
     versionHash: text(record.version_hash),
     symbol: text(record.symbol),
     exchange: optionalText(record.exchange),
-    timeframe: text(record.timeframe),
     dateFrom: text(record.date_from),
     dateTo: text(record.date_to),
     status: parseBacktestStatus(record.status),
@@ -628,39 +626,6 @@ export function sortTrades(
     if (key === 'exitTime') return compareTimestamps(a.exitTime, b.exitTime) * sign
     return (a.ordinal - b.ordinal) * sign
   })
-}
-
-export function intervalForTimeframe(timeframe: string): string {
-  switch (timeframe.trim().toUpperCase()) {
-    case 'M1':
-    case '1MIN':
-      return '1min'
-    case 'M3':
-    case '3MIN':
-      return '3min'
-    case 'M5':
-    case '5MIN':
-      return '5min'
-    case 'M15':
-    case '15MIN':
-      return '15min'
-    case 'M30':
-    case '30MIN':
-      return '30min'
-    case 'H1':
-    case '1H':
-      return '1h'
-    case 'H2':
-    case '2H':
-      return '2h'
-    case 'H4':
-    case '4H':
-      return '4h'
-    case 'D1':
-    case '1D':
-    default:
-      return '1D'
-  }
 }
 
 /// FetchQuotes answers 422 above this many bars in the requested range.

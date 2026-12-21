@@ -48,7 +48,6 @@ export interface StartBacktestInstrument {
 export interface StartBacktestPayload {
   versionHash: string
   instruments: StartBacktestInstrument[]
-  timeframe: string
   dateFrom: string
   dateTo: string
   initialCapital: number
@@ -98,7 +97,6 @@ export async function startBacktest(payload: StartBacktestPayload): Promise<Star
   const body: Record<string, unknown> = {
     version_hash: payload.versionHash,
     instruments: payload.instruments,
-    timeframe: payload.timeframe,
     date_from: payload.dateFrom,
     date_to: payload.dateTo,
     initial_capital: payload.initialCapital,

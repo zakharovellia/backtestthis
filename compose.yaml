@@ -105,7 +105,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
-      LIVE_TICK_SECONDS: ${LIVE_TICK_SECONDS:-15}
+      LIVE_TICK_SECONDS: ${LIVE_TICK_SECONDS:-1}
     volumes:
       # Общий каталог репозиториев code418 (хост /opt/code418/repos): бэкенд
       # читает оттуда смерженный код новых стратегий для импорта в runtime.

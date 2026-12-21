@@ -19,11 +19,6 @@ import { trapDialogTab } from './dialogFocus'
 import { MAX_LIVE_INSTRUMENTS } from './liveInstruments'
 import './live.css'
 
-// Таймфреймы, которые принимает StartLiveStrategy (timeframeSecs в
-// backend/internal/backend/live/control.go). Значение хранится как передано.
-const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
-const DEFAULT_TIMEFRAME = 'M5'
-
 function symbolKey(symbol: string): string {
   return symbol.trim().toUpperCase()
 }
@@ -58,7 +53,6 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
   const [loadingVersions, setLoadingVersions] = useState(false)
   const [versionHash, setVersionHash] = useState('')
   const [name, setName] = useState('')
-  const [timeframe, setTimeframe] = useState(DEFAULT_TIMEFRAME)
   const [mode, setMode] = useState<ExecutionMode>('confirm')
   const [accountId, setAccountId] = useState('')
   const [instruments, setInstruments] = useState<LiveInstrumentInput[]>([])
@@ -205,7 +199,6 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
       const card = await startLiveStrategy({
         versionHash,
         instruments,
-        timeframe,
         executionMode: mode,
         name: name.trim() || undefined,
         accountId: accountId || undefined,
@@ -308,21 +301,6 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
             </label>
 
             <div className="lv-start-row">
-              <label className="lv-start-field">
-                <span className="lv-start-label">{t('live.start.timeframe')}</span>
-                <select
-                  className="input lv-inst-select"
-                  value={timeframe}
-                  onChange={(event) => setTimeframe(event.target.value)}
-                >
-                  {TIMEFRAMES.map((item) => (
-                    <option key={item} value={item}>
-                      {item}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
               <label className="lv-start-field">
                 <span className="lv-start-label">{t('live.start.account')}</span>
                 <select

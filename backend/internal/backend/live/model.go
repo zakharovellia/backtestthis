@@ -15,11 +15,10 @@ import (
 )
 
 // Instrument is one watched symbol of a strategy, in the stored
-// instruments shape {"symbol","timeframe"}. The exchange of the input is
-// only used to resolve the catalog row and is not stored.
+// instruments shape {"symbol"}. The exchange of the input is only used to
+// resolve the catalog row and is not stored.
 type Instrument struct {
-	Symbol    string  `json:"symbol"`
-	Timeframe *string `json:"timeframe"`
+	Symbol string `json:"symbol"`
 }
 
 // Strategy is a row of backtestthis.strategy_runtime.

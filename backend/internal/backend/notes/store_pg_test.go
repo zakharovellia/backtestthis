@@ -16,7 +16,7 @@ import (
 
 // newPgStore connects to TEST_DATABASE_URL with the backend's search_path
 // and empties the notes table. Without the variable the tests skip; apply
-// sql/backend/003_workspace.sql first so the backtestthis schema has the
+// sql/backend/001_init.sql first so the backtestthis schema has the
 // workspace tables.
 func newPgStore(t *testing.T) (*notes.PgStore, *pgxpool.Pool) {
 	t.Helper()

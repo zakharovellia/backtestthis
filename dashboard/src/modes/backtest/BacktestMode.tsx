@@ -74,7 +74,6 @@ import {
   QUOTE_BAR_LIMIT,
   boundQuoteWindow,
   eventKindFilter,
-  intervalForTimeframe,
   mergeEventsPage,
   periodRange,
   quoteWindowBounds,
@@ -254,7 +253,6 @@ export function BacktestMode({
     templateId: '',
     symbol: readStoredString('bt.symbol'),
     exchange: readStoredString('bt.exchange'),
-    timeframe: 'H1',
     dateFrom: initialRange.from,
     dateTo: initialRange.to,
     capital: '1000000',
@@ -588,10 +586,6 @@ export function BacktestMode({
             Object.entries(indicatorBase).map(([alias, values]) => [alias, { ...values }]),
           ),
         )
-        const timeframes = detail?.timeframes ?? []
-        setForm((current) =>
-          timeframes.length ? { ...current, timeframe: timeframes[0] } : current,
-        )
       })
       .catch((error) => {
         if (cancelled) return
@@ -617,7 +611,7 @@ export function BacktestMode({
   /// равно отказал — показываем результаты с пометкой о недоступных свечах.
   const loadQuotes = useCallback(
     async (run: BacktestRun): Promise<{ candles: Quote[]; notice: QuoteWindowNotice | null }> => {
-      const interval = intervalForTimeframe(run.timeframe)
+      const interval = '1min'
       const requested = quoteWindowBounds(run.dateFrom, run.dateTo)
       const window = boundQuoteWindow(requested, interval)
       const clipped: QuoteWindowNotice | null =
@@ -883,7 +877,6 @@ export function BacktestMode({
           versionHash: response.versionHash,
           symbol: instrument?.symbol ?? '',
           exchange: instrument?.exchange || null,
-          timeframe: payload.timeframe,
           dateFrom: payload.dateFrom,
           dateTo: payload.dateTo,
           status: 'pending',
@@ -938,7 +931,6 @@ export function BacktestMode({
     const payload: StartBacktestPayload = {
       versionHash: form.versionHash,
       instruments: instrumentPayload(launchInstruments),
-      timeframe: form.timeframe,
       dateFrom: form.dateFrom,
       dateTo: form.dateTo,
       initialCapital: Number(form.capital) || 0,
@@ -961,7 +953,6 @@ export function BacktestMode({
     const payload: StartBacktestPayload = {
       versionHash: run.versionHash,
       instruments: instrumentPayload(instruments),
-      timeframe: run.timeframe,
       dateFrom: run.dateFrom,
       dateTo: run.dateTo,
       initialCapital: run.initialCapital,

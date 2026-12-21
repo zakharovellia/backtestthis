@@ -64,8 +64,8 @@ func seedStrategy(ctx context.Context, t *testing.T, pool *pgxpool.Pool, owner u
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO strategy_versions (version_hash, strategy_id, source, timeframes, indicators_manifest)
-		VALUES ($1, $2, 'local M={} return M', ARRAY['H1'], $3)`,
+		`INSERT INTO strategy_versions (version_hash, strategy_id, source, indicators_manifest)
+		VALUES ($1, $2, 'local M={} return M', $3)`,
 		hash, id, `[{"alias":"fast","indicator":"sma","indicator_kind":"system","name":"sma","params":{},"params_schema":[],"ordinal":1}]`); err != nil {
 		t.Fatal(err)
 	}
