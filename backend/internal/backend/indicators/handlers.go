@@ -221,19 +221,20 @@ func (h *Handlers) FetchDefinitions(w http.ResponseWriter, r *http.Request) {
 			definitions = append(definitions, def)
 		}
 	}
-	if includeUser && len(catalog.UserIndicators) > 0 {
+	if includeUser && len(catalog.UserIndicators) > 0 && h.Scope != nil {
 		visible, err := h.visibleIndicators(r.Context(), actor)
 		if err != nil {
 			slog.Error("indicator visibility lookup failed", "error", err)
 			web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
 			return
 		}
+		isAdmin := actor.Kind == auth.KindSession && actor.User != nil && actor.User.Role == "admin"
 		for _, item := range catalog.UserIndicators {
 			def, ok := normalizeDefinition(item, "user")
 			if !ok {
 				continue
 			}
-			if code, _ := def["code"].(string); visible[code] {
+			if code, _ := def["code"].(string); isAdmin || visible[code] {
 				definitions = append(definitions, def)
 			}
 		}

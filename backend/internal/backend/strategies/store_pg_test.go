@@ -2,10 +2,13 @@ package strategies_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -187,4 +190,176 @@ func TestStrategyReadAccess(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCreateAndActivateStrategyVersion(t *testing.T) {
+	ctx := context.Background()
+	svc, pool := newPgService(t)
+	owner := pgUser(ctx, t, pool, "ver-owner", "researcher")
+	stranger := pgUser(ctx, t, pool, "ver-stranger", "researcher")
+	stratID, hash1 := seedStrategy(ctx, t, pool, owner.ID, "Waves", false)
+
+	// Stranger cannot add or activate versions.
+	if _, err := svc.CreateVersion(ctx, sessionActor(stranger), strategies.CreateStrategyVersionInput{
+		StrategyID: stratID,
+		Source:     "local M={} -- hacked\nreturn M",
+	}); !errors.Is(err, strategies.ErrNotFound) {
+		t.Fatalf("stranger CreateVersion err %v, want ErrNotFound", err)
+	}
+
+	// Owner creates a second version; indicators manifest is inherited when omitted.
+	newDesc := "Updated description"
+	v2, err := svc.CreateVersion(ctx, sessionActor(owner), strategies.CreateStrategyVersionInput{
+		StrategyID:  stratID,
+		Source:      "local M={}\nfunction M.on_bar() end\nreturn M",
+		Description: &newDesc,
+	})
+	if err != nil {
+		t.Fatalf("CreateVersion: %v", err)
+	}
+	if v2.VersionHash == hash1 || !v2.IsActive {
+		t.Fatalf("unexpected v2: %+v (old %s)", v2, hash1)
+	}
+	if len(v2.Indicators) != 1 || v2.Indicators[0].Alias != "fast" {
+		t.Fatalf("expected inherited indicators, got %+v", v2.Indicators)
+	}
+
+	// Versions list returns both with v2 active.
+	versions, err := svc.Versions(ctx, sessionActor(owner), stratID)
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("Versions = %+v, %v", versions, err)
+	}
+
+	// Owner can switch active version back to hash1.
+	if _, err := svc.ActivateVersion(ctx, sessionActor(stranger), strategies.ActivateStrategyVersionInput{
+		StrategyID: stratID, VersionHash: hash1,
+	}); !errors.Is(err, strategies.ErrNotFound) {
+		t.Fatalf("stranger ActivateVersion err %v, want ErrNotFound", err)
+	}
+	activated, err := svc.ActivateVersion(ctx, sessionActor(owner), strategies.ActivateStrategyVersionInput{
+		StrategyID: stratID, VersionHash: hash1,
+	})
+	if err != nil {
+		t.Fatalf("ActivateVersion: %v", err)
+	}
+	if activated.ActiveVersionHash == nil || *activated.ActiveVersionHash != hash1 {
+		t.Fatalf("active version = %v, want %s", activated.ActiveVersionHash, hash1)
+	}
+	if activated.Description != newDesc {
+		t.Fatalf("description = %q, want %q", activated.Description, newDesc)
+	}
+}
+
+func TestGenerateRevisionCreatesNewVersion(t *testing.T) {
+	ctx := context.Background()
+	_, pool := newPgService(t)
+	owner := pgUser(ctx, t, pool, "rev-owner", "researcher")
+	stranger := pgUser(ctx, t, pool, "rev-stranger", "researcher")
+	stratID, hash1 := seedStrategy(ctx, t, pool, owner.ID, "Krechetov", false)
+
+	var mu sync.Mutex
+	var postedBody string
+	taskState := "running"
+	newSource := "local M={}\nM.meta={name='Krechetov v2'}\nfunction M.on_bar(s,b,c) end\nreturn M"
+
+	fake418 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/api/tasks" {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			postedBody, _ = payload["body"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": "T-42", "state": "queued", "attempts": 1})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/tasks/T-42" {
+			report := ""
+			if taskState == "merged" {
+				draft, _ := json.Marshal(map[string]any{
+					"name":        "Krechetov",
+					"description": "Revised",
+					"source":      newSource,
+					"warmup_bars": 80,
+				})
+				report = "Готово.\n```json\n" + string(draft) + "\n```"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "T-42", "state": taskState, "attempts": 1, "last_report": report,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fake418.Close()
+
+	svc := strategies.NewService(pool, strategies.Code418Config{
+		URL:   fake418.URL,
+		Token: "test-token",
+		Repo:  "backtestthis",
+	})
+	sidStr := stratID.String()
+
+	// Stranger cannot revise someone else's strategy.
+	if _, err := svc.Generate(ctx, sessionActor(stranger), strategies.GenerateInput{
+		Prompt:     "Добавь фильтр тренда по EMA 200",
+		StrategyID: &sidStr,
+	}); !errors.Is(err, strategies.ErrNotFound) {
+		t.Fatalf("stranger Generate revision err %v, want ErrNotFound", err)
+	}
+
+	// Owner starts revision.
+	started, err := svc.Generate(ctx, sessionActor(owner), strategies.GenerateInput{
+		Prompt:     "Добавь фильтр тренда по EMA 200",
+		StrategyID: &sidStr,
+	})
+	if err != nil {
+		t.Fatalf("Generate revision: %v", err)
+	}
+	taskID := started["task_id"].(uuid.UUID)
+
+	mu.Lock()
+	bodyCopy := postedBody
+	mu.Unlock()
+	if !strings.Contains(bodyCopy, "local M={} return M") || !strings.Contains(bodyCopy, "Добавь фильтр тренда по EMA 200") {
+		t.Fatalf("code418 body missing base source or user prompt: %s", bodyCopy)
+	}
+
+	// While running, List marks the strategy as implementing.
+	list, err := svc.List(ctx, sessionActor(owner))
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List while running = %+v, %v", list, err)
+	}
+	if list[0].GenerationStatus == nil || *list[0].GenerationStatus != "implementing" {
+		t.Fatalf("expected implementing status on strategy, got %+v", list[0].GenerationStatus)
+	}
+
+	// Complete task in code418 -> FetchGeneration imports a NEW version on stratID.
+	mu.Lock()
+	taskState = "merged"
+	mu.Unlock()
+
+	gen, err := svc.FetchGeneration(ctx, sessionActor(owner), taskID)
+	if err != nil {
+		t.Fatalf("FetchGeneration: %v", err)
+	}
+	if gen.Status != "done" {
+		t.Fatalf("generation status = %s, want done (err=%s)", gen.Status, string(gen.Error))
+	}
+	var draft map[string]any
+	if err := json.Unmarshal(gen.Draft, &draft); err != nil {
+		t.Fatalf("unmarshal draft: %v", err)
+	}
+	newHash, _ := draft["version_hash"].(string)
+	if newHash == "" || newHash == hash1 {
+		t.Fatalf("expected new version_hash != %s, got %q", hash1, newHash)
+	}
+
+	versions, err := svc.Versions(ctx, sessionActor(owner), stratID)
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("expected 2 versions after revision, got %+v (%v)", versions, err)
+	}
+	vNew, err := svc.Version(ctx, sessionActor(owner), newHash)
+	if err != nil || !vNew.IsActive || vNew.Source == nil || *vNew.Source != newSource || vNew.WarmupBars != 80 {
+		t.Fatalf("unexpected imported version: %+v (%v)", vNew, err)
+	}
 }

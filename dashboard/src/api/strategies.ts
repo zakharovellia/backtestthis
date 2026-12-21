@@ -203,6 +203,22 @@ export interface CreateStrategyPayload {
   }
 }
 
+export interface CreateStrategyVersionPayload {
+  strategyId: string
+  source: string
+  strategyParamsSchema?: ParamSchemaItem[]
+  indicators?: Array<{
+    alias: string
+    indicator: string
+    params: Record<string, unknown>
+    ordinal?: number
+  }>
+  warmupBars?: number
+  activate?: boolean
+  name?: string
+  description?: string
+}
+
 export interface UpdateStrategyPayload {
   id: string
   name?: string
@@ -261,6 +277,37 @@ export async function createStrategy(payload: CreateStrategyPayload): Promise<St
   return parseStrategy(data)
 }
 
+export async function createStrategyVersion(
+  payload: CreateStrategyVersionPayload,
+): Promise<StrategyVersion | null> {
+  const body: Record<string, unknown> = {
+    strategy_id: payload.strategyId,
+    source: payload.source,
+  }
+  if (payload.warmupBars !== undefined) body.warmup_bars = payload.warmupBars
+  if (payload.activate !== undefined) body.activate = payload.activate
+  if (payload.name !== undefined) body.name = payload.name
+  if (payload.description !== undefined) body.description = payload.description
+  if (payload.strategyParamsSchema) {
+    body.strategy_params_schema =
+      payload.strategyParamsSchema.map(serializeParamSchemaItem)
+  }
+  if (payload.indicators) body.indicators = payload.indicators
+  const { data } = await apiClient.post<unknown>('/api/CreateStrategyVersion', body)
+  return parseStrategyVersion(data)
+}
+
+export async function activateStrategyVersion(
+  strategyId: string,
+  versionHash: string,
+): Promise<Strategy | null> {
+  const { data } = await apiClient.post<unknown>('/api/ActivateStrategyVersion', {
+    strategy_id: strategyId,
+    version_hash: versionHash,
+  })
+  return parseStrategy(data)
+}
+
 export async function updateStrategy(payload: UpdateStrategyPayload): Promise<Strategy | null> {
   const { data } = await apiClient.put<unknown>('/api/UpdateStrategy', payload)
   return parseStrategy(data)
@@ -302,6 +349,7 @@ export interface StrategyGeneration {
 export interface GenerateStrategyPayload {
   prompt: string
   strategyId?: string
+  baseVersionHash?: string
   symbol?: string
 }
 
@@ -355,6 +403,7 @@ export async function generateStrategy(
 ): Promise<GenerateStrategyResult | null> {
   const body: Record<string, unknown> = { prompt: payload.prompt }
   if (payload.strategyId) body.strategy_id = payload.strategyId
+  if (payload.baseVersionHash) body.base_version_hash = payload.baseVersionHash
   if (payload.symbol) body.symbol = payload.symbol
   const { data } = await apiClient.post<unknown>('/api/GenerateStrategy', body)
   if (!isRecord(data)) return null

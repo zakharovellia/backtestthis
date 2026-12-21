@@ -1438,6 +1438,8 @@ pub fn compute_series_blocking(
     program.prepare_htf(&bars);
     let root_indices = program.roots.clone();
     let mut points: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
+    let mut segments: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
+    let mut segment_ordinals: Vec<HashMap<i64, usize>> = vec![HashMap::new(); root_indices.len()];
     let out_keys: Vec<Vec<String>> = root_indices
         .iter()
         .map(|idx| program.node_output_keys(*idx))
@@ -1453,6 +1455,27 @@ pub fn compute_series_blocking(
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         for (ri, node_idx) in root_indices.iter().enumerate() {
             let raw = program.node_last_value(*node_idx);
+            if let Value::Object(m) = &raw {
+                if let Some(Value::Array(arr)) = m.get("segments") {
+                    for seg in arr {
+                        push_segment(&mut segments[ri], &mut segment_ordinals[ri], seg);
+                    }
+                } else if m.contains_key("p1")
+                    && m.contains_key("n1")
+                    && m.contains_key("p2")
+                    && m.contains_key("n2")
+                {
+                    push_segment(&mut segments[ri], &mut segment_ordinals[ri], &raw);
+                }
+            } else if let Value::Array(arr) = &raw {
+                for seg in arr {
+                    if let Value::Object(m) = seg {
+                        if m.contains_key("p1") && m.contains_key("n1") {
+                            push_segment(&mut segments[ri], &mut segment_ordinals[ri], seg);
+                        }
+                    }
+                }
+            }
             let mut values = Map::new();
             let keys = &out_keys[ri];
             if let Value::Object(m) = &raw {
@@ -1474,7 +1497,8 @@ pub fn compute_series_blocking(
                 .get(ri)
                 .cloned()
                 .unwrap_or_else(|| vec!["value".to_string()]);
-            serde_json::json!({
+            let segs = segments.get(ri).cloned().unwrap_or_default();
+            let mut obj = serde_json::json!({
                 "instance_id": item.instance_id,
                 "code": item.code,
                 "kind": if art.is_native { "system" } else { "user" },
@@ -1483,7 +1507,13 @@ pub fn compute_series_blocking(
                 "outputs": keys,
                 "params": item.params,
                 "points": points.get(ri).cloned().unwrap_or_default(),
-            })
+            });
+            if art.output_type == "segments" || !segs.is_empty() {
+                if let Value::Object(ref mut m) = obj {
+                    m.insert("segments".to_string(), Value::Array(segs));
+                }
+            }
+            obj
         })
         .collect();
     let response = serde_json::json!({
@@ -1506,6 +1536,23 @@ pub fn compute_series_blocking(
         });
     }
     Ok(response)
+}
+
+fn push_segment(out: &mut Vec<Value>, by_ordinal: &mut HashMap<i64, usize>, seg: &Value) {
+    if !seg.is_object() {
+        return;
+    }
+    if let Some(ord) = seg.get("ordinal").and_then(|v| v.as_i64()) {
+        if let Some(&idx) = by_ordinal.get(&ord) {
+            out[idx] = seg.clone();
+            return;
+        }
+        let idx = out.len();
+        by_ordinal.insert(ord, idx);
+        out.push(seg.clone());
+    } else if out.last() != Some(seg) {
+        out.push(seg.clone());
+    }
 }
 
 pub fn default_params(schema: &Value) -> Map<String, Value> {

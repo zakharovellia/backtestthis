@@ -285,10 +285,100 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 6px 10px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.03);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.045);
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+.sd-versions li.is-selected {
+  background: rgba(10, 132, 255, 0.11);
+  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.35);
+}
+
+.sd-ver-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sd-ver-badge {
+  flex: none;
+}
+
+.sd-ver-activate {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.sd-source-ver {
+  margin-left: 8px;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  color: var(--label-2);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.sv-modal {
+  width: min(820px, 100%);
+}
+
+.ns-mode-tabs {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 11px;
+  background: rgba(0, 0, 0, 0.28);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.075);
+}
+
+.ns-mode-tab {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--label-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.ns-mode-tab:hover {
+  color: var(--label);
+}
+
+.ns-mode-tab.is-active {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--label);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.ns-modal .ns-code-editor {
+  min-height: 260px;
+  max-height: 46dvh;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
 }
 
 .sd-versions code {

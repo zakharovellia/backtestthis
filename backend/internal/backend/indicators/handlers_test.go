@@ -148,6 +148,21 @@ func TestFetchDefinitionsKeepsOnlyVisibleCustomIndicators(t *testing.T) {
 		}
 	})
 
+	t.Run("an admin sees every custom indicator", func(t *testing.T) {
+		admin := auth.User{ID: uuid.New(), Login: "boss", Role: "admin"}
+		scope.asked = nil
+		scope.visible = map[string]bool{"shared_band": true}
+		rec := definitions(t, h, auth.Actor{Kind: auth.KindSession, User: &admin}, "/api/FetchIndicatorDefinitions")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("definitions %d: %s", rec.Code, rec.Body.String())
+		}
+		got := codes(t, rec)
+		want := []string{"system:rsi", "system:sma", "user:mine_only", "user:shared_band", "user:stranger_secret"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("admin definitions %v, want %v", got, want)
+		}
+	})
+
 	t.Run("a failing visibility read answers 503", func(t *testing.T) {
 		broken := &indicators.Handlers{
 			Runtime: runtimeclient.New(stub.URL),

@@ -143,6 +143,22 @@ type CreateStrategyInput struct {
 	InitialVersion CreateVersionInput `json:"initial_version"`
 }
 
+type CreateStrategyVersionInput struct {
+	StrategyID           uuid.UUID              `json:"strategy_id"`
+	Source               string                 `json:"source"`
+	StrategyParamsSchema []map[string]any       `json:"strategy_params_schema" presence:"optional"`
+	Indicators           []CreateIndicatorInput `json:"indicators" presence:"optional"`
+	WarmupBars           *int                   `json:"warmup_bars" presence:"optional"`
+	Activate             *bool                  `json:"activate" presence:"optional"`
+	Name                 *string                `json:"name" presence:"optional"`
+	Description          *string                `json:"description" presence:"optional"`
+}
+
+type ActivateStrategyVersionInput struct {
+	StrategyID  uuid.UUID `json:"strategy_id"`
+	VersionHash string    `json:"version_hash"`
+}
+
 type UpdateStrategyInput struct {
 	ID          uuid.UUID `json:"id"`
 	Name        *string   `json:"name" presence:"optional"`
@@ -173,11 +189,17 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) ([]StrategyView, e
 		       s.is_active, u.login,
 		       EXISTS(SELECT 1 FROM backtestthis.strategy_runtime sr WHERE sr.strategy_id = s.id AND sr.status = 'running') AS live,
 		       EXISTS(SELECT 1 FROM backtestthis.strategy_runtime sr WHERE sr.strategy_id = s.id AND sr.status = 'running' AND sr.execution_mode = 'autopilot') AS exec,
-		       (SELECT g.status FROM backtestthis.strategy_generations g
-		        WHERE g.strategy_id = s.id AND g.status = 'done'
-		        ORDER BY g.updated_at DESC LIMIT 1) AS gen_status
+		       gen.status AS gen_status,
+		       gen.task_id AS gen_task_id
 		FROM backtestthis.strategies s
 		LEFT JOIN backtestthis.users u ON u.id = s.owner_user_id
+		LEFT JOIN LATERAL (
+			SELECT g.status, g.task_id
+			FROM backtestthis.strategy_generations g
+			WHERE g.strategy_id = s.id AND g.status IN ('pending', 'running', 'done')
+			ORDER BY CASE WHEN g.status IN ('pending', 'running') THEN 0 ELSE 1 END, g.updated_at DESC
+			LIMIT 1
+		) gen ON true
 		WHERE s.is_active AND ($1::uuid IS NULL OR s.owner_user_id = $1 OR s.is_public OR $2::bool)
 		ORDER BY s.created_at DESC, s.name`, userID, includeAll)
 	if err != nil {
@@ -190,14 +212,22 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) ([]StrategyView, e
 		var ownerID *uuid.UUID
 		var login *string
 		var genStatus *string
+		var genTaskID *uuid.UUID
 		if err := rows.Scan(&v.ID, &v.Name, &v.Description, &ownerID, &v.IsPublic,
-			&v.ActiveVersionHash, &v.IsActive, &login, &v.IsLiveTradingOn, &v.IsExecutionOn, &genStatus); err != nil {
+			&v.ActiveVersionHash, &v.IsActive, &login, &v.IsLiveTradingOn, &v.IsExecutionOn, &genStatus, &genTaskID); err != nil {
 			return nil, err
 		}
 		v.Owner = login
-		if genStatus != nil && *genStatus == "done" {
-			status := "implemented"
-			v.GenerationStatus = &status
+		if genStatus != nil {
+			switch *genStatus {
+			case "pending", "running":
+				status := "implementing"
+				v.GenerationStatus = &status
+				v.GenerationTaskID = genTaskID
+			case "done":
+				status := "implemented"
+				v.GenerationStatus = &status
+			}
 		}
 		out = append(out, v)
 	}
@@ -397,16 +427,9 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, in CreateStrateg
 	return s.createForUser(ctx, user, in)
 }
 
-func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateStrategyInput) (StrategyView, error) {
-	name := strings.TrimSpace(in.Name)
-	if name == "" || len([]rune(name)) > 120 {
-		return StrategyView{}, &ValidationError{"Имя стратегии должно быть от 1 до 120 символов"}
-	}
-	if strings.TrimSpace(in.InitialVersion.Source) == "" {
-		return StrategyView{}, &ValidationError{"Исходный код стратегии не может быть пустым"}
-	}
-	indicators := make([]IndicatorManifest, 0, len(in.InitialVersion.Indicators))
-	for i, item := range in.InitialVersion.Indicators {
+func buildIndicatorManifest(items []CreateIndicatorInput) []IndicatorManifest {
+	indicators := make([]IndicatorManifest, 0, len(items))
+	for i, item := range items {
 		ordinal := item.Ordinal
 		if ordinal == 0 {
 			ordinal = i + 1
@@ -424,6 +447,25 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 			Name: item.Indicator, Params: params, ParamsSchema: []map[string]any{}, Ordinal: ordinal,
 		})
 	}
+	return indicators
+}
+
+func canWriteStrategy(user auth.User, owner *uuid.UUID) bool {
+	return user.Role == "admin" || (owner != nil && *owner == user.ID)
+}
+
+func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateStrategyInput) (StrategyView, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" || len([]rune(name)) > 120 {
+		return StrategyView{}, &ValidationError{"Имя стратегии должно быть от 1 до 120 символов"}
+	}
+	if strings.TrimSpace(in.InitialVersion.Source) == "" {
+		return StrategyView{}, &ValidationError{"Исходный код стратегии не может быть пустым"}
+	}
+	if in.InitialVersion.WarmupBars < 0 {
+		return StrategyView{}, &ValidationError{"warmup_bars не может быть отрицательным"}
+	}
+	indicators := buildIndicatorManifest(in.InitialVersion.Indicators)
 	schemaArray := in.InitialVersion.StrategyParamsSchema
 	if schemaArray == nil {
 		schemaArray = []map[string]any{}
@@ -466,6 +508,182 @@ func (s *Service) createForUser(ctx context.Context, user auth.User, in CreateSt
 		ID: strategyID, Name: name, Description: desc, Owner: &login, IsPublic: public,
 		ActiveVersionHash: &versionHash, IsActive: true,
 	}, nil
+}
+
+// CreateVersion appends a new version to an existing strategy owned by the
+// actor (or any strategy for an admin) and activates it by default.
+func (s *Service) CreateVersion(ctx context.Context, actor auth.Actor, in CreateStrategyVersionInput) (VersionView, error) {
+	user, err := sessionUser(actor)
+	if err != nil {
+		return VersionView{}, err
+	}
+	if in.StrategyID == uuid.Nil {
+		return VersionView{}, &ValidationError{"Не указан strategy_id"}
+	}
+	var owner *uuid.UUID
+	var curName, curDesc string
+	var activeHash *string
+	err = s.pool.QueryRow(ctx, `
+		SELECT owner_user_id, name, description, active_version_hash
+		FROM backtestthis.strategies WHERE id = $1`, in.StrategyID).Scan(&owner, &curName, &curDesc, &activeHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return VersionView{}, ErrNotFound
+	}
+	if err != nil {
+		return VersionView{}, err
+	}
+	if !canWriteStrategy(user, owner) {
+		return VersionView{}, ErrNotFound
+	}
+	if strings.TrimSpace(in.Source) == "" {
+		return VersionView{}, &ValidationError{"Исходный код стратегии не может быть пустым"}
+	}
+	if in.Name != nil {
+		trimmed := strings.TrimSpace(*in.Name)
+		if trimmed == "" || len([]rune(trimmed)) > 120 {
+			return VersionView{}, &ValidationError{"Имя стратегии должно быть от 1 до 120 символов"}
+		}
+		curName = trimmed
+	}
+	if in.Description != nil {
+		curDesc = *in.Description
+	}
+	var prevWarmup int
+	var prevParams, prevManifest json.RawMessage
+	if activeHash != nil && *activeHash != "" {
+		_ = s.pool.QueryRow(ctx, `
+			SELECT warmup_bars, params_schema, indicators_manifest
+			FROM backtestthis.strategy_versions WHERE version_hash = $1 AND strategy_id = $2`,
+			*activeHash, in.StrategyID).Scan(&prevWarmup, &prevParams, &prevManifest)
+	}
+	warmup := prevWarmup
+	if in.WarmupBars != nil {
+		if *in.WarmupBars < 0 {
+			return VersionView{}, &ValidationError{"warmup_bars не может быть отрицательным"}
+		}
+		warmup = *in.WarmupBars
+	}
+	var paramsSchema []byte
+	if in.StrategyParamsSchema != nil {
+		paramsSchema, _ = json.Marshal(map[string]any{"strategy": in.StrategyParamsSchema})
+	} else if len(prevParams) > 0 && string(prevParams) != "null" {
+		paramsSchema = prevParams
+	} else {
+		paramsSchema, _ = json.Marshal(map[string]any{"strategy": []map[string]any{}})
+	}
+	var manifestJSON []byte
+	if in.Indicators != nil {
+		manifestJSON, _ = json.Marshal(buildIndicatorManifest(in.Indicators))
+	} else if len(prevManifest) > 0 && string(prevManifest) != "null" {
+		manifestJSON = prevManifest
+	} else {
+		manifestJSON = []byte("[]")
+	}
+	activate := true
+	if in.Activate != nil {
+		activate = *in.Activate
+	}
+	versionHash, err := s.insertStrategyVersion(ctx, in.StrategyID, in.Source, paramsSchema, manifestJSON, warmup, activate, in.Name != nil || in.Description != nil, curName, curDesc)
+	if err != nil {
+		return VersionView{}, err
+	}
+	return s.Version(ctx, actor, versionHash)
+}
+
+func (s *Service) insertStrategyVersion(
+	ctx context.Context,
+	strategyID uuid.UUID,
+	source string,
+	paramsSchema, manifestJSON []byte,
+	warmup int,
+	activate bool,
+	updateMeta bool,
+	name, desc string,
+) (string, error) {
+	versionHash := hashVersion(strategyID, source, paramsSchema, manifestJSON, warmup)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO backtestthis.strategy_versions
+			(version_hash, strategy_id, source, language, warmup_bars, params_schema, indicators_manifest)
+		VALUES ($1, $2, $3, 'luau', $4, $5, $6)
+		ON CONFLICT (version_hash) DO NOTHING`,
+		versionHash, strategyID, source, warmup, json.RawMessage(paramsSchema), json.RawMessage(manifestJSON))
+	if err != nil {
+		return "", err
+	}
+	if activate && updateMeta {
+		_, err = tx.Exec(ctx, `
+			UPDATE backtestthis.strategies
+			SET active_version_hash = $2, name = $3, description = $4, updated_at = now()
+			WHERE id = $1`, strategyID, versionHash, name, desc)
+	} else if activate {
+		_, err = tx.Exec(ctx, `
+			UPDATE backtestthis.strategies
+			SET active_version_hash = $2, updated_at = now()
+			WHERE id = $1`, strategyID, versionHash)
+	} else if updateMeta {
+		_, err = tx.Exec(ctx, `
+			UPDATE backtestthis.strategies
+			SET name = $2, description = $3, updated_at = now()
+			WHERE id = $1`, strategyID, name, desc)
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return versionHash, nil
+}
+
+// ActivateVersion switches the active_version_hash of a strategy to an existing version.
+func (s *Service) ActivateVersion(ctx context.Context, actor auth.Actor, in ActivateStrategyVersionInput) (StrategyView, error) {
+	user, err := sessionUser(actor)
+	if err != nil {
+		return StrategyView{}, err
+	}
+	hash := strings.TrimSpace(in.VersionHash)
+	if in.StrategyID == uuid.Nil || hash == "" {
+		return StrategyView{}, &ValidationError{"Укажите strategy_id и version_hash"}
+	}
+	var owner *uuid.UUID
+	var view StrategyView
+	err = s.pool.QueryRow(ctx, `
+		SELECT owner_user_id, name, description, is_public, active_version_hash, is_active
+		FROM backtestthis.strategies WHERE id = $1`, in.StrategyID).
+		Scan(&owner, &view.Name, &view.Description, &view.IsPublic, &view.ActiveVersionHash, &view.IsActive)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return StrategyView{}, ErrNotFound
+	}
+	if err != nil {
+		return StrategyView{}, err
+	}
+	if !canWriteStrategy(user, owner) {
+		return StrategyView{}, ErrNotFound
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM backtestthis.strategy_versions WHERE strategy_id = $1 AND version_hash = $2)`,
+		in.StrategyID, hash).Scan(&exists); err != nil {
+		return StrategyView{}, err
+	}
+	if !exists {
+		return StrategyView{}, ErrNotFound
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE backtestthis.strategies SET active_version_hash = $2, updated_at = now() WHERE id = $1`,
+		in.StrategyID, hash); err != nil {
+		return StrategyView{}, err
+	}
+	view.ID = in.StrategyID
+	view.ActiveVersionHash = &hash
+	login := user.Login
+	view.Owner = &login
+	return view, nil
 }
 
 func hashVersion(id uuid.UUID, source string, paramsSchema, manifest []byte, warmup int) string {
@@ -552,9 +770,10 @@ type Generation struct {
 }
 
 type GenerateInput struct {
-	Prompt     string  `json:"prompt"`
-	StrategyID *string `json:"strategy_id" presence:"optional"`
-	Symbol     *string `json:"symbol" presence:"optional"`
+	Prompt          string  `json:"prompt"`
+	StrategyID      *string `json:"strategy_id" presence:"optional"`
+	BaseVersionHash *string `json:"base_version_hash" presence:"optional"`
+	Symbol          *string `json:"symbol" presence:"optional"`
 }
 
 func (s *Service) code418Ready() bool {
@@ -608,6 +827,33 @@ func generationPrompt(prompt string, taskID uuid.UUID) string {
 {"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
 8. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
 `, prompt, rel, rel)
+}
+
+func revisionPrompt(name, description, baseHash, baseSource, changes string, taskID uuid.UUID) string {
+	rel := "strategies/" + taskID.String()
+	return fmt.Sprintf(`Ты дорабатываешь существующую торговую стратегию «%s» для платформы backtestthis на языке Luau (создание новой версии на основе версии %s).
+
+Текущее описание стратегии:
+%s
+
+Текущий исходный код (strategy.luau):
+`+"```lua\n%s\n```"+`
+
+Запрошенные изменения пользователя:
+%s
+
+Требования к результату:
+1. Создай в корне репозитория файл %s/strategy.luau с обновлённым кодом стратегии и файл %s/manifest.json с обновлёнными метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
+2. Сохрани рабочую структуру и параметры стратегии, внеся запрошенные изменения.
+3. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
+4. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest (удали legacy M.meta.timeframes, если он был). Если индикатору нужен старший таймфрейм, передай opts.timeframe в ctx.indicator.
+5. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
+6. В M.init(ctx) запроси индикаторы через ctx.indicator(code, params, opts) (доступны стандартные: sma, ema, rsi, macd, bollinger, atr, donchian, adx, stochastic, williams_r, cci, mfi, obv, session_vwap, swings, keltner, supertrend).
+7. В on_bar используй ctx:position(), ctx:enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop.
+8. manifest.json содержит JSON:
+{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
+9. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст обновлённого strategy.luau).
+`, name, baseHash, description, baseSource, changes, rel, rel)
 }
 
 type code418Task struct {
@@ -681,10 +927,46 @@ func (s *Service) Generate(ctx context.Context, actor auth.Actor, in GenerateInp
 		return nil, ErrNotConfigured
 	}
 	var strategyID *uuid.UUID
-	if in.StrategyID != nil && *in.StrategyID != "" {
-		if id, err := uuid.Parse(*in.StrategyID); err == nil {
-			strategyID = &id
+	var revName, revDesc, revHash, revSource string
+	if in.StrategyID != nil && strings.TrimSpace(*in.StrategyID) != "" {
+		id, err := uuid.Parse(strings.TrimSpace(*in.StrategyID))
+		if err != nil {
+			return nil, &ValidationError{"Неверный strategy_id"}
 		}
+		var owner *uuid.UUID
+		var activeHash *string
+		err = s.pool.QueryRow(ctx, `
+			SELECT owner_user_id, name, description, active_version_hash
+			FROM backtestthis.strategies WHERE id = $1`, id).
+			Scan(&owner, &revName, &revDesc, &activeHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !canWriteStrategy(user, owner) {
+			return nil, ErrNotFound
+		}
+		targetHash := ""
+		if in.BaseVersionHash != nil && strings.TrimSpace(*in.BaseVersionHash) != "" {
+			targetHash = strings.TrimSpace(*in.BaseVersionHash)
+		} else if activeHash != nil {
+			targetHash = *activeHash
+		}
+		if targetHash != "" {
+			err = s.pool.QueryRow(ctx, `
+				SELECT version_hash, source FROM backtestthis.strategy_versions
+				WHERE strategy_id = $1 AND version_hash = $2`, id, targetHash).
+				Scan(&revHash, &revSource)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		strategyID = &id
 	}
 	taskID := uuid.New()
 	expires := time.Now().UTC().Add(time.Hour)
@@ -698,6 +980,10 @@ func (s *Service) Generate(ctx context.Context, actor auth.Actor, in GenerateInp
 	}
 	title := "Strategy draft: " + truncateRunes(prompt, 60)
 	body := generationPrompt(prompt, taskID)
+	if strategyID != nil {
+		title = "Strategy revision (" + truncateRunes(revName, 32) + "): " + truncateRunes(prompt, 48)
+		body = revisionPrompt(revName, revDesc, revHash, revSource, prompt, taskID)
+	}
 	status, data, err := s.code418Do(ctx, http.MethodPost, "/api/tasks", map[string]any{
 		"repo":        s.code418.Repo,
 		"title":       title,
@@ -915,12 +1201,26 @@ type draftDoc struct {
 func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRaw json.RawMessage) (uuid.UUID, string, error) {
 	var userID uuid.UUID
 	var existingStrategy *uuid.UUID
+	var genStatus string
+	var existingDraft json.RawMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, strategy_id FROM backtestthis.strategy_generations WHERE task_id = $1`, taskID).Scan(&userID, &existingStrategy)
+		SELECT user_id, strategy_id, status, draft
+		FROM backtestthis.strategy_generations WHERE task_id = $1`, taskID).
+		Scan(&userID, &existingStrategy, &genStatus, &existingDraft)
 	if err != nil {
 		return uuid.Nil, "", err
 	}
-	if existingStrategy != nil {
+	// Idempotent re-sync: if this task already imported a version, return it
+	// without overwriting a newer active version.
+	if existingStrategy != nil && genStatus == "done" {
+		if len(existingDraft) > 0 && string(existingDraft) != "null" {
+			var obj map[string]any
+			if json.Unmarshal(existingDraft, &obj) == nil {
+				if h, ok := obj["version_hash"].(string); ok && h != "" {
+					return *existingStrategy, h, nil
+				}
+			}
+		}
 		var hash *string
 		_ = s.pool.QueryRow(ctx, `SELECT active_version_hash FROM backtestthis.strategies WHERE id = $1`, *existingStrategy).Scan(&hash)
 		h := ""
@@ -936,8 +1236,6 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 	if strings.TrimSpace(doc.Source) == "" {
 		return uuid.Nil, "", errors.New("в черновике нет source")
 	}
-	var login string
-	_ = s.pool.QueryRow(ctx, `SELECT login FROM backtestthis.users WHERE id = $1`, userID).Scan(&login)
 	indicators := make([]CreateIndicatorInput, 0, len(doc.Indicators))
 	for i, item := range doc.Indicators {
 		alias, _ := item["alias"].(string)
@@ -962,6 +1260,32 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 			})
 		}
 	}
+	// Revision of an existing strategy: append a new version and activate it.
+	if existingStrategy != nil {
+		schemaArray := doc.StrategyParamsSchema
+		if schemaArray == nil {
+			schemaArray = []map[string]any{}
+		}
+		paramsSchema, _ := json.Marshal(map[string]any{"strategy": schemaArray})
+		manifestJSON, _ := json.Marshal(buildIndicatorManifest(indicators))
+		warmup := doc.WarmupBars
+		if warmup < 0 {
+			warmup = 0
+		}
+		hash, err := s.insertStrategyVersion(ctx, *existingStrategy, doc.Source, paramsSchema, manifestJSON, warmup, true, false, "", "")
+		if err != nil {
+			return uuid.Nil, "", err
+		}
+		_, err = s.pool.Exec(ctx, `
+			UPDATE backtestthis.strategy_generations
+			SET status = 'done', updated_at = now() WHERE task_id = $1`, taskID)
+		if err != nil {
+			return uuid.Nil, "", err
+		}
+		return *existingStrategy, hash, nil
+	}
+	var login string
+	_ = s.pool.QueryRow(ctx, `SELECT login FROM backtestthis.users WHERE id = $1`, userID).Scan(&login)
 	name := strings.TrimSpace(doc.Name)
 	if name == "" {
 		name = "AI Strategy " + taskID.String()[:8]
@@ -1148,6 +1472,44 @@ func (h *Handlers) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := h.Svc.Create(r.Context(), actor, in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, v)
+}
+
+// CreateVersion handles POST /api/CreateStrategyVersion.
+func (h *Handlers) CreateVersion(w http.ResponseWriter, r *http.Request) {
+	var in CreateStrategyVersionInput
+	if !web.ReadJSON(w, r, &in) {
+		return
+	}
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok {
+		web.Error(w, http.StatusUnauthorized, "Требуется авторизация")
+		return
+	}
+	v, err := h.Svc.CreateVersion(r.Context(), actor, in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, v)
+}
+
+// ActivateVersion handles POST /api/ActivateStrategyVersion.
+func (h *Handlers) ActivateVersion(w http.ResponseWriter, r *http.Request) {
+	var in ActivateStrategyVersionInput
+	if !web.ReadJSON(w, r, &in) {
+		return
+	}
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok {
+		web.Error(w, http.StatusUnauthorized, "Требуется авторизация")
+		return
+	}
+	v, err := h.Svc.ActivateVersion(r.Context(), actor, in)
 	if err != nil {
 		fail(w, err)
 		return

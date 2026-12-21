@@ -60,9 +60,12 @@ import {
 } from './LaunchPanel'
 import { BacktestProgress } from './BacktestProgress'
 import { BatchResultsDashboard } from './BatchResultsDashboard'
+import { BatchTradeDrill } from './BatchTradeDrill'
+import type { BatchTrade } from './batchResult'
 import { ResultsDashboard } from './ResultsDashboard'
 import { TradeBreakdown } from './TradeBreakdown'
 import { NewStrategyModal } from './NewStrategyModal'
+import { EditStrategyVersionModal } from './EditStrategyVersionModal'
 import { StrategyBank } from './StrategyBank'
 import { StrategyDetailsModal } from './StrategyDetailsModal'
 import {
@@ -321,14 +324,20 @@ export function BacktestMode({
   const [selectedTradeOrdinal, setSelectedTradeOrdinal] = useState<number | null>(null)
   const [selectedEventOrdinal, setSelectedEventOrdinal] = useState<number | null>(null)
   const [selectedTrade, setSelectedTrade] = useState<BacktestTrade | null>(null)
+  const [drillTrade, setDrillTrade] = useState<BatchTrade | null>(null)
 
   const [filters, setFilters] = useState<BankFilters>(DEFAULT_BANK_FILTERS)
   const [tab, setTab] = useState<BankTab>('rating')
   const [newOpen, setNewOpen] = useState(false)
   const [detailId, setDetailId] = useState<string | null>(null)
+  const [editTarget, setEditTarget] = useState<{
+    strategy: Strategy
+    baseVersion: StrategyVersion | null
+  } | null>(null)
   const [strategiesLoading, setStrategiesLoading] = useState(true)
   const [strategiesError, setStrategiesError] = useState<string | null>(null)
   const [strategiesVersion, setStrategiesVersion] = useState(0)
+  const [versionsRefresh, setVersionsRefresh] = useState(0)
 
   const pollTokenRef = useRef(0)
   const eventsTokenRef = useRef(0)
@@ -552,7 +561,7 @@ export function BacktestMode({
     return () => {
       cancelled = true
     }
-  }, [form.strategyId])
+  }, [form.strategyId, versionsRefresh])
 
   useEffect(() => {
     if (!form.versionHash) {
@@ -705,6 +714,7 @@ export function BacktestMode({
       setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
       setEventFilter({ groups: [], side: 'all', query: '' })
       setSelectedTrade(null)
+      setDrillTrade(null)
       setSelectedTradeOrdinal(null)
       setSelectedEventOrdinal(null)
       setFocusTime(null)
@@ -1024,6 +1034,7 @@ export function BacktestMode({
       setLoadingMoreEvents(false)
       setPollError(null)
       setSelectedTrade(null)
+      setDrillTrade(null)
       setSelectedTradeOrdinal(null)
       setSelectedEventOrdinal(null)
       setFocusTime(null)
@@ -1144,7 +1155,7 @@ export function BacktestMode({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (selectedTrade || !result || newOpen || detailId || showBatch) return
+      if (selectedTrade || !result || newOpen || detailId || editTarget || showBatch) return
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       const target = event.target as HTMLElement | null
       if (
@@ -1171,7 +1182,7 @@ export function BacktestMode({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [result, selectedTrade, selectedTradeOrdinal, newOpen, detailId, showBatch])
+  }, [result, selectedTrade, selectedTradeOrdinal, newOpen, detailId, editTarget, showBatch])
 
   const exportCsv = () => {
     if (!result) return
@@ -1258,9 +1269,27 @@ export function BacktestMode({
 
   const handleCreated = (strategyId: string) => {
     setStrategiesVersion((value) => value + 1)
+    setVersionsRefresh((value) => value + 1)
     setTab('mine')
     selectStrategy(strategyId)
     toast({ title: t('ns.savedToast'), type: 'success' })
+  }
+
+  const handleVersionSaved = (strategyId: string, versionHash: string) => {
+    setStrategiesVersion((value) => value + 1)
+    setVersionsRefresh((value) => value + 1)
+    if (form.strategyId === strategyId && versionHash) {
+      setForm((current) => ({ ...current, versionHash }))
+    }
+    toast({ title: t('sv.savedToast' as TranslationKey), type: 'success' })
+  }
+
+  const handleVersionActivated = (strategyId: string, versionHash: string) => {
+    setStrategiesVersion((value) => value + 1)
+    setVersionsRefresh((value) => value + 1)
+    if (form.strategyId === strategyId) {
+      setForm((current) => ({ ...current, versionHash }))
+    }
   }
 
   const symbolIsActive = useMemo(() => symbolActiveMap(symbols), [symbols])
@@ -1409,9 +1438,18 @@ export function BacktestMode({
               onCancel={() => void cancelRun(activeRun as BacktestRun)}
               onRetry={() => void retryActiveRun(activeRun as BacktestRun)}
             />
+          ) : showResults && drillTrade && result ? (
+            <BatchTradeDrill
+              trade={drillTrade}
+              versionHash={result.run.versionHash}
+              runResult={result}
+              indicatorOverrides={activeRun?.paramsSnapshot?.indicators}
+              onBack={() => setDrillTrade(null)}
+            />
           ) : showResults ? (
             <ResultsDashboard
               result={result as BacktestResult}
+              indicatorOverrides={activeRun?.paramsSnapshot?.indicators}
               quotes={quotes}
               quotesNotice={quotesNotice}
               eventsPage={eventsPage}
@@ -1474,6 +1512,16 @@ export function BacktestMode({
           total={result.trades.length}
           onPrev={() => stepTrade(-1)}
           onNext={() => stepTrade(1)}
+          onOpenCharts={() => {
+            setDrillTrade({
+              ...selectedTrade,
+              key: `${result.run.runId}:${selectedTrade.ordinal}`,
+              runId: result.run.runId,
+              symbol: selectedTrade.symbol || result.run.symbol,
+              exchange: result.run.exchange,
+            })
+            setSelectedTrade(null)
+          }}
           onClose={() => setSelectedTrade(null)}
         />
       ) : null}
@@ -1487,18 +1535,35 @@ export function BacktestMode({
       <StrategyDetailsModal
         strategy={detailId ? strategies.find((item) => item.id === detailId) ?? null : null}
         manageable={
-          detailId ? strategies.find((item) => item.id === detailId)?.owner === login : false
+          detailId
+            ? (() => {
+                const found = strategies.find((item) => item.id === detailId)
+                return Boolean(found && (found.owner === login || user?.role === 'admin'))
+              })()
+            : false
         }
         onClose={closeDetails}
         onRecalc={(strategy) => {
           closeDetails()
           recalcStrategy(strategy)
         }}
+        onEditVersion={(strategy, baseVersion) => {
+          closeDetails()
+          setEditTarget({ strategy, baseVersion })
+        }}
+        onVersionActivated={handleVersionActivated}
         onTogglePublic={(strategy) => void handleTogglePublic(strategy)}
         onDelete={(strategy) => {
           closeDetails()
           void handleDeleteStrategy(strategy)
         }}
+      />
+      <EditStrategyVersionModal
+        strategy={editTarget?.strategy ?? null}
+        baseVersion={editTarget?.baseVersion ?? null}
+        onClose={() => setEditTarget(null)}
+        onSaved={handleVersionSaved}
+        onStarted={() => setStrategiesVersion((value) => value + 1)}
       />
     </div>
   )

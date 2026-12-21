@@ -108,6 +108,8 @@ func New(deps Deps) http.Handler {
 			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyVersion", Handler: auth.RequireActor(deps.Auth, sh.FetchVersion)},
 			web.Route{Method: http.MethodGet, Pattern: "/api/FetchStrategyIndicators", Handler: auth.RequireActor(deps.Auth, sh.FetchIndicators)},
 			web.Route{Method: http.MethodPost, Pattern: "/api/CreateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Create)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/CreateStrategyVersion", Handler: auth.RequireActor(deps.Auth, sh.CreateVersion)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/ActivateStrategyVersion", Handler: auth.RequireActor(deps.Auth, sh.ActivateVersion)},
 			web.Route{Method: http.MethodPut, Pattern: "/api/UpdateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Update)},
 			web.Route{Method: http.MethodPost, Pattern: "/api/DeleteStrategy", Handler: auth.RequireActor(deps.Auth, sh.Delete)},
 			web.Route{Method: http.MethodPost, Pattern: "/api/GenerateStrategy", Handler: auth.RequireActor(deps.Auth, sh.Generate)},

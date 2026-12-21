@@ -220,7 +220,16 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   const tone = (value: number | null) => (value === null ? 'v' : value >= 0 ? 'v pos' : 'v neg')
   const kpi = (code: string) => t(`bt.kpi.${code}` as TranslationKey)
 
-  if (drill) return <BatchTradeDrill trade={drill} onBack={() => setDrill(null)} />
+  if (drill) {
+    return (
+      <BatchTradeDrill
+        trade={drill}
+        versionHash={batchRuns[0]?.versionHash ?? null}
+        runResult={loaded[drill.runId]?.result ?? null}
+        onBack={() => setDrill(null)}
+      />
+    )
+  }
 
   return (
     <section className="bt-results bt-batch">

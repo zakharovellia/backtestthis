@@ -10,6 +10,7 @@ interface TradeBreakdownProps {
   total: number
   onPrev: () => void
   onNext: () => void
+  onOpenCharts?: () => void
   onClose: () => void
 }
 
@@ -19,6 +20,7 @@ export function TradeBreakdown({
   total,
   onPrev,
   onNext,
+  onOpenCharts,
   onClose,
 }: TradeBreakdownProps) {
   const { t, locale } = useI18n()
@@ -95,6 +97,11 @@ export function TradeBreakdown({
           >
             ›
           </button>
+          {onOpenCharts ? (
+            <button type="button" className="btn primary" onClick={onOpenCharts}>
+              D1 · H1 · M1
+            </button>
+          ) : null}
           <button type="button" className="btn" onClick={onClose}>
             {t('bt.breakdown.done')}
           </button>

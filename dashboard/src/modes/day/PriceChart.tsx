@@ -13,11 +13,15 @@ import {
   LineSeries,
   LineStyle,
   LineType,
+  createSeriesMarkers,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type ISeriesMarkersPluginApi,
   type Logical,
   type MouseEventParams,
+  type SeriesMarker,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { Quote } from "@/api/quotes";
@@ -72,6 +76,22 @@ export type ChartView =
 
 export type ChartStatus = "idle" | "loading" | "ready" | "empty" | "error";
 
+export interface PriceChartMarker {
+  time: string;
+  position: "aboveBar" | "belowBar" | "inBar";
+  shape: "arrowUp" | "arrowDown" | "circle" | "square";
+  color: string;
+  text: string;
+}
+
+export interface TradePriceLevel {
+  id: string;
+  price: number;
+  color: string;
+  title: string;
+  lineStyle?: "solid" | "dashed" | "dotted";
+}
+
 interface PriceChartProps {
   ref?: Ref<PriceChartHandle>;
   pane: Timeframe;
@@ -83,6 +103,8 @@ interface PriceChartProps {
   priorLevels: LevelLines | null;
   sharedLevels: LevelDrawing[];
   drawings: Drawing[];
+  markers?: PriceChartMarker[];
+  tradeLevels?: TradePriceLevel[];
   tool: DrawingTool;
   band: { from: string; to: string } | null;
   view: ChartView;
@@ -217,6 +239,8 @@ export function PriceChart(props: PriceChartProps) {
     priorLevels,
     sharedLevels,
     drawings,
+    markers,
+    tradeLevels,
     tool,
     band,
     view,
@@ -243,7 +267,9 @@ export function PriceChart(props: PriceChartProps) {
   const graphHistogramRefs = useRef(new Map<string, ISeriesApi<"Histogram">>());
   const waveLineRefs = useRef(new Map<string, ISeriesApi<"Line">>());
   const priorLinesRef = useRef<IPriceLine[]>([]);
+  const tradeLinesRef = useRef<IPriceLine[]>([]);
   const levelLinesRef = useRef(new Map<string, IPriceLine>());
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const appliedViewRef = useRef("");
   const barsRef = useRef<Quote[]>([]);
   const timesRef = useRef<number[]>([]);
@@ -880,6 +906,66 @@ export function PriceChart(props: PriceChartProps) {
       }
     }
 
+    for (const line of tradeLinesRef.current) series.removePriceLine(line);
+    tradeLinesRef.current = [];
+    if (state.tradeLevels?.length) {
+      for (const level of state.tradeLevels) {
+        if (!Number.isFinite(level.price)) continue;
+        const lineStyle =
+          level.lineStyle === "solid"
+            ? LineStyle.Solid
+            : level.lineStyle === "dotted"
+              ? LineStyle.Dotted
+              : LineStyle.Dashed;
+        tradeLinesRef.current.push(
+          series.createPriceLine({
+            price: level.price,
+            color: level.color,
+            lineWidth: 1,
+            lineStyle,
+            axisLabelVisible: true,
+            axisLabelColor: level.color,
+            axisLabelTextColor: AXIS_LABEL_TEXT,
+            title: level.title,
+          }),
+        );
+      }
+    }
+
+    if (state.markers?.length && timesRef.current.length) {
+      const barTimes = timesRef.current;
+      const firstBar = barTimes[0];
+      const lastBar = barTimes[barTimes.length - 1];
+      const snapped: SeriesMarker<Time>[] = [];
+      for (const marker of state.markers) {
+        const target = toTimestamp(marker.time);
+        if (!Number.isFinite(target)) continue;
+        let idx = floorIndex(barTimes, target);
+        if (idx < 0) {
+          // If the marker falls inside the day/hour of the first bar, snap to it;
+          // otherwise skip markers outside this pane's loaded range.
+          if (firstBar - target <= 86400) idx = 0;
+          else continue;
+        }
+        if (target - lastBar > 86400) continue;
+        snapped.push({
+          time: barTimes[idx] as UTCTimestamp,
+          position: marker.position,
+          shape: marker.shape,
+          color: marker.color,
+          text: marker.text,
+        });
+      }
+      snapped.sort((a, b) => Number(a.time) - Number(b.time));
+      if (!markersPluginRef.current) {
+        markersPluginRef.current = createSeriesMarkers(series, snapped);
+      } else {
+        markersPluginRef.current.setMarkers(snapped);
+      }
+    } else if (markersPluginRef.current) {
+      markersPluginRef.current.setMarkers([]);
+    }
+
     const levels = levelDrawings();
     const wanted = new Map(levels.map((level) => [level.id, level]));
     for (const [id, line] of levelLinesRef.current) {
@@ -1111,6 +1197,8 @@ export function PriceChart(props: PriceChartProps) {
       graphMapsRef.current.clear();
       levelLines.clear();
       priorLinesRef.current = [];
+      tradeLinesRef.current = [];
+      markersPluginRef.current = null;
       appliedViewRef.current = "";
     };
   }, [
@@ -1132,6 +1220,8 @@ export function PriceChart(props: PriceChartProps) {
     priorLevels,
     sharedLevels,
     drawings,
+    markers,
+    tradeLevels,
     precision,
     view.key,
     band,

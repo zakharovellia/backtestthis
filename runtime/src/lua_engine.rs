@@ -762,6 +762,7 @@ fn resolve_indicator(
             .map_err(|e| format!("ошибка модуля индикатора {code}: {e}"))?;
         let mut output_keys = artifact.outputs.clone();
         let mut declared_min_bars = artifact.min_bars;
+        let mut effective_params = defaults_from_schema(&artifact.params_schema);
         if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
             if let Ok(LuaValue::Table(outputs)) = meta.get::<LuaValue>("outputs") {
                 let mut parsed = Vec::new();
@@ -786,8 +787,18 @@ fn resolve_indicator(
                     output_keys = parsed;
                 }
             }
+            if let Ok(params_val) = meta.get::<LuaValue>("params") {
+                for (k, v) in defaults_from_schema(&lua_to_json(params_val)) {
+                    effective_params.entry(k).or_insert(v);
+                }
+            }
             if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("min_bars") {
                 declared_min_bars = declared_min_bars.max(n.max(0) as usize);
+            }
+        }
+        for (k, v) in &params {
+            if !v.is_null() {
+                effective_params.insert(k.clone(), v.clone());
             }
         }
         if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("min_bars") {
@@ -805,12 +816,12 @@ fn resolve_indicator(
             lua,
             builder_rc.clone(),
             store_rc.clone(),
-            params.clone(),
+            effective_params.clone(),
             base_tf.to_string(),
         )
         .map_err(|e| e.to_string())?;
         let params_lua =
-            json_to_lua(lua, &Value::Object(params.clone())).map_err(|e| e.to_string())?;
+            json_to_lua(lua, &Value::Object(effective_params)).map_err(|e| e.to_string())?;
         let state_val: LuaValue = match init {
             Some(f) => f
                 .call((ctx, params_lua))

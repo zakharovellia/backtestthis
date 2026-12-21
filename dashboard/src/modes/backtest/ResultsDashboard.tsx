@@ -5,6 +5,7 @@ import {
   type IndicatorDefinition,
   type IndicatorSeriesResult,
 } from '@/api/indicators'
+import { fetchStrategyIndicators, type StrategyIndicator } from '@/api/strategies'
 import type { Quote } from '@/api/quotes'
 import type {
   BacktestEvent,
@@ -90,6 +91,7 @@ function indicatorErrorText(error: unknown): string {
 
 interface ResultsDashboardProps {
   result: BacktestResult
+  indicatorOverrides?: Record<string, Record<string, unknown>>
   quotes: Quote[]
   quotesNotice: QuoteWindowNotice | null
   eventsPage: EventsPage
@@ -110,6 +112,7 @@ interface ResultsDashboardProps {
 
 export function ResultsDashboard({
   result,
+  indicatorOverrides,
   quotes,
   quotesNotice,
   eventsPage,
@@ -132,6 +135,7 @@ export function ResultsDashboard({
   const capabilities = instrumentCapabilities(symbolActive)
   const run = result.run
   const [definitions, setDefinitions] = useState<IndicatorDefinition[]>([])
+  const [strategyInds, setStrategyInds] = useState<StrategyIndicator[]>([])
   const [graphSeries, setGraphSeries] = useState<GraphSeriesRender[]>([])
   const [graphError, setGraphError] = useState('')
   const [filter, setFilter] = useState<TradeFilterState>({ side: 'all', result: 'all' })
@@ -156,13 +160,45 @@ export function ResultsDashboard({
   }, [])
 
   useEffect(() => {
-    const selections = settings.graphIndicators
-    const requests = selectionRequests(
-      selections.filter(
-        (entry) =>
-          entry.visible && definitions.some((definition) => definition.code === entry.code),
-      ),
+    if (!run.versionHash) {
+      setStrategyInds([])
+      return
+    }
+    let cancelled = false
+    fetchStrategyIndicators(run.versionHash)
+      .then((list) => {
+        if (!cancelled) setStrategyInds(list)
+      })
+      .catch(() => {
+        if (!cancelled) setStrategyInds([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [run.versionHash])
+
+  useEffect(() => {
+    const known = new Set(definitions.map((definition) => definition.code))
+    const userVisible = settings.graphIndicators.filter(
+      (entry) => entry.visible && known.has(entry.code),
     )
+    const userCodes = new Set(userVisible.map((entry) => entry.code))
+    const overrides = indicatorOverrides ?? {}
+    const stratSelections = strategyInds
+      .map((ind) => {
+        const code = ind.indicator || ind.name
+        if (!code || !known.has(code) || userCodes.has(code)) return null
+        return {
+          instanceId: `strat:${ind.alias || code}`,
+          code,
+          params: { ...ind.params, ...(overrides[ind.alias] ?? overrides[code] ?? {}) },
+          visible: true,
+          timeframe: 'auto' as const,
+        }
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    const selections = [...stratSelections, ...userVisible]
+    const requests = selectionRequests(selections)
     if (!quotes.length || !requests.length || !definitions.length) {
       setGraphSeries([])
       setGraphError('')
@@ -209,7 +245,15 @@ export function ResultsDashboard({
     return () => {
       cancelled = true
     }
-  }, [quotes, definitions, settings.graphIndicators, run.symbol, run.exchange])
+  }, [
+    quotes,
+    definitions,
+    strategyInds,
+    settings.graphIndicators,
+    run.symbol,
+    run.exchange,
+    indicatorOverrides,
+  ])
 
   const toggleSort = (key: TradeSortKey) => {
     if (sortKey === key) {

@@ -1,6 +1,10 @@
 package strategies
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
 
 func TestExtractDraftFromReport(t *testing.T) {
 	report := "Готово.\n```json\n{\"name\":\"Breakout\",\"source\":\"local M={}\\nreturn M\\n\"}\n```"
@@ -13,6 +17,30 @@ func TestExtractDraftFromReport(t *testing.T) {
 	}
 	if _, err := extractDraft("no json here"); err == nil {
 		t.Fatal("expected error for report without draft")
+	}
+}
+
+func TestRevisionPromptIncludesExistingSource(t *testing.T) {
+	taskID := uuid.New()
+	got := revisionPrompt(
+		"Krechetov Waves",
+		"Wave breakout",
+		"abc123",
+		"local M = {}\nfunction M.on_bar() end\nreturn M",
+		"Переведи на M1 и добавь трейлинг стоп",
+		taskID,
+	)
+	for _, want := range []string{
+		"Krechetov Waves",
+		"abc123",
+		"Wave breakout",
+		"function M.on_bar() end",
+		"Переведи на M1 и добавь трейлинг стоп",
+		"strategies/" + taskID.String() + "/strategy.luau",
+	} {
+		if !contains(got, want) {
+			t.Errorf("revisionPrompt missing %q", want)
+		}
 	}
 }
 

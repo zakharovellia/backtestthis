@@ -128,7 +128,7 @@ pub fn native_catalog_entry(code: &str) -> Option<Value> {
             15,
         ),
         "obv" => ("On-Balance Volume", vec!["value"], vec![], 2),
-        "session_vwap" | "vwap" => (
+        "session_vwap" => (
             "Session VWAP",
             vec!["value"],
             vec![
@@ -138,14 +138,7 @@ pub fn native_catalog_entry(code: &str) -> Option<Value> {
         ),
         "swings" => (
             "Swing Highs/Lows",
-            vec![
-                "last_high",
-                "last_low",
-                "confirmed_high",
-                "confirmed_low",
-                "high_ts",
-                "low_ts",
-            ],
+            vec!["last_high", "last_low", "confirmed_high", "confirmed_low"],
             vec![serde_json::json!({"name":"window","type":"int","default":3,"min":1,"max":20})],
             7,
         ),
