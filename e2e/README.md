@@ -50,4 +50,7 @@ npm run test:backtest
 
 Playwright starts `dashboard` on port `5199` when it is not already running.
 The suite lives in `backtest/`; `mock-api.mjs` holds the fixtures and the
-request recorder.
+request recorder. Every scenario runs across four projects: `monitor`
+(1920×1080), `macbook13` (1440×900), `ipad` (820×1180, touch) and `iphone`
+(390×844, touch). One test audits that no element escapes the viewport and
+another checks long author handles at laptop widths.

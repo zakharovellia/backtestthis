@@ -99,6 +99,18 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   // остаются в inFlight и экран висит со спиннером.
   const mountedRef = useRef(true)
 
+  useEffect(() => {
+    const scroller = document.querySelector<HTMLElement>('.bt-main-scroll')
+    if (scroller?.scrollTo) scroller.scrollTo({ top: 0 })
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0 })
+      } catch {
+        /* jsdom has no layout */
+      }
+    }
+  }, [drill])
+
   const batchRuns = useMemo(() => orderedRuns(runs), [runs])
   const entries = useMemo<BatchRunEntry[]>(
     () =>

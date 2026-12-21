@@ -29,6 +29,7 @@ function hasRequest(state, path, method = 'GET') {
 }
 
 async function selectStrategy(page, name = 'Пробой канала') {
+  await ensureRail(page)
   await page.locator('.bt-rail .bt-pick').first().click()
   await page.locator('.bt-picker .bt-picker-search input').fill(name)
   await page.locator('.bt-picker-row', { hasText: name }).first().click()
@@ -37,12 +38,31 @@ async function selectStrategy(page, name = 'Пробой канала') {
 }
 
 async function openRun(page, text) {
-  await page.locator('.bt-run-item', { hasText: text }).first().locator('.bt-run-open').click()
+  await ensureRail(page)
+  const item = page.locator('.bt-run-item', { hasText: text }).first().locator('.bt-run-open')
+  await item.scrollIntoViewIfNeeded()
+  await item.click()
 }
 
 async function backToBank(page) {
   await page.locator('.bt-crumbs').getByRole('button', { name: 'Банк стратегий' }).click()
   await expect(page.locator('.bt-bank')).toBeVisible()
+}
+
+async function ensureRail(page) {
+  const rail = page.locator('.bt-rail')
+  if (!(await rail.isVisible())) {
+    await page.locator('.bt-crumbs button.bt-rail-toggle').click()
+    await expect(rail).toBeVisible()
+  }
+}
+
+async function hideRail(page) {
+  const hide = page.locator('.bt-rail-head .bt-rail-hide')
+  if (await hide.isVisible()) {
+    await hide.click()
+    await expect(page.locator('.bt-rail')).toBeHidden()
+  }
 }
 
 test('strategy bank: tabs, search, author filter, recalc, details modal, share and delete', async ({
@@ -77,7 +97,9 @@ test('strategy bank: tabs, search, author filter, recalc, details modal, share a
     .locator('.bt-recalc')
     .click()
   await expect(page.locator('.toast', { hasText: 'Range Fade' })).toBeVisible()
+  await ensureRail(page)
   await expect(page.locator('.bt-rail .bt-pick').first()).toContainText('Range Fade')
+  await hideRail(page)
 
   // Details dialog: every control in it.
   await page.locator('.bt-name', { hasText: 'Пробой канала' }).click()
@@ -100,7 +122,9 @@ test('strategy bank: tabs, search, author filter, recalc, details modal, share a
 
   await modal.locator('.ns-foot .btn', { hasText: 'Пересчитать' }).click()
   await expect(modal).toBeHidden()
+  await ensureRail(page)
   await expect(page.locator('.bt-rail .bt-pick').first()).toContainText('Пробой канала')
+  await hideRail(page)
   // The strategy is private now, so the public tab no longer lists it.
   await expect(page.locator('.bt-bank-table')).not.toContainText('Пробой канала')
 
@@ -189,6 +213,7 @@ test('launch rail: pickers, templates, presets, capital, params, history and hid
   errors,
 }) => {
   const state = await boot(page)
+  await ensureRail(page)
   await expect(page.locator('.bt-run')).toBeDisabled()
   await expect(page.locator('.bt-api-note')).toContainText('Выберите версию стратегии')
 
@@ -279,8 +304,9 @@ test('launch rail: pickers, templates, presets, capital, params, history and hid
   await openRun(page, 'Si')
   await expect(page.locator('.bt-state')).toContainText('Прогон завершился с ошибкой')
   await backToBank(page)
+  await ensureRail(page)
   const errorItem = page.locator('.bt-run-item', { hasText: 'Si' }).first()
-  await errorItem.hover()
+  await errorItem.scrollIntoViewIfNeeded()
   await errorItem.locator('.bt-run-del').click()
   await expect(page.locator('.bt-run-item', { hasText: 'Si' })).toHaveCount(0)
   expect(hasRequest(state, '/api/DeleteBacktestRun', 'POST')).toBe(true)
@@ -289,6 +315,7 @@ test('launch rail: pickers, templates, presets, capital, params, history and hid
   await expect(page.locator('.bt-state')).toContainText('Прогон выполняется')
   await backToBank(page)
 
+  await ensureRail(page)
   await expect(page.locator('.bt-run')).toBeEnabled()
 
   expect(errors).toEqual([])
@@ -489,11 +516,12 @@ test('batch results: filters, sorting, search, drill-down and back', async ({ pa
   await expect(sortHeader).toContainText('▼')
   await table.locator('th', { hasText: 'Инструмент' }).click()
 
-  // Drill into a trade and return.
+  // Drill into a trade and return. The header is at the top of the screen.
   await table.locator('tbody tr').first().click()
   const drill = page.locator('.bt-drill')
   await expect(drill).toBeVisible()
   await expect(drill).toContainText('Сделка #')
+  await expect(drill.locator('.bt-results-head')).toBeInViewport()
   await drill.locator('.bt-results-head .btn', { hasText: 'К сводке' }).click()
   await expect(batch).toBeVisible()
 
@@ -503,14 +531,16 @@ test('batch results: filters, sorting, search, drill-down and back', async ({ pa
 test('responsive rail toggle hides and restores the launch panel', async ({ page, errors }) => {
   await page.setViewportSize({ width: 900, height: 900 })
   await boot(page)
-  await expect(page.locator('.bt-rail')).toBeVisible()
-  await expect(page.locator('.bt-rail-head .bt-rail-hide')).toBeVisible()
-  await page.locator('.bt-rail-head .bt-rail-hide').click()
-  await expect(page.locator('.bt-rail')).toBeHidden()
+  const rail = page.locator('.bt-rail')
   const toggle = page.locator('.bt-crumbs button.bt-rail-toggle')
+  await expect(rail).toBeHidden()
   await expect(toggle).toBeVisible()
   await toggle.click()
-  await expect(page.locator('.bt-rail')).toBeVisible()
+  await expect(rail).toBeVisible()
+  await expect(page.locator('.bt-rail-head .bt-rail-hide')).toBeVisible()
+  await page.locator('.bt-rail-head .bt-rail-hide').click()
+  await expect(rail).toBeHidden()
+  await expect(toggle).toBeVisible()
 
   expect(errors).toEqual([])
 })
@@ -546,5 +576,51 @@ test('long author handles stay inside their column at laptop widths', async ({ p
     expect(geometry.clipped, `author is clipped at ${width}px`).toBe(false)
   }
   expect(state.strategies.some((item) => item.owner === 'zakharovellia')).toBe(true)
+  expect(errors).toEqual([])
+})
+
+test('screens stay inside the viewport', async ({ page, errors }) => {
+  await boot(page)
+  const audit = async (label) => {
+    const offenders = await page.evaluate(() => {
+      const vw = window.innerWidth
+      const ignored =
+        '.bt-table-wrap, .bt-bank-table-wrap, .bt-log-scroll, .bt-picker-list, .sym-pick-rows, .lwc-host, .bt-log-inner, .bt-modal-body, .day-charts, .bt-heatmap-scroll, .bt-main-scroll'
+      const found = []
+      for (const el of document.querySelectorAll('.backtest-mode *, body > .bt-modal-backdrop *')) {
+        const style = getComputedStyle(el)
+        if (style.display === 'none' || style.visibility === 'hidden') continue
+        if (style.position === 'fixed' || style.position === 'absolute') continue
+        if (el.closest(ignored)) continue
+        const rect = el.getBoundingClientRect()
+        if (rect.width <= 0) continue
+        if (rect.right > vw + 1 || rect.left < -1) {
+          found.push(`${String(el.className)}:${el.tagName} right=${Math.round(rect.right)} vw=${vw}`)
+        }
+      }
+      return found.slice(0, 5)
+    })
+    expect(offenders, `elements outside viewport on ${label}`).toEqual([])
+  }
+
+  await audit('bank')
+  await openRun(page, 'SBER')
+  await expect(page.locator('.bt-results')).toBeVisible()
+  await expect(page.locator('.bt-results-head')).toBeInViewport()
+  await audit('results')
+  await page.locator('.bt-card .bt-table tbody tr').first().scrollIntoViewIfNeeded()
+  await page.locator('.bt-card .bt-table tbody tr').first().click()
+  await expect(page.locator('.bt-modal', { hasText: 'Разбор сделки' })).toBeVisible()
+  await audit('breakdown')
+  await page.keyboard.press('Escape')
+  await backToBank(page)
+  await openRun(page, 'GAZP')
+  await expect(page.locator('.bt-batch')).toBeVisible()
+  await audit('batch')
+  await backToBank(page)
+  await page.locator('.bt-add').scrollIntoViewIfNeeded()
+  await page.locator('.bt-add').click()
+  await expect(page.locator('.ns-modal')).toBeVisible()
+  await audit('new strategy')
   expect(errors).toEqual([])
 })

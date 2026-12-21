@@ -777,58 +777,93 @@ export function MonthlyHeatmap({
 
   if (!years.length) return <div className="bt-empty">—</div>;
 
+  const rows = years.map((year) => {
+    let total = 1;
+    const cells = monthLabels.map((label, index) => {
+      const key = `${year}-${String(index + 1).padStart(2, "0")}`;
+      const value = monthly.get(key);
+      if (value === undefined) return { key, label, value, background: null };
+      total *= 1 + value / 100;
+      const alpha = 0.14 + (Math.abs(value) / max) * 0.5;
+      const background =
+        value >= 0
+          ? `color-mix(in srgb, var(--green) ${alpha * 100}%, transparent)`
+          : `color-mix(in srgb, var(--red) ${alpha * 100}%, transparent)`;
+      return { key, label, value, background };
+    });
+    return { year, cells, totalPct: (total - 1) * 100 };
+  });
+
   return (
-    <table className="bt-heatmap">
-      <thead>
-        <tr>
-          <th />
-          {monthLabels.map((label) => (
-            <th key={label}>{label}</th>
-          ))}
-          <th className="total">{t("bt.chart.total")}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {years.map((year) => {
-          let total = 1;
-          const cells = Array.from({ length: 12 }, (_, index) => {
-            const key = `${year}-${String(index + 1).padStart(2, "0")}`;
-            const value = monthly.get(key);
-            if (value === undefined)
-              return (
-                <td key={key} className="na">
-                  ·
-                </td>
-              );
-            total *= 1 + value / 100;
-            const alpha = 0.14 + (Math.abs(value) / max) * 0.5;
-            const background =
-              value >= 0
-                ? `color-mix(in srgb, var(--green) ${alpha * 100}%, transparent)`
-                : `color-mix(in srgb, var(--red) ${alpha * 100}%, transparent)`;
-            return (
-              <td
-                key={key}
-                style={{ background }}
-                title={`${value.toFixed(2)}%`}
-              >
-                {value.toFixed(1)}
-              </td>
-            );
-          });
-          const totalPct = (total - 1) * 100;
-          return (
-            <tr key={year}>
-              <td className="year">{year}</td>
-              {cells}
-              <td className={totalPct >= 0 ? "pos total" : "neg total"}>
-                {totalPct.toFixed(1)}
-              </td>
+    <>
+      <div className="bt-heatmap-scroll">
+        <table className="bt-heatmap">
+          <thead>
+            <tr>
+              <th />
+              {monthLabels.map((label) => (
+                <th key={label}>{label}</th>
+              ))}
+              <th className="total">{t("bt.chart.total")}</th>
             </tr>
-          );
-        })}
-      </tbody>
-    </table>
+          </thead>
+          <tbody>
+            {rows.map(({ year, cells, totalPct }) => (
+              <tr key={year}>
+                <td className="year">{year}</td>
+                {cells.map((cell) => (
+                  <td
+                    key={cell.key}
+                    className={cell.value === undefined ? "na" : undefined}
+                    style={cell.background ? { background: cell.background } : undefined}
+                    title={
+                      cell.value === undefined
+                        ? undefined
+                        : `${cell.value.toFixed(2)}%`
+                    }
+                  >
+                    {cell.value === undefined ? "·" : cell.value.toFixed(1)}
+                  </td>
+                ))}
+                <td className={totalPct >= 0 ? "pos total" : "neg total"}>
+                  {totalPct.toFixed(1)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="bt-heatmap-mobile">
+        {rows.map(({ year, cells, totalPct }) => (
+          <section className="bt-heatmap-year" key={year}>
+            <header className="bt-heatmap-year-head">
+              <b>{year}</b>
+              <span className={totalPct >= 0 ? "pos" : "neg"}>
+                {totalPct.toFixed(1)}%
+              </span>
+            </header>
+            <div className="bt-heatmap-months">
+              {cells.map((cell) => (
+                <div
+                  key={cell.key}
+                  className={`bt-heatmap-month${
+                    cell.value === undefined ? " is-na" : ""
+                  }`}
+                  style={cell.background ? { background: cell.background } : undefined}
+                >
+                  <small>{cell.label}</small>
+                  <b>
+                    {cell.value === undefined
+                      ? "·"
+                      : `${cell.value > 0 ? "+" : ""}${cell.value.toFixed(1)}`}
+                  </b>
+                </div>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    </>
   );
 }
 

@@ -256,7 +256,7 @@ export function BacktestMode({
     } catch {
       /* localStorage может быть недоступен */
     }
-    return window.innerWidth > 700
+    return window.innerWidth > 1240
   })
 
   const toggleRail = useCallback(() => {
@@ -269,6 +269,16 @@ export function BacktestMode({
       }
       return next
     })
+  }, [])
+
+  const collapseRailOnNarrow = useCallback(() => {
+    if (typeof window === 'undefined' || window.innerWidth > 1240) return
+    setRailOpen(false)
+    try {
+      window.localStorage.setItem('bt.side', '0')
+    } catch {
+      /* localStorage может быть недоступен */
+    }
   }, [])
   const [result, setResult] = useState<BacktestResult | null>(null)
   const [quotes, setQuotes] = useState<Quote[]>([])
@@ -306,6 +316,7 @@ export function BacktestMode({
   const pollTokenRef = useRef(0)
   const activeRunIdRef = useRef<string | null>(null)
   const batchIdRef = useRef<string | null>(null)
+  const mainScrollRef = useRef<HTMLDivElement | null>(null)
 
   const applyActiveRun = useCallback((run: BacktestRun | null) => {
     activeRunIdRef.current = run?.runId ?? null
@@ -316,6 +327,18 @@ export function BacktestMode({
     setBatchRuns(list)
     setRuns((current) => list.reduce((acc, item) => replaceRun(acc, item), current))
   }, [])
+
+  useEffect(() => {
+    const scroller = mainScrollRef.current
+    if (scroller?.scrollTo) scroller.scrollTo({ top: 0 })
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0 })
+      } catch {
+        /* jsdom has no layout */
+      }
+    }
+  }, [activeRun?.runId, result?.run.runId])
 
   /// Прогоны батча тянем отдельным запросом: экран сводки показывает все
   /// инструменты, а не только открытый прогон. Ответ устаревшего батча
@@ -661,6 +684,7 @@ export function BacktestMode({
         if (pollTokenRef.current !== token) return
         applyActiveRun(run)
         setRuns((current) => replaceRun(current, summaryFromRun(run)))
+        collapseRailOnNarrow()
         if (run.batchId) void loadBatchRuns(run.batchId)
         if (run.status === 'done') {
           await loadResults(run, token)
@@ -672,7 +696,7 @@ export function BacktestMode({
         setLaunchError(apiErrorMessage(error))
       }
     },
-    [applyActiveRun, loadBatchRuns, loadResults, pollRun],
+    [applyActiveRun, collapseRailOnNarrow, loadBatchRuns, loadResults, pollRun],
   )
 
   useEffect(() => {
@@ -818,6 +842,7 @@ export function BacktestMode({
         stage: null,
         error: null,
       })
+      collapseRailOnNarrow()
       if (typeof window !== 'undefined') {
         const url = new URL(window.location.href)
         url.searchParams.set('run', response.runId)
@@ -1182,7 +1207,7 @@ export function BacktestMode({
 
         {pollError ? <div className="bt-error day-error">{pollError}</div> : null}
 
-        <div className="bt-main-scroll">
+        <div className="bt-main-scroll" ref={mainScrollRef}>
           {showBank ? (
             <StrategyBank
               strategies={strategies}
