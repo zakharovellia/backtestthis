@@ -1020,3 +1020,92 @@ fn warmup_calendar_lookback_scales_for_non_24_7_markets() {
     let d1 = crate::db::warmup_calendar_lookback(60, 86400);
     assert!(d1.num_days() >= 110, "60 D1 bars need >= 110 calendar days");
 }
+
+#[test]
+fn backtest_collects_and_deduplicates_wave_segments_from_custom_indicator() {
+    let custom_ind = r#"
+local M = {}
+M.meta = {
+    code = "test_waves",
+    output_type = "segments",
+    scale = "price",
+    outputs = { "segments" },
+    params = { { name = "mult", type = "float", default = 1.0 } },
+}
+function M.init(ctx, params)
+    return { n = 0, mult = params.mult or 1.0 }
+end
+function M.update(state, bar)
+    state.n = state.n + 1
+    if state.n < 2 then return { segments = {} } end
+    return {
+        segments = {
+            {
+                ordinal = 1,
+                side = "short",
+                status = state.n >= 4 and "touched" or "armed",
+                armed_at = bar.datetime,
+                ended_at = bar.datetime,
+                p1 = { time = bar.datetime, price = 100.0 * state.mult },
+                n1 = { time = bar.datetime, price = 95.0 },
+                p2 = { time = bar.datetime, price = 105.0 },
+                n2 = { time = bar.datetime, price = 98.0 },
+                wave_end_price = 107.0,
+                neck_end_price = 99.0,
+                trigger_price = 107.0,
+            }
+        }
+    }
+end
+return M
+"#;
+    let strategy = r#"
+local M = {}
+function M.init(ctx)
+    return { w = ctx.indicator("test_waves", {}) }
+end
+function M.on_bar(state, bar, ctx) end
+return M
+"#;
+    let mut drafts = HashMap::new();
+    drafts.insert("test_waves".to_string(), custom_ind.to_string());
+    let resolver = ArtifactResolver::new(None, None, drafts);
+    let bars = synth_bars(6);
+    let req = crate::engine::BacktestRequest {
+        version_hash: "v1".into(),
+        symbol: "TEST".into(),
+        exchange: None,
+        date_from: bars[0].datetime,
+        date_to: bars.last().unwrap().datetime,
+        initial_capital: 100_000.0,
+        position_size_pct: 10.0,
+        commission_pct: 0.0,
+        slippage_pct: 0.0,
+        params: Map::new(),
+        indicator_params: Map::new(),
+    };
+    let mut program = Program::build_strategy(
+        resolver,
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
+    let segs = outcome
+        .wave_segments
+        .as_array()
+        .expect("wave_segments array");
+    assert_eq!(
+        segs.len(),
+        1,
+        "segment ordinal=1 should be updated in place"
+    );
+    assert_eq!(segs[0]["status"], json!("touched"));
+    assert_eq!(segs[0]["p1"]["price"].as_f64(), Some(100.0));
+}

@@ -823,7 +823,41 @@ export function PriceChart(props: PriceChartProps) {
       }
     }
     // Оверлей волн пользовательских сегментных индикаторов — на ценовой панели.
+    // Для младших ТФ (например H1-волна поверх M1) обрезаем линии по окну свечей
+    // с линейной интерполяцией границ, чтобы не растягивать ось времени влево.
     const wantedWaves = new Set<string>();
+    const minBarTime = timesRef.current.length ? timesRef.current[0] : -Infinity;
+    const maxBarTime = timesRef.current.length
+      ? timesRef.current[timesRef.current.length - 1]
+      : Infinity;
+    const clipPolyline = (
+      raw: Array<{ time: number; value: number }>,
+    ): Array<{ time: UTCTimestamp; value: number }> => {
+      if (raw.length < 2) return [];
+      const clipped = new Map<number, number>();
+      for (let i = 0; i + 1 < raw.length; i += 1) {
+        let t0 = raw[i].time;
+        let v0 = raw[i].value;
+        let t1 = raw[i + 1].time;
+        let v1 = raw[i + 1].value;
+        if (t1 <= t0) continue;
+        if (t1 < minBarTime || t0 > maxBarTime) continue;
+        if (t0 < minBarTime) {
+          v0 = v0 + ((v1 - v0) * (minBarTime - t0)) / (t1 - t0);
+          t0 = minBarTime;
+        }
+        if (t1 > maxBarTime) {
+          v1 = v0 + ((v1 - v0) * (maxBarTime - t0)) / (t1 - t0);
+          t1 = maxBarTime;
+        }
+        if (t1 <= t0) continue;
+        clipped.set(Math.round(t0), v0);
+        clipped.set(Math.round(t1), v1);
+      }
+      return [...clipped.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
+    };
     for (const render of state.graphSeries) {
       if (!render.segments.length) continue;
       for (const segment of parseWaveSegments(render.segments).slice(-40)) {
@@ -841,9 +875,10 @@ export function PriceChart(props: PriceChartProps) {
             if (!Number.isFinite(time) || !Number.isFinite(point.price)) continue;
             waveByTime.set(time, point.price);
           }
-          const waveData = [...waveByTime.entries()]
+          const ordered = [...waveByTime.entries()]
             .sort(([left], [right]) => left - right)
-            .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
+            .map(([time, value]) => ({ time, value }));
+          const waveData = clipPolyline(ordered);
           if (waveData.length < 2) continue;
           const id = `${render.instanceId}:seg:${segment.ordinal}:${kind}`;
           wantedWaves.add(id);

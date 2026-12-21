@@ -98,6 +98,9 @@ func New(deps Deps) http.Handler {
 		routes = append(routes,
 			web.Route{Method: http.MethodGet, Pattern: "/api/FetchIndicatorDefinitions", Handler: auth.RequireActor(deps.Auth, deps.Indicators.FetchDefinitions)},
 			web.Route{Method: http.MethodPost, Pattern: "/api/FetchIndicatorSeries", Handler: auth.RequireActor(deps.Auth, deps.Indicators.FetchSeries)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/CreateIndicator", Handler: auth.RequireActor(deps.Auth, deps.Indicators.CreateIndicator)},
+			web.Route{Method: http.MethodGet, Pattern: "/api/FetchIndicatorVersion", Handler: auth.RequireActor(deps.Auth, deps.Indicators.FetchIndicatorVersion)},
+			web.Route{Method: http.MethodPost, Pattern: "/api/DeleteIndicator", Handler: auth.RequireActor(deps.Auth, deps.Indicators.DeleteIndicator)},
 		)
 	}
 	if deps.Strategies != nil {

@@ -16,10 +16,11 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
-// Handlers serves indicator endpoints over the runtime client.
+// Handlers serves indicator endpoints over the runtime client and custom store.
 type Handlers struct {
 	Runtime *runtimeclient.Client
 	Scope   Scope
+	Store   *Store
 }
 
 type seriesIndicator struct {
@@ -285,4 +286,79 @@ func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+func failIndicator(w http.ResponseWriter, err error) {
+	var validation *ValidationError
+	switch {
+	case errors.As(err, &validation):
+		web.Error(w, http.StatusUnprocessableEntity, validation.Detail)
+	case errors.Is(err, ErrNotFound):
+		web.Error(w, http.StatusNotFound, "Индикатор не найден")
+	case errors.Is(err, ErrForbidden):
+		web.Error(w, http.StatusForbidden, "Нет прав на изменение этого индикатора")
+	default:
+		slog.Error("custom indicator request failed", "error", err)
+		web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
+	}
+}
+
+// CreateIndicator handles POST /api/CreateIndicator (create or append a new version by code).
+func (h *Handlers) CreateIndicator(w http.ResponseWriter, r *http.Request) {
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok || actor.Kind != auth.KindSession || actor.User == nil {
+		web.Error(w, http.StatusForbidden, "Нужна сессия пользователя")
+		return
+	}
+	var in UpsertInput
+	if !web.ReadJSON(w, r, &in) {
+		return
+	}
+	v, err := h.Store.UpsertForUser(r.Context(), *actor.User, in)
+	if err != nil {
+		failIndicator(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, v)
+}
+
+// FetchIndicatorVersion handles GET /api/FetchIndicatorVersion.
+func (h *Handlers) FetchIndicatorVersion(w http.ResponseWriter, r *http.Request) {
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok {
+		web.Error(w, http.StatusUnauthorized, "Требуется авторизация")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	hash := r.URL.Query().Get("version_hash")
+	if strings.TrimSpace(code) == "" && strings.TrimSpace(hash) == "" {
+		web.Error(w, http.StatusUnprocessableEntity, "Укажите code или version_hash")
+		return
+	}
+	v, err := h.Store.FetchVersion(r.Context(), actor, code, hash)
+	if err != nil {
+		failIndicator(w, err)
+		return
+	}
+	web.WriteJSON(w, http.StatusOK, v)
+}
+
+// DeleteIndicator handles POST /api/DeleteIndicator.
+func (h *Handlers) DeleteIndicator(w http.ResponseWriter, r *http.Request) {
+	actor, ok := auth.ActorFromContext(r.Context())
+	if !ok || actor.Kind != auth.KindSession || actor.User == nil {
+		web.Error(w, http.StatusForbidden, "Нужна сессия пользователя")
+		return
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if !web.ReadJSON(w, r, &in) {
+		return
+	}
+	if err := h.Store.Delete(r.Context(), *actor.User, in.Code); err != nil {
+		failIndicator(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -455,11 +455,12 @@ async fn save_outcome(
     sqlx::query(
         r#"INSERT INTO backtestthis.backtest_reports
                (run_id, kpis, equity, monthly_returns, pnl_histogram, markers, wave_segments)
-           VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            ON CONFLICT (run_id) DO UPDATE SET
                kpis = EXCLUDED.kpis, equity = EXCLUDED.equity,
                monthly_returns = EXCLUDED.monthly_returns,
-               pnl_histogram = EXCLUDED.pnl_histogram, markers = EXCLUDED.markers"#,
+               pnl_histogram = EXCLUDED.pnl_histogram, markers = EXCLUDED.markers,
+               wave_segments = EXCLUDED.wave_segments"#,
     )
     .bind(run_id)
     .bind(&outcome.kpis)
@@ -467,6 +468,7 @@ async fn save_outcome(
     .bind(&outcome.monthly_returns)
     .bind(&outcome.pnl_histogram)
     .bind(&outcome.markers)
+    .bind(&outcome.wave_segments)
     .execute(&mut *tx)
     .await?;
 

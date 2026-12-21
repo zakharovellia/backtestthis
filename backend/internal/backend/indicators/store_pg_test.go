@@ -2,12 +2,14 @@ package indicators_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 )
 
@@ -94,5 +96,91 @@ func TestPgScopeVisibleIndicators(t *testing.T) {
 	}
 	if len(visible) != 1 || !visible["public_band"] {
 		t.Fatalf("anonymous visibility %v, want only the public indicator", visible)
+	}
+}
+
+func TestStoreUpsertFetchDeleteCustomIndicator(t *testing.T) {
+	ctx := context.Background()
+	_, pool := newPgScope(t)
+	store := indicators.NewStore(pool)
+
+	var ownerID, strangerID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO users (provider, provider_user_id, login, role, is_allowed)
+		VALUES ('github', 'ind-owner', 'ind-owner', 'trader', true) RETURNING id`).Scan(&ownerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO users (provider, provider_user_id, login, role, is_allowed)
+		VALUES ('github', 'ind-stranger', 'ind-stranger', 'trader', true) RETURNING id`).Scan(&strangerID); err != nil {
+		t.Fatal(err)
+	}
+	owner := auth.User{ID: ownerID, Login: "ind-owner", Role: "trader"}
+	stranger := auth.User{ID: strangerID, Login: "ind-stranger", Role: "trader"}
+
+	// Reject colliding system indicator code.
+	if _, err := store.UpsertForUser(ctx, owner, indicators.UpsertInput{
+		Code:   "sma",
+		Source: "local M={} return M",
+	}); err == nil {
+		t.Fatal("expected error when colliding with system indicator code")
+	}
+
+	// Create custom segments indicator.
+	v1, err := store.UpsertForUser(ctx, owner, indicators.UpsertInput{
+		Code:       "krechetov_waves",
+		Name:       "Волны Кречетова",
+		Source:     "local M={} return M",
+		Scale:      "price",
+		OutputType: "segments",
+		MinBars:    60,
+	})
+	if err != nil {
+		t.Fatalf("UpsertForUser create: %v", err)
+	}
+	if v1.Code != "krechetov_waves" || v1.OutputType != "segments" || v1.VersionHash == "" {
+		t.Fatalf("unexpected v1: %+v", v1)
+	}
+
+	// Stranger cannot overwrite or read private indicator.
+	if _, err := store.UpsertForUser(ctx, stranger, indicators.UpsertInput{
+		Code:   "krechetov_waves",
+		Source: "local M={x=1} return M",
+	}); !errors.Is(err, indicators.ErrForbidden) {
+		t.Fatalf("stranger Upsert err %v, want ErrForbidden", err)
+	}
+	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "krechetov_waves", ""); !errors.Is(err, indicators.ErrNotFound) {
+		t.Fatalf("stranger FetchVersion err %v, want ErrNotFound", err)
+	}
+
+	// Owner updates indicator -> new version hash.
+	pub := true
+	v2, err := store.UpsertForUser(ctx, owner, indicators.UpsertInput{
+		Code:       "krechetov_waves",
+		Name:       "Волны Кречетова v2",
+		Source:     "local M={v=2} return M",
+		Scale:      "price",
+		OutputType: "segments",
+		IsPublic:   &pub,
+	})
+	if err != nil {
+		t.Fatalf("UpsertForUser update: %v", err)
+	}
+	if v2.VersionHash == v1.VersionHash || !v2.IsPublic {
+		t.Fatalf("expected new public version, got %+v", v2)
+	}
+
+	// Now stranger can read public version.
+	got, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "krechetov_waves", "")
+	if err != nil || got.VersionHash != v2.VersionHash {
+		t.Fatalf("stranger FetchVersion public = %+v, %v", got, err)
+	}
+
+	// Owner deletes it.
+	if err := store.Delete(ctx, owner, "krechetov_waves"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &owner}, "krechetov_waves", ""); !errors.Is(err, indicators.ErrNotFound) {
+		t.Fatalf("after Delete err %v, want ErrNotFound", err)
 	}
 }

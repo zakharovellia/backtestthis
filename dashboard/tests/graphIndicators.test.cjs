@@ -572,3 +572,50 @@ test('mergeSeries dedupes by epoch second and keeps colors stable across missing
     { datetime: '2026-01-01T03:00:00+03:00', value: 45 },
   ])
 })
+
+test('selectChartRenders preserves HTF segments when projecting 1h indicator onto 1min bars', () => {
+  const seg = {
+    ordinal: 1,
+    side: 'short',
+    status: 'armed',
+    armed_at: '2026-01-01T10:00:00Z',
+    ended_at: '2026-01-01T12:00:00Z',
+    p1: { time: '2026-01-01T08:00:00Z', price: 100 },
+    n1: { time: '2026-01-01T09:00:00Z', price: 95 },
+    p2: { time: '2026-01-01T10:00:00Z', price: 105 },
+    n2: { time: '2026-01-01T11:00:00Z', price: 98 },
+    wave_end_price: 108,
+    neck_end_price: 97,
+    trigger_price: 108,
+    invalidation_reason: null,
+  }
+  const selections = [
+    { instanceId: 'kw', code: 'krechetov_waves', params: {}, visible: true, timeframe: '1h' },
+  ]
+  const inputs = [
+    {
+      interval: '1h',
+      renders: [
+        {
+          instanceId: 'kw',
+          code: 'krechetov_waves',
+          label: 'Krechetov Waves',
+          scale: 'price',
+          outputType: 'segments',
+          lines: [],
+          histogram: null,
+          segments: [seg],
+        },
+      ],
+    },
+  ]
+  const minuteBars = [
+    { datetime: '2026-01-01T11:00:00Z' },
+    { datetime: '2026-01-01T11:01:00Z' },
+  ]
+  const rendered = graph.selectChartRenders(selections, inputs, minuteBars, '1min', '1min')
+  assert.equal(rendered.length, 1)
+  assert.equal(rendered[0].status, 'ready')
+  assert.equal(rendered[0].segments.length, 1)
+  assert.equal(rendered[0].segments[0].ordinal, 1)
+})

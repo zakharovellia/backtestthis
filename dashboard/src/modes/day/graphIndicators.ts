@@ -441,7 +441,7 @@ function projectRender(
           ),
         }
       : null,
-    segments: [],
+    segments: render.segments,
   };
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
@@ -52,10 +53,11 @@ type Code418Config struct {
 
 // Service owns strategy CRUD and generation tasks.
 type Service struct {
-	pool     *pgxpool.Pool
-	code418  Code418Config
-	reposDir string
-	http     *http.Client
+	pool       *pgxpool.Pool
+	indicators *indicators.Store
+	code418    Code418Config
+	reposDir   string
+	http       *http.Client
 }
 
 // NewService builds the strategy service.
@@ -64,7 +66,13 @@ func NewService(pool *pgxpool.Pool, cfg Code418Config) *Service {
 		cfg.Repo = "backtestthis"
 	}
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
-	return &Service{pool: pool, code418: cfg, reposDir: cfg.ReposDir, http: &http.Client{Timeout: 15 * time.Second}}
+	return &Service{
+		pool:       pool,
+		indicators: indicators.NewStore(pool),
+		code418:    cfg,
+		reposDir:   cfg.ReposDir,
+		http:       &http.Client{Timeout: 15 * time.Second},
+	}
 }
 
 func nativeIndicator(code string) bool {
@@ -816,17 +824,25 @@ func generationPrompt(prompt string, taskID uuid.UUID) string {
 Идея пользователя:
 %s
 
+Критически важно — автоматическое выделение кастомного индикатора:
+Пользователь описывает торговую идею целиком и НЕ просит отдельно создавать индикатор. Ты обязан сам проанализировать идею:
+- Если стратегия опирается на авторский/нестандартный индикатор, геометрический паттерн, волны, уровни, каналы или расчётную разметку, которой нет среди встроенных системных индикаторов (sma, ema, smma, wma, rsi, macd, bollinger, atr, williams_r, stochastic, cci, mfi, obv, session_vwap, swings, donchian, keltner, adx, supertrend), ТЫ ОБЯЗАН вынести этот расчёт в отдельный кастомный Luau-индикатор и вызывать его из стратегии через ctx.indicator("<code>", params, opts).
+- ЗАПРЕЩЕНО прятать расчёт такого индикатора только внутри strategy.luau или вкладывать M.indicator внутрь strategy.luau — платформа регистрирует отдельные кастомные индикаторы в каталоге, чтобы они автоматически отображались на графиках сделок и были доступны в режиме «День».
+
 Требования к результату:
 1. Создай в корне репозитория файл %s/strategy.luau с кодом стратегии и файл %s/manifest.json с метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
-2. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
-3. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest. Если индикатору нужен старший таймфрейм, передай opts.timeframe в ctx.indicator.
-4. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
-5. В M.init(ctx) запроси индикаторы через ctx.indicator(code, params, opts) (доступны стандартные: sma, ema, rsi, macd, bollinger, atr, donchian, adx, stochastic, williams_r, cci, mfi, obv, session_vwap, swings, keltner, supertrend).
-6. В on_bar используй ctx:position(), ctx:enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop.
-7. manifest.json содержит JSON:
-{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
-8. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
-`, prompt, rel, rel)
+2. Если нужен один или несколько кастомных индикаторов, создай для каждого отдельный модуль %s/indicator.luau + %s/indicator_manifest.json (или %s/indicators/<code>.luau + %s/indicators/<code>.json), а также продублируй их в массиве "custom_indicators" в manifest.json и JSON-блоке отчёта:
+   [{"code":"snake_case","name":"...","description":"...","scale":"price","output_type":"segments","outputs":[...],"params_schema":[...],"min_bars":60,"source":"..."}]
+   Модуль кастомного индикатора возвращает таблицу M с полями M.meta, M.init(ctx, params) и M.update(state, bar). Для геометрических паттернов и волн используй scale="price", output_type="segments" и возвращай из update таблицу {segments={...}}.
+3. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
+4. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest. Если индикатору нужен старший таймфрейм (например H1), передай { timeframe = "1h" } в ctx.indicator.
+5. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
+6. В M.init(ctx) запроси все нужные индикаторы (системные и созданные кастомные) через ctx.indicator(code, params, opts) и укажи их в manifest.json -> "indicators".
+7. В on_bar используй ctx.position(), ctx.enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop (метод чтения серии — handle:at(0)).
+8. manifest.json содержит JSON:
+{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"custom_indicators":[],"smoke_summary":{}}
+9. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
+`, prompt, rel, rel, rel, rel, rel, rel)
 }
 
 func revisionPrompt(name, description, baseHash, baseSource, changes string, taskID uuid.UUID) string {
@@ -842,18 +858,25 @@ func revisionPrompt(name, description, baseHash, baseSource, changes string, tas
 Запрошенные изменения пользователя:
 %s
 
+Критически важно — автоматическое выделение кастомного индикатора:
+Пользователь описывает изменения стратегии целиком и НЕ просит отдельно создавать индикатор. Проверь текущий код и запрос:
+- Если стратегия использует или вводит авторский индикатор, геометрический паттерн, волны, уровни или разметку, которой нет среди встроенных системных индикаторов (sma, ema, smma, wma, rsi, macd, bollinger, atr, williams_r, stochastic, cci, mfi, obv, session_vwap, swings, donchian, keltner, adx, supertrend), ТЫ ОБЯЗАН вынести этот индикатор в отдельный кастомный Luau-модуль (убрав M.indicator или зашитую геометрию из strategy.luau) и вызывать его из стратегии через ctx.indicator("<code>", params, opts).
+
 Требования к результату:
 1. Создай в корне репозитория файл %s/strategy.luau с обновлённым кодом стратегии и файл %s/manifest.json с обновлёнными метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
-2. Сохрани рабочую структуру и параметры стратегии, внеся запрошенные изменения.
-3. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
-4. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest (удали legacy M.meta.timeframes, если он был). Если индикатору нужен старший таймфрейм, передай opts.timeframe в ctx.indicator.
-5. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
-6. В M.init(ctx) запроси индикаторы через ctx.indicator(code, params, opts) (доступны стандартные: sma, ema, rsi, macd, bollinger, atr, donchian, adx, stochastic, williams_r, cci, mfi, obv, session_vwap, swings, keltner, supertrend).
-7. В on_bar используй ctx:position(), ctx:enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop.
-8. manifest.json содержит JSON:
-{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"smoke_summary":{}}
-9. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст обновлённого strategy.luau).
-`, name, baseHash, description, baseSource, changes, rel, rel)
+2. Если нужен кастомный индикатор (новый или обновлённый), оформи его отдельным файлом %s/indicator.luau + %s/indicator_manifest.json (или %s/indicators/<code>.luau + %s/indicators/<code>.json) и продублируй в массиве "custom_indicators" в manifest.json и JSON-блоке отчёта:
+   [{"code":"snake_case","name":"...","description":"...","scale":"price","output_type":"segments","outputs":[...],"params_schema":[...],"min_bars":60,"source":"..."}]
+   Модуль кастомного индикатора возвращает таблицу M с M.meta, M.init(ctx, params) и M.update(state, bar).
+3. Сохрани рабочую структуру и параметры стратегии, внеся запрошенные изменения.
+4. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
+5. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest (удали legacy M.meta.timeframes, если он был). Если индикатору нужен старший таймфрейм (например H1), передай { timeframe = "1h" } в ctx.indicator.
+6. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
+7. В M.init(ctx) запроси индикаторы (системные и кастомные) через ctx.indicator(code, params, opts) и укажи их в manifest.json -> "indicators".
+8. В on_bar используй ctx.position(), ctx.enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop (метод чтения серии — handle:at(0)).
+9. manifest.json содержит JSON:
+{"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"custom_indicators":[],"smoke_summary":{}}
+10. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст обновлённого strategy.luau).
+`, name, baseHash, description, baseSource, changes, rel, rel, rel, rel, rel, rel)
 }
 
 type code418Task struct {
@@ -891,6 +914,7 @@ func extractDraft(report string) (json.RawMessage, error) {
 			"warmup_bars":            obj["warmup_bars"],
 			"strategy_params_schema": obj["strategy_params_schema"],
 			"indicators":             obj["indicators"],
+			"custom_indicators":      obj["custom_indicators"],
 			"smoke_summary":          obj["smoke_summary"],
 		}
 		if normalized["strategy_params_schema"] == nil {
@@ -898,6 +922,9 @@ func extractDraft(report string) (json.RawMessage, error) {
 		}
 		if normalized["indicators"] == nil {
 			normalized["indicators"] = []any{}
+		}
+		if normalized["custom_indicators"] == nil {
+			delete(normalized, "custom_indicators")
 		}
 		data, err := json.Marshal(normalized)
 		if err == nil {
@@ -1164,6 +1191,29 @@ func nullableJSON(raw json.RawMessage) any {
 	return raw
 }
 
+func loadCustomIndicatorFile(srcPath, manPath string) (map[string]any, bool) {
+	srcBytes, err := os.ReadFile(srcPath)
+	if err != nil || strings.TrimSpace(string(srcBytes)) == "" {
+		return nil, false
+	}
+	obj := map[string]any{}
+	if manBytes, err := os.ReadFile(manPath); err == nil {
+		_ = json.Unmarshal(manBytes, &obj)
+	}
+	obj["source"] = string(srcBytes)
+	if _, ok := obj["code"].(string); !ok {
+		base := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+		if base != "" && base != "indicator" {
+			obj["code"] = base
+		}
+	}
+	code, _ := obj["code"].(string)
+	if strings.TrimSpace(code) == "" {
+		return nil, false
+	}
+	return obj, true
+}
+
 func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawMessage, error) {
 	if s.reposDir != "" {
 		dir := filepath.Join(s.reposDir, s.code418.Repo, "strategies", taskID.String())
@@ -1179,6 +1229,34 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 				if _, ok := obj["strategy_params_schema"]; !ok {
 					obj["strategy_params_schema"] = []any{}
 				}
+				// Load optional custom indicator files placed alongside strategy.luau.
+				var extras []any
+				if existing, ok := obj["custom_indicators"].([]any); ok {
+					extras = append(extras, existing...)
+				}
+				if single, ok := loadCustomIndicatorFile(
+					filepath.Join(dir, "indicator.luau"),
+					filepath.Join(dir, "indicator_manifest.json"),
+				); ok {
+					extras = append(extras, single)
+				}
+				if entries, err := os.ReadDir(filepath.Join(dir, "indicators")); err == nil {
+					for _, entry := range entries {
+						if entry.IsDir() || filepath.Ext(entry.Name()) != ".luau" {
+							continue
+						}
+						stem := strings.TrimSuffix(entry.Name(), ".luau")
+						if item, ok := loadCustomIndicatorFile(
+							filepath.Join(dir, "indicators", entry.Name()),
+							filepath.Join(dir, "indicators", stem+".json"),
+						); ok {
+							extras = append(extras, item)
+						}
+					}
+				}
+				if len(extras) > 0 {
+					obj["custom_indicators"] = extras
+				}
 				if b, err := json.Marshal(obj); err == nil {
 					return b, nil
 				}
@@ -1189,13 +1267,14 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 }
 
 type draftDoc struct {
-	Name                 string           `json:"name"`
-	Description          string           `json:"description"`
-	Source               string           `json:"source"`
-	WarmupBars           int              `json:"warmup_bars"`
-	StrategyParamsSchema []map[string]any `json:"strategy_params_schema"`
-	Indicators           []map[string]any `json:"indicators"`
-	SmokeSummary         any              `json:"smoke_summary"`
+	Name                 string                   `json:"name"`
+	Description          string                   `json:"description"`
+	Source               string                   `json:"source"`
+	WarmupBars           int                      `json:"warmup_bars"`
+	StrategyParamsSchema []map[string]any         `json:"strategy_params_schema"`
+	Indicators           []map[string]any         `json:"indicators"`
+	CustomIndicators     []indicators.UpsertInput `json:"custom_indicators"`
+	SmokeSummary         any                      `json:"smoke_summary"`
 }
 
 func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRaw json.RawMessage) (uuid.UUID, string, error) {
@@ -1260,6 +1339,38 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 			})
 		}
 	}
+	var login, role string
+	_ = s.pool.QueryRow(ctx, `SELECT login, role FROM backtestthis.users WHERE id = $1`, userID).Scan(&login, &role)
+	if len(doc.CustomIndicators) > 0 && s.indicators != nil {
+		author := auth.User{ID: userID, Login: login, Role: role}
+		seenCodes := make(map[string]bool, len(indicators))
+		for _, item := range indicators {
+			seenCodes[strings.ToLower(strings.TrimSpace(item.Indicator))] = true
+		}
+		for _, custom := range doc.CustomIndicators {
+			saved, err := s.indicators.UpsertForUser(ctx, author, custom)
+			if err != nil {
+				return uuid.Nil, "", fmt.Errorf("импорт индикатора %s: %w", custom.Code, err)
+			}
+			// Ensure every imported custom indicator is linked in the strategy's
+			// indicators_manifest so backtest charts draw it automatically.
+			if !seenCodes[saved.Code] {
+				defaults := map[string]any{}
+				for _, p := range saved.ParamsSchema {
+					if pname, _ := p["name"].(string); pname != "" && p["default"] != nil {
+						defaults[pname] = p["default"]
+					}
+				}
+				indicators = append(indicators, CreateIndicatorInput{
+					Alias:     saved.Code,
+					Indicator: saved.Code,
+					Params:    defaults,
+					Ordinal:   len(indicators) + 1,
+				})
+				seenCodes[saved.Code] = true
+			}
+		}
+	}
 	// Revision of an existing strategy: append a new version and activate it.
 	if existingStrategy != nil {
 		schemaArray := doc.StrategyParamsSchema
@@ -1284,8 +1395,6 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 		}
 		return *existingStrategy, hash, nil
 	}
-	var login string
-	_ = s.pool.QueryRow(ctx, `SELECT login FROM backtestthis.users WHERE id = $1`, userID).Scan(&login)
 	name := strings.TrimSpace(doc.Name)
 	if name == "" {
 		name = "AI Strategy " + taskID.String()[:8]

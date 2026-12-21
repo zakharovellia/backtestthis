@@ -1257,6 +1257,10 @@ impl Program {
         Value::Object(out)
     }
 
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub fn node_last_value(&self, idx: usize) -> Value {
         let store = self.store.borrow();
         store

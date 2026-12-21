@@ -92,6 +92,7 @@ pub struct BacktestOutcome {
     pub monthly_returns: Value,
     pub pnl_histogram: Value,
     pub markers: Value,
+    pub wave_segments: Value,
     pub trades: Vec<TradeRow>,
     pub events: Vec<EventRow>,
     pub trade_count: usize,
@@ -506,6 +507,8 @@ pub fn run_backtest_bars(
     let mut working_orders: Vec<Value> = Vec::new();
     let mut trades: Vec<TradeRow> = Vec::new();
     let mut events: Vec<EventRow> = Vec::new();
+    let mut wave_segments: Vec<Value> = Vec::new();
+    let mut wave_ordinals: HashMap<i64, usize> = HashMap::new();
     let mut trade_ordinal = 0i32;
     let mut equity_points: Vec<Value> = Vec::new();
     let mut peak_equity = req.initial_capital;
@@ -680,6 +683,12 @@ pub fn run_backtest_bars(
         // 3. Update indicators.
         program.deadline.reset_bar();
         program.update_indicators(bar)?;
+        if in_window && wave_segments.len() < 2000 {
+            for node_idx in 0..program.node_count() {
+                let raw = program.node_last_value(node_idx);
+                collect_segments(&mut wave_segments, &mut wave_ordinals, &raw);
+            }
+        }
 
         // 4. Strategy on_bar:
         //    - Pre-window bars (after indicator warmup): replay state silently
@@ -956,6 +965,7 @@ pub fn run_backtest_bars(
         monthly_returns: Value::Array(monthly_returns),
         pnl_histogram: Value::Array(pnl_histogram),
         markers: Value::Array(markers),
+        wave_segments: Value::Array(wave_segments),
         trade_count: trades.len(),
         net_profit_pct,
         max_drawdown_pct: max_dd_pct,
@@ -1455,27 +1465,7 @@ pub fn compute_series_blocking(
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         for (ri, node_idx) in root_indices.iter().enumerate() {
             let raw = program.node_last_value(*node_idx);
-            if let Value::Object(m) = &raw {
-                if let Some(Value::Array(arr)) = m.get("segments") {
-                    for seg in arr {
-                        push_segment(&mut segments[ri], &mut segment_ordinals[ri], seg);
-                    }
-                } else if m.contains_key("p1")
-                    && m.contains_key("n1")
-                    && m.contains_key("p2")
-                    && m.contains_key("n2")
-                {
-                    push_segment(&mut segments[ri], &mut segment_ordinals[ri], &raw);
-                }
-            } else if let Value::Array(arr) = &raw {
-                for seg in arr {
-                    if let Value::Object(m) = seg {
-                        if m.contains_key("p1") && m.contains_key("n1") {
-                            push_segment(&mut segments[ri], &mut segment_ordinals[ri], seg);
-                        }
-                    }
-                }
-            }
+            collect_segments(&mut segments[ri], &mut segment_ordinals[ri], &raw);
             let mut values = Map::new();
             let keys = &out_keys[ri];
             if let Value::Object(m) = &raw {
@@ -1536,6 +1526,30 @@ pub fn compute_series_blocking(
         });
     }
     Ok(response)
+}
+
+fn collect_segments(out: &mut Vec<Value>, by_ordinal: &mut HashMap<i64, usize>, raw: &Value) {
+    if let Value::Object(m) = raw {
+        if let Some(Value::Array(arr)) = m.get("segments") {
+            for seg in arr {
+                push_segment(out, by_ordinal, seg);
+            }
+        } else if m.contains_key("p1")
+            && m.contains_key("n1")
+            && m.contains_key("p2")
+            && m.contains_key("n2")
+        {
+            push_segment(out, by_ordinal, raw);
+        }
+    } else if let Value::Array(arr) = raw {
+        for seg in arr {
+            if let Value::Object(m) = seg {
+                if m.contains_key("p1") && m.contains_key("n1") {
+                    push_segment(out, by_ordinal, seg);
+                }
+            }
+        }
+    }
 }
 
 fn push_segment(out: &mut Vec<Value>, by_ordinal: &mut HashMap<i64, usize>, seg: &Value) {
