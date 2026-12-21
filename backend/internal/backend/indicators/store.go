@@ -51,6 +51,7 @@ type UpsertInput struct {
 	Outputs      []any            `json:"outputs" presence:"optional"`
 	ParamsSchema []map[string]any `json:"params_schema" presence:"optional"`
 	Parameters   []map[string]any `json:"parameters" presence:"optional"`
+	Params       []map[string]any `json:"params" presence:"optional"`
 	MinBars      int              `json:"min_bars" presence:"optional"`
 	IsPublic     *bool            `json:"is_public" presence:"optional"`
 }
@@ -164,6 +165,9 @@ func (s *Store) UpsertForUser(ctx context.Context, user auth.User, in UpsertInpu
 	rawParams := valid.ParamsSchema
 	if len(rawParams) == 0 && len(valid.Parameters) > 0 {
 		rawParams = valid.Parameters
+	}
+	if len(rawParams) == 0 && len(valid.Params) > 0 {
+		rawParams = valid.Params
 	}
 	anyParams := make([]any, 0, len(rawParams))
 	for _, p := range rawParams {

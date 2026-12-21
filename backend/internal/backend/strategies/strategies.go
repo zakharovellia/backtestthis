@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -888,11 +890,33 @@ type code418Task struct {
 
 func extractDraft(report string) (json.RawMessage, error) {
 	candidates := []string{}
-	if idx := strings.Index(report, "```json"); idx >= 0 {
-		rest := report[idx+7:]
-		if end := strings.Index(rest, "```"); end >= 0 {
-			candidates = append(candidates, strings.TrimSpace(rest[:end]))
+	// Collect all fenced blocks (```json ... ``` or ``` ... ```), preferring later blocks
+	// because agents often put small snippets earlier and the final draft JSON at the end.
+	var fenced []string
+	rest := report
+	for {
+		idx := strings.Index(rest, "```")
+		if idx < 0 {
+			break
 		}
+		after := rest[idx+3:]
+		nl := strings.IndexByte(after, '\n')
+		if nl < 0 {
+			break
+		}
+		lang := strings.ToLower(strings.TrimSpace(after[:nl]))
+		body := after[nl+1:]
+		end := strings.Index(body, "```")
+		if end < 0 {
+			break
+		}
+		if lang == "" || lang == "json" {
+			fenced = append(fenced, strings.TrimSpace(body[:end]))
+		}
+		rest = body[end+3:]
+	}
+	for i := len(fenced) - 1; i >= 0; i-- {
+		candidates = append(candidates, fenced[i])
 	}
 	if start := strings.Index(report, "{"); start >= 0 {
 		if end := strings.LastIndex(report, "}"); end > start {
@@ -1191,20 +1215,119 @@ func nullableJSON(raw json.RawMessage) any {
 	return raw
 }
 
-func loadCustomIndicatorFile(srcPath, manPath string) (map[string]any, bool) {
+var (
+	luaCodeRe         = regexp.MustCompile(`\bcode\s*=\s*["']([a-z][a-z0-9_]{1,63})["']`)
+	luaNameRe         = regexp.MustCompile(`\bname\s*=\s*["']([^"'\n]{1,120})["']`)
+	luaDescRe         = regexp.MustCompile(`\bdescription\s*=\s*["']([^"'\n]{1,500})["']`)
+	luaScaleRe        = regexp.MustCompile(`\bscale\s*=\s*["'](price|separate)["']`)
+	luaOutputTypeRe   = regexp.MustCompile(`\boutput_type\s*=\s*["'](line|histogram|band|composite|segments)["']`)
+	luaMinBarsRe      = regexp.MustCompile(`\bmin_bars\s*=\s*([0-9]+)`)
+	luaOutputsBlockRe = regexp.MustCompile(`(?s)\boutputs\s*=\s*\{(.*?)\n\s*\}`)
+	luaOutputEntryRe  = regexp.MustCompile(`\{\s*key\s*=\s*["']([^"']+)["'](?:\s*,\s*name\s*=\s*["']([^"']*)["'])?`)
+	luaEmbeddedMetaRe = regexp.MustCompile(`M\.indicator\.meta\s*=\s*\{`)
+	luaEmbeddedDeclRe = regexp.MustCompile(`M\.indicator\s*=\s*\{`)
+	luaEmbeddedUpd    = regexp.MustCompile(`function\s+M\.indicator\.update\b|M\.indicator\.update\s*=`)
+	luaCtxIndicatorRe = regexp.MustCompile(`ctx\.indicator\s*\(\s*["']([a-z][a-z0-9_]{1,63})["']`)
+)
+
+func parseLuaIndicatorMeta(src string) map[string]any {
+	out := map[string]any{}
+	if m := luaCodeRe.FindStringSubmatch(src); len(m) == 2 {
+		out["code"] = m[1]
+	}
+	if m := luaNameRe.FindStringSubmatch(src); len(m) == 2 {
+		out["name"] = m[1]
+	}
+	if m := luaDescRe.FindStringSubmatch(src); len(m) == 2 {
+		out["description"] = m[1]
+	}
+	if m := luaScaleRe.FindStringSubmatch(src); len(m) == 2 {
+		out["scale"] = m[1]
+	}
+	if m := luaOutputTypeRe.FindStringSubmatch(src); len(m) == 2 {
+		out["output_type"] = m[1]
+	}
+	if m := luaMinBarsRe.FindStringSubmatch(src); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 {
+			out["min_bars"] = n
+		}
+	}
+	if blk := luaOutputsBlockRe.FindStringSubmatch(src); len(blk) == 2 {
+		matches := luaOutputEntryRe.FindAllStringSubmatch(blk[1], -1)
+		if len(matches) > 0 {
+			outputs := make([]any, 0, len(matches))
+			for _, em := range matches {
+				key := strings.TrimSpace(em[1])
+				if key == "" {
+					continue
+				}
+				name := strings.TrimSpace(em[2])
+				if name == "" {
+					name = key
+				}
+				outputs = append(outputs, map[string]any{"key": key, "name": name})
+			}
+			if len(outputs) > 0 {
+				out["outputs"] = outputs
+			}
+		}
+	}
+	return out
+}
+
+func extractEmbeddedIndicator(strategySource string) (map[string]any, bool) {
+	if !luaEmbeddedUpd.MatchString(strategySource) {
+		return nil, false
+	}
+	startIdx := -1
+	if loc := luaEmbeddedMetaRe.FindStringIndex(strategySource); loc != nil {
+		startIdx = loc[0]
+	} else if loc := luaEmbeddedDeclRe.FindStringIndex(strategySource); loc != nil {
+		startIdx = loc[0]
+	} else if idx := strings.Index(strategySource, "M.indicator"); idx >= 0 {
+		startIdx = idx
+	}
+	if startIdx < 0 {
+		return nil, false
+	}
+	tail := strategySource[startIdx:]
+	meta := parseLuaIndicatorMeta(tail)
+	code, _ := meta["code"].(string)
+	if strings.TrimSpace(code) == "" {
+		return nil, false
+	}
+	meta["source"] = "local _bt_parent = (function()\n" + strategySource + "\nend)()\nreturn _bt_parent.indicator\n"
+	return meta, true
+}
+
+func isLuaExt(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return ext == ".luau" || ext == ".lua"
+}
+
+func loadCustomIndicatorFile(srcPath string, manPaths ...string) (map[string]any, bool) {
 	srcBytes, err := os.ReadFile(srcPath)
 	if err != nil || strings.TrimSpace(string(srcBytes)) == "" {
 		return nil, false
 	}
-	obj := map[string]any{}
-	if manBytes, err := os.ReadFile(manPath); err == nil {
-		_ = json.Unmarshal(manBytes, &obj)
+	src := string(srcBytes)
+	obj := parseLuaIndicatorMeta(src)
+	for _, manPath := range manPaths {
+		if manBytes, err := os.ReadFile(manPath); err == nil {
+			var man map[string]any
+			if json.Unmarshal(manBytes, &man) == nil {
+				for k, v := range man {
+					obj[k] = v
+				}
+				break
+			}
+		}
 	}
-	obj["source"] = string(srcBytes)
-	if _, ok := obj["code"].(string); !ok {
+	obj["source"] = src
+	if code, _ := obj["code"].(string); strings.TrimSpace(code) == "" {
 		base := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
-		if base != "" && base != "indicator" {
-			obj["code"] = base
+		if base != "" && base != "indicator" && base != "strategy" {
+			obj["code"] = strings.ToLower(base)
 		}
 	}
 	code, _ := obj["code"].(string)
@@ -1214,9 +1337,67 @@ func loadCustomIndicatorFile(srcPath, manPath string) (map[string]any, bool) {
 	return obj, true
 }
 
+func mergeCustomIndicators(lists ...[]any) []any {
+	order := []string{}
+	byCode := map[string]map[string]any{}
+	for _, list := range lists {
+		for _, raw := range list {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			code, _ := m["code"].(string)
+			code = strings.ToLower(strings.TrimSpace(code))
+			if code == "" {
+				if src, _ := m["source"].(string); src != "" {
+					if c, _ := parseLuaIndicatorMeta(src)["code"].(string); c != "" {
+						code = c
+					}
+				}
+			}
+			if code == "" {
+				continue
+			}
+			cur, exists := byCode[code]
+			if !exists {
+				cur = map[string]any{"code": code}
+				byCode[code] = cur
+				order = append(order, code)
+			}
+			for k, v := range m {
+				if v == nil {
+					continue
+				}
+				if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+					continue
+				}
+				cur[k] = v
+			}
+			cur["code"] = code
+		}
+	}
+	out := make([]any, 0, len(order))
+	for _, code := range order {
+		if src, _ := byCode[code]["source"].(string); strings.TrimSpace(src) != "" {
+			out = append(out, byCode[code])
+		}
+	}
+	return out
+}
+
 func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawMessage, error) {
+	var reportCustoms []any
+	if reportDraft, err := extractDraft(report); err == nil {
+		var repObj map[string]any
+		if json.Unmarshal(reportDraft, &repObj) == nil {
+			if arr, ok := repObj["custom_indicators"].([]any); ok {
+				reportCustoms = arr
+			}
+		}
+	}
 	if s.reposDir != "" {
-		dir := filepath.Join(s.reposDir, s.code418.Repo, "strategies", taskID.String())
+		repoRoot := filepath.Join(s.reposDir, s.code418.Repo)
+		dir := filepath.Join(repoRoot, "strategies", taskID.String())
 		srcBytes, srcErr := os.ReadFile(filepath.Join(dir, "strategy.luau"))
 		manBytes, manErr := os.ReadFile(filepath.Join(dir, "manifest.json"))
 		if srcErr == nil && manErr == nil {
@@ -1229,33 +1410,97 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 				if _, ok := obj["strategy_params_schema"]; !ok {
 					obj["strategy_params_schema"] = []any{}
 				}
-				// Load optional custom indicator files placed alongside strategy.luau.
-				var extras []any
+				var manifestCustoms []any
 				if existing, ok := obj["custom_indicators"].([]any); ok {
-					extras = append(extras, existing...)
-				}
-				if single, ok := loadCustomIndicatorFile(
-					filepath.Join(dir, "indicator.luau"),
-					filepath.Join(dir, "indicator_manifest.json"),
-				); ok {
-					extras = append(extras, single)
-				}
-				if entries, err := os.ReadDir(filepath.Join(dir, "indicators")); err == nil {
-					for _, entry := range entries {
-						if entry.IsDir() || filepath.Ext(entry.Name()) != ".luau" {
-							continue
-						}
-						stem := strings.TrimSuffix(entry.Name(), ".luau")
-						if item, ok := loadCustomIndicatorFile(
-							filepath.Join(dir, "indicators", entry.Name()),
-							filepath.Join(dir, "indicators", stem+".json"),
-						); ok {
-							extras = append(extras, item)
+					for _, raw := range existing {
+						if m, ok := raw.(map[string]any); ok {
+							// Resolve optional relative file/path reference to source.
+							if src, _ := m["source"].(string); strings.TrimSpace(src) == "" {
+								for _, key := range []string{"file", "path", "source_path"} {
+									if rel, _ := m[key].(string); strings.TrimSpace(rel) != "" {
+										for _, base := range []string{dir, repoRoot} {
+											if b, err := os.ReadFile(filepath.Join(base, rel)); err == nil && strings.TrimSpace(string(b)) != "" {
+												m["source"] = string(b)
+												break
+											}
+										}
+									}
+								}
+							}
+							manifestCustoms = append(manifestCustoms, m)
 						}
 					}
 				}
-				if len(extras) > 0 {
-					obj["custom_indicators"] = extras
+				var fileCustoms []any
+				// Scan all *.luau / *.lua files inside strategies/<task_id>/ (other than strategy.luau).
+				if entries, err := os.ReadDir(dir); err == nil {
+					for _, entry := range entries {
+						if entry.IsDir() || !isLuaExt(entry.Name()) || entry.Name() == "strategy.luau" || entry.Name() == "strategy.lua" {
+							continue
+						}
+						stem := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+						if item, ok := loadCustomIndicatorFile(
+							filepath.Join(dir, entry.Name()),
+							filepath.Join(dir, stem+"_manifest.json"),
+							filepath.Join(dir, stem+".json"),
+							filepath.Join(dir, "indicator_manifest.json"),
+						); ok {
+							fileCustoms = append(fileCustoms, item)
+						}
+					}
+				}
+				// Scan strategies/<task_id>/indicators/*.luau (or *.lua).
+				if entries, err := os.ReadDir(filepath.Join(dir, "indicators")); err == nil {
+					for _, entry := range entries {
+						if entry.IsDir() || !isLuaExt(entry.Name()) {
+							continue
+						}
+						stem := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+						if item, ok := loadCustomIndicatorFile(
+							filepath.Join(dir, "indicators", entry.Name()),
+							filepath.Join(dir, "indicators", stem+".json"),
+							filepath.Join(dir, "indicators", stem+"_manifest.json"),
+						); ok {
+							fileCustoms = append(fileCustoms, item)
+						}
+					}
+				}
+				// Also check repo-root indicators/<code>.luau for any non-native indicator
+				// referenced in manifest.json -> indicators or ctx.indicator("<code>") calls.
+				refCodes := map[string]bool{}
+				if arr, ok := obj["indicators"].([]any); ok {
+					for _, raw := range arr {
+						if m, ok := raw.(map[string]any); ok {
+							c := strings.ToLower(strings.TrimSpace(stringOr(m["indicator"], stringOr(m["code"], ""))))
+							if c != "" && !nativeIndicator(c) {
+								refCodes[c] = true
+							}
+						}
+					}
+				}
+				for _, match := range luaCtxIndicatorRe.FindAllStringSubmatch(string(srcBytes), -1) {
+					if len(match) == 2 && !nativeIndicator(match[1]) {
+						refCodes[match[1]] = true
+					}
+				}
+				for code := range refCodes {
+					for _, ext := range []string{".luau", ".lua"} {
+						p := filepath.Join(repoRoot, "indicators", code+ext)
+						if item, ok := loadCustomIndicatorFile(
+							p,
+							filepath.Join(repoRoot, "indicators", code+".json"),
+							filepath.Join(repoRoot, "indicators", code+"_manifest.json"),
+						); ok {
+							fileCustoms = append(fileCustoms, item)
+							break
+						}
+					}
+				}
+				merged := mergeCustomIndicators(manifestCustoms, reportCustoms, fileCustoms)
+				if len(merged) > 0 {
+					obj["custom_indicators"] = merged
+				} else {
+					delete(obj, "custom_indicators")
 				}
 				if b, err := json.Marshal(obj); err == nil {
 					return b, nil
@@ -1266,15 +1511,52 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 	return extractDraft(report)
 }
 
+func parseCustomIndicatorInput(m map[string]any) indicators.UpsertInput {
+	in := indicators.UpsertInput{
+		Code:        stringOr(m["code"], ""),
+		Name:        stringOr(m["name"], ""),
+		Description: stringOr(m["description"], ""),
+		Source:      stringOr(m["source"], ""),
+		Scale:       stringOr(m["scale"], ""),
+		OutputType:  stringOr(m["output_type"], ""),
+	}
+	if arr, ok := m["outputs"].([]any); ok {
+		in.Outputs = arr
+	}
+	for _, key := range []string{"params_schema", "parameters", "params"} {
+		if arr, ok := m[key].([]any); ok && len(in.ParamsSchema) == 0 {
+			for _, item := range arr {
+				if pm, ok := item.(map[string]any); ok {
+					in.ParamsSchema = append(in.ParamsSchema, pm)
+				}
+			}
+		}
+	}
+	switch v := m["min_bars"].(type) {
+	case float64:
+		in.MinBars = int(v)
+	case int:
+		in.MinBars = v
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			in.MinBars = n
+		}
+	}
+	if b, ok := m["is_public"].(bool); ok {
+		in.IsPublic = &b
+	}
+	return in
+}
+
 type draftDoc struct {
-	Name                 string                   `json:"name"`
-	Description          string                   `json:"description"`
-	Source               string                   `json:"source"`
-	WarmupBars           int                      `json:"warmup_bars"`
-	StrategyParamsSchema []map[string]any         `json:"strategy_params_schema"`
-	Indicators           []map[string]any         `json:"indicators"`
-	CustomIndicators     []indicators.UpsertInput `json:"custom_indicators"`
-	SmokeSummary         any                      `json:"smoke_summary"`
+	Name                 string           `json:"name"`
+	Description          string           `json:"description"`
+	Source               string           `json:"source"`
+	WarmupBars           int              `json:"warmup_bars"`
+	StrategyParamsSchema []map[string]any `json:"strategy_params_schema"`
+	Indicators           []map[string]any `json:"indicators"`
+	CustomIndicators     []map[string]any `json:"custom_indicators"`
+	SmokeSummary         any              `json:"smoke_summary"`
 }
 
 func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRaw json.RawMessage) (uuid.UUID, string, error) {
@@ -1341,17 +1623,29 @@ func (s *Service) importGenerated(ctx context.Context, taskID uuid.UUID, draftRa
 	}
 	var login, role string
 	_ = s.pool.QueryRow(ctx, `SELECT login, role FROM backtestthis.users WHERE id = $1`, userID).Scan(&login, &role)
-	if len(doc.CustomIndicators) > 0 && s.indicators != nil {
+	rawCustoms := doc.CustomIndicators
+	if len(rawCustoms) == 0 {
+		if embedded, ok := extractEmbeddedIndicator(doc.Source); ok {
+			rawCustoms = append(rawCustoms, embedded)
+		}
+	}
+	if len(rawCustoms) > 0 && s.indicators != nil {
 		author := auth.User{ID: userID, Login: login, Role: role}
 		seenCodes := make(map[string]bool, len(indicators))
 		for _, item := range indicators {
 			seenCodes[strings.ToLower(strings.TrimSpace(item.Indicator))] = true
 		}
-		for _, custom := range doc.CustomIndicators {
+		for _, rawCustom := range rawCustoms {
+			custom := parseCustomIndicatorInput(rawCustom)
+			if strings.TrimSpace(custom.Code) == "" || strings.TrimSpace(custom.Source) == "" {
+				continue
+			}
 			saved, err := s.indicators.UpsertForUser(ctx, author, custom)
 			if err != nil {
 				return uuid.Nil, "", fmt.Errorf("импорт индикатора %s: %w", custom.Code, err)
 			}
+			slog.Info("imported custom indicator from strategy generation",
+				"task_id", taskID, "code", saved.Code, "version_hash", saved.VersionHash)
 			// Ensure every imported custom indicator is linked in the strategy's
 			// indicators_manifest so backtest charts draw it automatically.
 			if !seenCodes[saved.Code] {

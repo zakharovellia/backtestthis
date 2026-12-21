@@ -138,6 +138,20 @@ test('aggregates minutes into the utc bucket of the segment', () => {
     bar('2026-11-15T16:00:00Z', 12.5, 12.8, 12, 12.6, 7)])
 })
 
+test('aggregates minutes into hourly and daily buckets for the higher panes', () => {
+  const minutes = [
+    bar('2026-11-15T15:50:00Z', 10, 11, 9.5, 10.5, 2),
+    bar('2026-11-15T15:59:00Z', 10.5, 12, 10, 11.5, 3),
+    bar('2026-11-15T16:01:00Z', 11.5, 13, 11, 12.5, 5),
+  ]
+  const hourly = live.aggregateMinutes(minutes, 3600)
+  assert.equal(hourly.length, 2)
+  assert.deepEqual(hourly[0], bar('2026-11-15T15:00:00Z', 10, 12, 9.5, 11.5, 5))
+  assert.deepEqual(hourly[1], bar('2026-11-15T16:00:00Z', 11.5, 13, 11, 12.5, 5))
+  const daily = live.aggregateMinutes(minutes, 86400)
+  assert.deepEqual(daily, [bar('2026-11-15T00:00:00Z', 10, 13, 9.5, 12.5, 10)])
+})
+
 test('keeps the minute series untouched for the minute segment', () => {
   const minutes = [bar('2026-11-15T15:50:00Z', 10, 11, 9.5, 10.5, 2)]
   assert.equal(live.aggregateMinutes(minutes, 60), minutes)

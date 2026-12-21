@@ -71,6 +71,7 @@ import {
   isoDateInTimeZone,
   isoDayEnd,
   isoDayStart,
+  mergeDailyLiveBar,
   minuteBadge,
   minuteLabel,
   pluralForm,
@@ -338,6 +339,27 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     })
     return mergeLiveBars(minute.quotes, relevant)
   }, [minute.quotes, minute.date, dateKey, live.bars, hours?.exchange_timezone])
+  const liveSessionMinutes = useMemo(() => {
+    if (!liveEnabled || !dateKey) return []
+    if (minute.date === dateKey) return minuteQuotes
+    const barTimeZone = hours?.exchange_timezone || SESSION_TIME_ZONE
+    const relevant = live.bars.filter(
+      (bar) => sessionDateOf(bar.datetime, barTimeZone) === dateKey,
+    )
+    return mergeLiveBars([], relevant)
+  }, [liveEnabled, dateKey, minute.date, minuteQuotes, live.bars, hours?.exchange_timezone])
+  const hourlyQuotes = useMemo(() => {
+    if (!liveEnabled || !dateKey || !liveSessionMinutes.length) return hourly.quotes
+    const liveHourly = aggregateMinutes(liveSessionMinutes, 3600)
+    return mergeLiveBars(hourly.quotes, liveHourly)
+  }, [liveEnabled, dateKey, liveSessionMinutes, hourly.quotes])
+  const dailyQuotes = useMemo(() => {
+    if (!liveEnabled || !dateKey || !liveSessionMinutes.length) return daily
+    const liveDaily = aggregateMinutes(liveSessionMinutes, 86400)
+    const latest = liveDaily[liveDaily.length - 1]
+    if (!latest) return daily
+    return mergeDailyLiveBar(daily, latest, dateKey)
+  }, [liveEnabled, dateKey, liveSessionMinutes, daily])
   const minuteBars = useMemo(
     () => aggregateMinutes(minuteQuotes, intervalSeconds(minuteInterval)),
     [minuteQuotes, minuteInterval],
@@ -808,8 +830,8 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   }, [popover, indMenu, confirmClear, expanded, sessionIndex, goToIndex])
 
   const precision = useMemo(
-    () => pricePrecisionFor(daily, hourly.quotes, minuteQuotes),
-    [daily, hourly.quotes, minuteQuotes],
+    () => pricePrecisionFor(dailyQuotes, hourlyQuotes, minuteQuotes),
+    [dailyQuotes, hourlyQuotes, minuteQuotes],
   )
   const formats = useMemo(() => {
     const price = new Intl.NumberFormat(locale, {
@@ -849,17 +871,17 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   )
 
   const summary = useMemo(
-    () => (sessionIndex >= 0 ? computeSessionSummaryAt(daily, sessionIndex) : null),
-    [daily, sessionIndex],
+    () => (sessionIndex >= 0 ? computeSessionSummaryAt(dailyQuotes, sessionIndex) : null),
+    [dailyQuotes, sessionIndex],
   )
   const priorLevels = useMemo(
-    () => (levels && sessionIndex >= 0 ? buildLevelLinesAt(daily, sessionIndex) : null),
-    [daily, sessionIndex, levels],
+    () => (levels && sessionIndex >= 0 ? buildLevelLinesAt(dailyQuotes, sessionIndex) : null),
+    [dailyQuotes, sessionIndex, levels],
   )
-  const typicalReturn = useMemo(() => typicalAbsReturn(daily), [daily])
+  const typicalReturn = useMemo(() => typicalAbsReturn(dailyQuotes), [dailyQuotes])
   const dailyVisible = useMemo(
-    () => (sessionIndex >= 0 ? daily.slice(0, sessionIndex + 1) : []),
-    [daily, sessionIndex],
+    () => (sessionIndex >= 0 ? dailyQuotes.slice(0, sessionIndex + 1) : []),
+    [dailyQuotes, sessionIndex],
   )
   const lastDailyTime = dailyVisible.length ? dailyVisible[dailyVisible.length - 1].datetime : null
   const noteDates = useMemo(() => noteDateSet(notes), [notes])
@@ -960,10 +982,10 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     [lastDailyTime],
   )
   const hourlyBand = useMemo(
-    () => (dateKey ? sessionBounds(hourly.quotes, dateKey) : null),
-    [hourly.quotes, dateKey],
+    () => (dateKey ? sessionBounds(hourlyQuotes, dateKey) : null),
+    [hourlyQuotes, dateKey],
   )
-  const hourlySessions = useMemo(() => countSessions(hourly.quotes), [hourly.quotes])
+  const hourlySessions = useMemo(() => countSessions(hourlyQuotes), [hourlyQuotes])
 
   const dailyView = useMemo<ChartView>(
     () => ({ key: `${symbol}:${dateKey}`, kind: 'last', bars: D1_VISIBLE_SESSIONS }),
@@ -975,9 +997,9 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     return {
       key: hourly.key,
       kind: 'from',
-      time: startDate ? firstBarOnOrAfter(hourly.quotes, startDate) : null,
+      time: startDate ? firstBarOnOrAfter(hourlyQuotes, startDate) : null,
     }
-  }, [hourly.key, hourly.date, hourly.quotes, sessions])
+  }, [hourly.key, hourly.date, hourlyQuotes, sessions])
   const minuteView = useMemo<ChartView>(
     () => ({ key: `${minute.key}:${minuteInterval}`, kind: 'fit' }),
     [minute.key, minuteInterval],
@@ -1014,8 +1036,8 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     [visibleSelections, chartInputs, dailyVisible, minuteInterval],
   )
   const hourlyRenders = useMemo(
-    () => selectChartRenders(visibleSelections, chartInputs, hourly.quotes, '1h', minuteInterval),
-    [visibleSelections, chartInputs, hourly.quotes, minuteInterval],
+    () => selectChartRenders(visibleSelections, chartInputs, hourlyQuotes, '1h', minuteInterval),
+    [visibleSelections, chartInputs, hourlyQuotes, minuteInterval],
   )
   const minuteRenders = useMemo(
     () =>
@@ -1156,7 +1178,7 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
         sessions={sessions}
         sessionIndex={sessionIndex}
         onSelectSession={goToIndex}
-        daily={daily}
+        daily={dailyQuotes}
         typicalReturn={typicalReturn}
         noteDates={noteDates}
         summary={summary}
@@ -1233,8 +1255,8 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
               pane="H1"
               badge="H1"
               title={t('day.chart.h1.title')}
-              caption={hourly.quotes.length ? hourlyCaption : ''}
-              quotes={hourly.quotes}
+              caption={hourlyQuotes.length ? hourlyCaption : ''}
+              quotes={hourlyQuotes}
               graphSeries={chartSeries.H1}
               priorLevels={priorLevels}
               sharedLevels={sharedLevels}

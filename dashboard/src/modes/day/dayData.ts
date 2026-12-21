@@ -499,6 +499,35 @@ export function sessionsWithCurrent(dates: string[], current: string | null): st
   return [...dates, current]
 }
 
+export function liveDailyDatetime(history: Quote[], sessionDate: string): string {
+  const last = history[history.length - 1]
+  if (last) {
+    const lastSession = sessionDateOf(last.datetime)
+    const lastTime = Date.parse(last.datetime)
+    const lastDay = Date.parse(`${lastSession}T00:00:00Z`)
+    const targetDay = Date.parse(`${sessionDate}T00:00:00Z`)
+    if (Number.isFinite(lastTime) && Number.isFinite(lastDay) && Number.isFinite(targetDay)) {
+      return new Date(lastTime + (targetDay - lastDay)).toISOString().replace(/\.000Z$/, 'Z')
+    }
+  }
+  return `${sessionDate}T00:00:00Z`
+}
+
+export function mergeDailyLiveBar(history: Quote[], liveBar: Quote, sessionDate: string): Quote[] {
+  const index = history.findIndex((quote) => sessionDateOf(quote.datetime) === sessionDate)
+  const datetime = index >= 0 ? history[index].datetime : liveDailyDatetime(history, sessionDate)
+  const next = { ...liveBar, datetime }
+  if (index >= 0) {
+    return history.map((quote, position) => (position === index ? next : quote))
+  }
+  return [...history, next].sort((left, right) => {
+    const leftMs = Date.parse(left.datetime)
+    const rightMs = Date.parse(right.datetime)
+    if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) return leftMs - rightMs
+    return left.datetime.localeCompare(right.datetime)
+  })
+}
+
 export type PluralForm = 'one' | 'few' | 'many' | 'other'
 
 export function pluralForm(locale: string, count: number): PluralForm {

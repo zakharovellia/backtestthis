@@ -114,6 +114,42 @@ test('findPreviousDailyBar and buildLevelLines use the day before the session', 
   assert.equal(day.buildLevelLines(daily, '2026-03-09'), null)
 })
 
+test('mergeDailyLiveBar updates the current session and keeps the daily grid convention', () => {
+  const history = [
+    quote('2026-03-09', 100, 110, 95, 105, 1000),
+    quote('2026-03-10', 106, 112, 100, 108, 2000),
+  ]
+  const live = {
+    datetime: '2026-03-11T00:00:00Z',
+    open: 108,
+    high: 115,
+    low: 107,
+    close: 114,
+    volume: 2500,
+  }
+  const withLive = day.mergeDailyLiveBar(history, live, '2026-03-11')
+  assert.equal(withLive.length, 3)
+  assert.equal(withLive[2].datetime, '2026-03-11T00:00:00Z')
+  assert.equal(withLive[2].close, 114)
+  assert.equal(withLive[2].high, 115)
+
+  // An existing stale daily bar keeps its timestamp and receives the live OHLCV.
+  const stale = [...history, quote('2026-03-11', 108, 109, 106, 107, 500)]
+  const replaced = day.mergeDailyLiveBar(stale, live, '2026-03-11')
+  assert.equal(replaced.length, 3)
+  assert.equal(replaced[2].datetime, '2026-03-11T00:00:00Z')
+  assert.equal(replaced[2].close, 114)
+  assert.equal(replaced[2].volume, 2500)
+
+  // Exchange-local daily bars (MOEX midnight is 21:00Z of the previous UTC day)
+  // get the same time-of-day as the latest stored session.
+  const ms = [quote('2026-03-09', 100, 110, 95, 105, 1000)]
+  ms[0].datetime = '2026-03-08T21:00:00Z'
+  const extended = day.mergeDailyLiveBar(ms, live, '2026-03-10')
+  assert.equal(extended.length, 2)
+  assert.equal(extended[1].datetime, '2026-03-09T21:00:00Z')
+})
+
 test('sessionDateOf uses the exchange time zone for any daily timestamp convention', () => {
   assert.equal(day.sessionDateOf('2026-11-09T21:00:00Z'), '2026-11-10')
   assert.equal(day.sessionDateOf('2026-11-10T07:00:00Z'), '2026-11-10')
