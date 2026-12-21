@@ -24,6 +24,7 @@ dist/
 # Playwright E2E artifacts
 e2e/node_modules/
 e2e/test-results/
+e2e/test-results-backtest/
 e2e/playwright-report/
 e2e/.auth/
 runtime/target/

@@ -16,6 +16,7 @@ import type {
   TradeSortKey,
 } from '@/api/backtest'
 import { instrumentCapabilities } from '@/api/symbolCatalog'
+import { ChartIcon } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
 import { useSettings } from '@/settings/SettingsContext'
 import {
@@ -37,26 +38,39 @@ import {
 
 type KpiKind = 'money' | 'pct' | 'ratio' | 'int' | 'days'
 
-const KPI_TILES: Array<{ code: string; kind: KpiKind }> = [
-  { code: 'NET_PROFIT', kind: 'money' },
-  { code: 'RETURN_PCT', kind: 'pct' },
-  { code: 'BUY_HOLD_RETURN_PCT', kind: 'pct' },
-  { code: 'CAGR', kind: 'pct' },
-  { code: 'CALMAR', kind: 'ratio' },
-  { code: 'MAX_DRAWDOWN_PCT', kind: 'pct' },
-  { code: 'MAX_DRAWDOWN_MONEY', kind: 'money' },
-  { code: 'MAX_DRAWDOWN_DAYS', kind: 'days' },
-  { code: 'SHARPE', kind: 'ratio' },
-  { code: 'SORTINO', kind: 'ratio' },
-  { code: 'PROFIT_FACTOR', kind: 'ratio' },
-  { code: 'PAYOFF', kind: 'ratio' },
-  { code: 'WIN_RATE', kind: 'pct' },
-  { code: 'TRADE_COUNT', kind: 'int' },
-  { code: 'LONG_COUNT', kind: 'int' },
-  { code: 'SHORT_COUNT', kind: 'int' },
-  { code: 'AVG_TRADE_PCT', kind: 'pct' },
-  { code: 'AVG_BARS', kind: 'int' },
-  { code: 'EXPOSURE_PCT', kind: 'pct' },
+interface SecondaryMetric {
+  code: string
+  kind: KpiKind
+}
+
+const SECONDARY_GROUPS: Array<{ id: string; title: TranslationKey; items: SecondaryMetric[] }> = [
+  {
+    id: 'performance',
+    title: 'bt.kpi.group.performance',
+    items: [
+      { code: 'BUY_HOLD_RETURN_PCT', kind: 'pct' },
+      { code: 'CAGR', kind: 'pct' },
+      { code: 'CALMAR', kind: 'ratio' },
+    ],
+  },
+  {
+    id: 'risk',
+    title: 'bt.kpi.group.risk',
+    items: [
+      { code: 'SHARPE', kind: 'ratio' },
+      { code: 'SORTINO', kind: 'ratio' },
+      { code: 'EXPOSURE_PCT', kind: 'pct' },
+    ],
+  },
+  {
+    id: 'trades',
+    title: 'bt.kpi.group.trades',
+    items: [
+      { code: 'PAYOFF', kind: 'ratio' },
+      { code: 'AVG_TRADE_PCT', kind: 'pct' },
+      { code: 'AVG_BARS', kind: 'int' },
+    ],
+  },
 ]
 
 const TRADE_FILTERS: Array<{ id: 'all' | 'long' | 'short' | 'win' | 'loss'; labelKey: TranslationKey }> = [
@@ -227,9 +241,24 @@ export function ResultsDashboard({
     return formatPercent(value, locale, 2)
   }
 
+  const netProfit = result.kpis.NET_PROFIT ?? null
+  const returnPct = result.kpis.RETURN_PCT ?? null
+  const maxDdMoney = result.kpis.MAX_DRAWDOWN_MONEY ?? null
+  const maxDdDays = result.kpis.MAX_DRAWDOWN_DAYS ?? null
+  const winRate = result.kpis.WIN_RATE ?? null
+  const tradeCount = result.kpis.TRADE_COUNT ?? null
+  const longCount = result.kpis.LONG_COUNT ?? null
+  const shortCount = result.kpis.SHORT_COUNT ?? null
+  const toneOf = (value: number | null): string =>
+    value === null ? '' : value >= 0 ? 'pos' : 'neg'
+  const netTone = toneOf(netProfit) ? ` ${toneOf(netProfit)}` : ''
+
   return (
     <section className="bt-results">
       <header className="bt-results-head glass">
+        <span className="bt-page-ico is-compact" aria-hidden="true">
+          <ChartIcon size={18} />
+        </span>
         <div className="bt-results-title">
           <b>
             {run.strategyName || run.versionHash.slice(0, 12)} · {run.symbol} · {run.timeframe}
@@ -256,19 +285,72 @@ export function ResultsDashboard({
         </div>
       </header>
 
-      <div className="bt-kpis">
-        {KPI_TILES.map((tile) => {
-          const value = result.kpis[tile.code] ?? null
-          const isDrawdown = tile.code.startsWith('MAX_DRAWDOWN')
-          const className =
-            value === null || isDrawdown ? (isDrawdown ? 'v neg' : 'v') : value >= 0 ? 'v pos' : 'v neg'
-          return (
-            <div className="glass bt-kpi" key={tile.code}>
-              <small>{t(`bt.kpi.${tile.code}` as TranslationKey)}</small>
-              <div className={className}>{renderKpi(tile.code, tile.kind)}</div>
-            </div>
-          )
-        })}
+      <div className="bt-hero">
+        <div className={`glass bt-kpi bt-kpi-hero${netTone}`}>
+          <small>{t('bt.kpi.NET_PROFIT' as TranslationKey)}</small>
+          <div className="v">{renderKpi('NET_PROFIT', 'money')}</div>
+          <div className="s">
+            <span className={toneOf(returnPct)}>{formatPercent(returnPct, locale, 2)}</span>{' '}
+            {t('bt.kpi.toCapital')}
+          </div>
+        </div>
+        <div className="glass bt-kpi bt-kpi-hero is-drawdown">
+          <small>{t('bt.kpi.MAX_DRAWDOWN_PCT' as TranslationKey)}</small>
+          <div className="v">{renderKpi('MAX_DRAWDOWN_PCT', 'pct')}</div>
+          <div className="s">
+            {maxDdMoney === null ? '—' : formatNumber(maxDdMoney, locale, 0)}
+            {maxDdDays !== null ? ` · ${t('bt.kpi.duration', { days: formatBars(maxDdDays) })}` : ''}
+          </div>
+        </div>
+        <div className="glass bt-kpi bt-kpi-hero">
+          <small>{t('bt.kpi.WIN_RATE' as TranslationKey)}</small>
+          <div className="v">{formatPercent(winRate, locale, 1, false)}</div>
+          <div className="s">
+            {tradeCount === null
+              ? '—'
+              : `${t('bt.kpi.trades')}: ${formatNumber(tradeCount, locale, 0)}`}
+            {longCount !== null && shortCount !== null
+              ? ` · ${t('bt.kpi.longShort', {
+                  longs: formatNumber(longCount, locale, 0),
+                  shorts: formatNumber(shortCount, locale, 0),
+                })}`
+              : ''}
+          </div>
+        </div>
+        <div className="glass bt-kpi bt-kpi-hero">
+          <small>{t('bt.kpi.PROFIT_FACTOR' as TranslationKey)}</small>
+          <div className="v">{renderKpi('PROFIT_FACTOR', 'ratio')}</div>
+          <div className="s">
+            {t('bt.kpi.PAYOFF')}: {renderKpi('PAYOFF', 'ratio')}
+          </div>
+        </div>
+      </div>
+
+      <div className="glass bt-metrics">
+        {SECONDARY_GROUPS.map((group) => (
+          <section className="bt-metric-group" key={group.id}>
+            <h4>{t(group.title)}</h4>
+            <dl>
+              {group.items.map((item) => {
+                const value = result.kpis[item.code] ?? null
+                const tone =
+                  item.kind === 'ratio' || item.kind === 'int'
+                    ? ''
+                    : value === null
+                      ? ''
+                      : value >= 0
+                        ? 'pos'
+                        : 'neg'
+                return (
+                  <div className="bt-metric" key={item.code}>
+                    <dt>{t(`bt.kpi.${item.code}` as TranslationKey)}</dt>
+                    <dd className={tone}>{renderKpi(item.code, item.kind)}</dd>
+                  </div>
+                )
+              })}
+            </dl>
+          </section>
+        ))}
       </div>
 
       <div className="bt-charts">

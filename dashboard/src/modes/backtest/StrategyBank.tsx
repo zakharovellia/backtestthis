@@ -1,6 +1,6 @@
-import { useMemo } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 import type { Strategy } from '@/api/strategies'
-import { RefreshIcon, SearchIcon, TrashIcon } from '@/components/Icons'
+import { ChartIcon, RefreshIcon, SearchIcon, TrashIcon } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { formatVersionHash } from './backtestFormat'
@@ -29,10 +29,33 @@ interface StrategyBankProps {
   onRetry: () => void
 }
 
+function avatarStyle(name: string): CSSProperties {
+  let hash = 0
+  for (let index = 0; index < name.length; index += 1) {
+    hash = (hash * 31 + name.charCodeAt(index)) >>> 0
+  }
+  const hue = hash % 360
+  return {
+    background: `linear-gradient(145deg, hsl(${hue} 74% 60%), hsl(${(hue + 44) % 360} 68% 42%))`,
+  }
+}
+
+function avatarLetter(name: string): string {
+  const trimmed = name.trim()
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : '·'
+}
+
 function OwnerTag({ owner }: { owner: string | null }) {
   const { t } = useI18n()
-  if (!owner) return <span className="faint">{t('bt.bank.system' as TranslationKey)}</span>
-  return <span className="bt-u-handle">@{owner}</span>
+  if (!owner) return <span className="bt-owner is-system">{t('bt.bank.system' as TranslationKey)}</span>
+  return (
+    <span className="bt-owner">
+      <span className="bt-owner-dot" aria-hidden="true">
+        {owner.slice(0, 1).toUpperCase()}
+      </span>
+      <span className="bt-u-handle">@{owner}</span>
+    </span>
+  )
 }
 
 function isGenerationCard(strategy: Strategy): boolean {
@@ -117,16 +140,21 @@ export function StrategyBank({
   return (
     <div className="bt-bank">
       <header className="bt-bank-head">
-        <div>
-          <h1>{t('bt.bank.title' as TranslationKey)}</h1>
-          <div className="bt-bank-sub">
-            {t('bt.bank.subtitle' as TranslationKey, {
-              count: publishedCount,
-              authors: bankOwners(strategies, 'rating', login).length,
-            })}
+        <div className="bt-bank-heading">
+          <span className="bt-page-ico" aria-hidden="true">
+            <ChartIcon size={20} />
+          </span>
+          <div>
+            <h1>{t('bt.bank.title' as TranslationKey)}</h1>
+            <div className="bt-bank-sub">
+              {t('bt.bank.subtitle' as TranslationKey, {
+                count: publishedCount,
+                authors: bankOwners(strategies, 'rating', login).length,
+              })}
+            </div>
           </div>
         </div>
-        <button type="button" className="btn primary lg" onClick={onAdd}>
+        <button type="button" className="btn primary lg bt-add" onClick={onAdd}>
           <span className="bt-plus" aria-hidden="true">
             +
           </span>
@@ -134,30 +162,34 @@ export function StrategyBank({
         </button>
       </header>
 
-      <div className="bt-tabs" role="tablist" aria-label={t('bt.bank.title' as TranslationKey)}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'rating'}
-          className={`bt-tab${tab === 'rating' ? ' is-active' : ''}`}
-          onClick={() => onTabChange('rating')}
-        >
-          {t('bt.bank.tab.rating' as TranslationKey)}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'mine'}
-          className={`bt-tab${tab === 'mine' ? ' is-active' : ''}`}
-          onClick={() => onTabChange('mine')}
-        >
-          {t('bt.bank.tab.mine' as TranslationKey, { count: mineCount })}
-        </button>
-      </div>
+      <section className="glass bt-toolbar">
+        <div className="bt-tabs" role="tablist" aria-label={t('bt.bank.title' as TranslationKey)}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'rating'}
+            className={`bt-tab${tab === 'rating' ? ' is-active' : ''}`}
+            onClick={() => onTabChange('rating')}
+          >
+            {t('bt.bank.tab.rating' as TranslationKey)}
+            <span className="bt-tab-count">{publishedCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'mine'}
+            className={`bt-tab${tab === 'mine' ? ' is-active' : ''}`}
+            onClick={() => onTabChange('mine')}
+          >
+            {t('bt.bank.tab.mine' as TranslationKey, { count: mineCount })}
+          </button>
+        </div>
 
-      <section className="glass bt-filters">
         <div className="bt-f-row">
           <div className="bt-search">
+            <span className="bt-search-ico" aria-hidden="true">
+              <SearchIcon size={14} />
+            </span>
             <input
               className="input"
               value={filters.q}
@@ -165,9 +197,6 @@ export function StrategyBank({
               aria-label={t('bt.bank.search' as TranslationKey)}
               onChange={(event) => onFiltersChange({ q: event.target.value })}
             />
-            <span className="bt-search-ico">
-              <SearchIcon size={14} />
-            </span>
           </div>
           <div className="bt-f-item">
             <span className="bt-f-label">{t('bt.bank.author' as TranslationKey)}</span>
@@ -228,7 +257,14 @@ export function StrategyBank({
                   <tr key={strategy.id} className="is-clickable">
                     <td>
                       <div className="bt-st-cell">
-                        <div>
+                        <span
+                          className="bt-bank-ava"
+                          style={avatarStyle(strategy.name)}
+                          aria-hidden="true"
+                        >
+                          {avatarLetter(strategy.name)}
+                        </span>
+                        <div className="bt-st-text">
                           <button
                             type="button"
                             className="bt-name"
@@ -243,10 +279,12 @@ export function StrategyBank({
                     <td>
                       <OwnerTag owner={strategy.owner} />
                     </td>
-                    <td className="faint">
-                      {strategy.active_version_hash
-                        ? formatVersionHash(strategy.active_version_hash)
-                        : t('sd.none' as TranslationKey)}
+                    <td>
+                      <code className="bt-ver">
+                        {strategy.active_version_hash
+                          ? formatVersionHash(strategy.active_version_hash)
+                          : t('sd.none' as TranslationKey)}
+                      </code>
                     </td>
                     <td>
                       <StateBadges strategy={strategy} />
@@ -256,9 +294,10 @@ export function StrategyBank({
                         {!isGenerationCard(strategy) ? (
                           <button
                             type="button"
-                            className="btn sm tinted"
+                            className="btn sm tinted bt-recalc"
                             onClick={() => onRecalc(strategy)}
                           >
+                            <RefreshIcon size={12} />
                             {t('bt.bank.recalc' as TranslationKey)}
                           </button>
                         ) : null}
@@ -281,6 +320,13 @@ export function StrategyBank({
                                   />
                                   <span />
                                 </span>
+                                <small>
+                                  {t(
+                                    (strategy.is_public
+                                      ? 'bt.mine.shared'
+                                      : 'bt.mine.private') as TranslationKey,
+                                  )}
+                                </small>
                               </label>
                             ) : null}
                             <button

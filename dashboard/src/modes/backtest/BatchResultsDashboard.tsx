@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchBacktestResult, type BacktestResult, type BacktestRunSummary } from '@/api/backtest'
 import { apiErrorMessage } from '@/api/client'
+import { ChartIcon } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { EquityChart } from './BacktestCharts'
@@ -199,6 +200,9 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   return (
     <section className="bt-results bt-batch">
       <header className="bt-results-head glass">
+        <span className="bt-page-ico is-compact" aria-hidden="true">
+          <ChartIcon size={18} />
+        </span>
         <div className="bt-results-title">
           <b>{t('bt.batch.title')}</b>
           <small>

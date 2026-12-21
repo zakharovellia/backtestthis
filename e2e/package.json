@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:backtest": "playwright test -c playwright.backtest.config.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"

@@ -45,6 +45,11 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   const [formError, setFormError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const pollRef = useRef(0)
+  const onStartedRef = useRef(onStarted)
+
+  useEffect(() => {
+    onStartedRef.current = onStarted
+  }, [onStarted])
 
   useEffect(() => {
     if (!open) return
@@ -84,17 +89,17 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         setGeneration(next)
         if (next.status === 'done') {
           setPhase('done')
-          onStarted?.()
+          onStartedRef.current?.()
           return
         }
         if (ERROR_STATUSES.includes(next.status)) {
           setPhase('error')
-          onStarted?.()
+          onStartedRef.current?.()
           return
         }
         if (CANCEL_STATUSES.includes(next.status)) {
           setPhase('form')
-          onStarted?.()
+          onStartedRef.current?.()
           return
         }
         timer = window.setTimeout(() => void tick(), 1500)
@@ -109,7 +114,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
       window.clearTimeout(timer)
       pollRef.current += 1
     }
-  }, [phase, taskId, t, onStarted])
+  }, [phase, taskId, t])
 
   if (!open) return null
 
@@ -134,7 +139,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
       pollRef.current += 1
       setTaskId(result.taskId)
       setPhase('run')
-      onStarted?.()
+      onStartedRef.current?.()
     } catch (caught) {
       setFormError(apiErrorMessage(caught))
       setPhase('error')
@@ -153,7 +158,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
     setTaskId(null)
     setGeneration(null)
     setPhase('form')
-    onStarted?.()
+    onStartedRef.current?.()
   }
 
   const save = async () => {

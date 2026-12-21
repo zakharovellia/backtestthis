@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { Strategy, StrategyIndicator, StrategyVersionSummary } from '@/api/strategies'
 import type { SymbolInfo } from '@/api/symbolCatalog'
-import { ChevronDownIcon, SearchIcon, SidebarIcon } from '@/components/Icons'
+import { ChevronDownIcon, FlaskIcon, SearchIcon, SidebarIcon } from '@/components/Icons'
 import { SymbolPicker } from '@/components/SymbolPicker'
 import type { InstrumentMode, InstrumentTemplate } from '@/components/templates/templateModel'
 import { useI18n } from '@/i18n/I18nContext'
@@ -240,8 +240,14 @@ export function LaunchPanel({
   return (
     <aside className="bt-rail glass">
       <div className="bt-rail-head">
-        <span className="bt-rail-title">{t('bt.launch.title')}</span>
-        <span className="bt-rail-count">{runs.length ? runs.length : ''}</span>
+        <span className="bt-rail-ico" aria-hidden="true">
+          <FlaskIcon size={17} />
+        </span>
+        <div className="bt-rail-titles">
+          <span className="bt-rail-title">{t('bt.launch.title')}</span>
+          <span className="bt-rail-sub">{t('bt.launch.subtitle' as TranslationKey)}</span>
+        </div>
+        {runs.length ? <span className="bt-rail-count">{runs.length}</span> : null}
         {onHideRail ? (
           <button
             type="button"
@@ -256,6 +262,7 @@ export function LaunchPanel({
       </div>
 
       <div className="bt-rail-scroll">
+        <section className="bt-rail-block">
         <div className="bt-field">
           <span className="bt-field-label">{t('bt.launch.strategy')}</span>
           <div className="bt-pick-wrap">
@@ -266,6 +273,9 @@ export function LaunchPanel({
               disabled={running}
               onClick={() => setPickerOpen((open) => !open)}
             >
+              <span className="bt-pick-ava" aria-hidden="true">
+                {selectedStrategy ? selectedStrategy.name.trim().slice(0, 1).toUpperCase() : '—'}
+              </span>
               <span className="bt-pick-text">
                 <b>{selectedStrategy ? selectedStrategy.name : strategyPlaceholder}</b>
                 <small>
@@ -304,6 +314,9 @@ export function LaunchPanel({
                           setQuery('')
                         }}
                       >
+                        <span className="bt-pick-ava sm" aria-hidden="true">
+                          {option.name.trim().slice(0, 1).toUpperCase()}
+                        </span>
                         <span className="bt-picker-t">
                           <b>{option.name}</b>
                           <small>{option.owner ? `@${option.owner}` : t('bt.launch.system')}</small>
@@ -341,7 +354,9 @@ export function LaunchPanel({
             </span>
           )}
         </label>
+        </section>
 
+        <section className="bt-rail-block">
         <div className="bt-field">
           <div className="bt-rail-label">
             <span className="bt-field-label">{t('bt.launch.instrument')}</span>
@@ -426,6 +441,9 @@ export function LaunchPanel({
                 disabled={running}
                 onClick={() => setInstrOpen((open) => !open)}
               >
+                <span className="bt-pick-ava is-symbol" aria-hidden="true">
+                  {form.symbol ? form.symbol.slice(0, 2).toUpperCase() : '·'}
+                </span>
                 <span className="bt-pick-text">
                   <b>{form.symbol || t('bt.launch.blockNoSymbol')}</b>
                   <small>{form.exchange || '—'}</small>
@@ -446,7 +464,9 @@ export function LaunchPanel({
             </div>
           )}
         </div>
+        </section>
 
+        <section className="bt-rail-block">
         <div className="bt-field">
           <span className="bt-field-label">{t('bt.period')}</span>
           <div className="segmented" role="group" aria-label={t('bt.period')}>
@@ -488,6 +508,7 @@ export function LaunchPanel({
             />
           </div>
         </div>
+        </section>
 
         <div className="bt-account">
           <div className="bt-acc-head">
@@ -539,6 +560,7 @@ export function LaunchPanel({
           </div>
         </div>
 
+        <section className="bt-rail-block">
         <div className="bt-field">
           <div className="bt-rail-label">
             <span className="bt-field-label">
@@ -577,7 +599,9 @@ export function LaunchPanel({
             <p className="bt-note">{t('bt.noParams')}</p>
           )}
         </div>
+        </section>
 
+        <section className="bt-rail-block">
         <div className="bt-field">
           <div className="bt-rail-label">
             <span className="bt-field-label">
@@ -657,7 +681,9 @@ export function LaunchPanel({
             <p className="bt-note">{t('bt.launch.indicatorsEmpty')}</p>
           )}
         </div>
+        </section>
 
+        <section className="bt-rail-block">
         <div className="bt-history">
           <div className="bt-sec-title">
             {t('bt.history')}
@@ -728,6 +754,7 @@ export function LaunchPanel({
             <p className="bt-note">{t('bt.historyEmpty')}</p>
           )}
         </div>
+        </section>
       </div>
 
       <div className="bt-rail-foot">

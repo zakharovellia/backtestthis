@@ -33,3 +33,21 @@ repository. `test-results/`, traces and reports are git-ignored.
 
 Nothing is mocked. A failing check or an empty catalog fails the test with the
 panel text, exchange codes, symbol counts and picker output printed.
+
+## Backtest UI suite (mocked API)
+
+The backtest redesign has its own credential-free suite. It drives the
+development server with an in-memory API and clicks every button on every
+backtest screen: bank tabs, filters, details dialog, new-strategy pipeline,
+launch rail pickers, presets, params, history, progress, errors, results,
+action log, trade breakdown, batch summary and the mobile rail toggle.
+
+```bash
+cd e2e
+npm ci
+npm run test:backtest
+```
+
+Playwright starts `dashboard` on port `5199` when it is not already running.
+The suite lives in `backtest/`; `mock-api.mjs` holds the fixtures and the
+request recorder.
