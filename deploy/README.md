@@ -102,12 +102,13 @@ GitHub не хранятся вообще.
 
 ## Деплой и откат
 
-Релиз это тег, в имени которого есть `release`, например `release-20261220`.
+Релиз это тег формата `release-YYYYMMDD-HHMM-<short-sha>` (UTC + короткий SHA-1 коммита, например `release-20261221-0938-23f9f68`).
 Тег ставьте на коммит из `main`:
 
 ```bash
-git tag release-20261220
-git push origin release-20261220
+TAG="release-$(date -u +%Y%m%d-%H%M)-$(git rev-parse --short HEAD)"
+git tag "$TAG"
+git push origin "$TAG"
 ```
 
 Пуш такого тега запускает `CI` и `Build and deploy`: тесты, сборку образов в GHCR

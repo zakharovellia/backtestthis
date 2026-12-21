@@ -2,13 +2,14 @@
 
 ## Деплой и релиз
 
-- Релиз запускается только тегом, в имени которого есть `release`, например `release-20261220`. Тег ставится на коммит из `main`.
+- Релиз запускается только тегом формата `release-YYYYMMDD-HHMM-<short-sha>` (время в UTC, затем короткий SHA-1 коммита, например `release-20261221-0938-23f9f68`). Тег ставится на коммит из `main`. Время перед SHA нужно, чтобы `sort -V` в `deploy/release-sync.sh` всегда сортировал несколько релизов за один день строго хронологически.
 - Обычные пуши в `main`, `pull_request` и ручной `workflow_dispatch` не запускают CI/CD и ничего не деплоят: доработки копятся в `main` до релиза.
 - Команда релиза:
 
 ```bash
-git tag release-20261220
-git push origin release-20261220
+TAG="release-$(date -u +%Y%m%d-%H%M)-$(git rev-parse --short HEAD)"
+git tag "$TAG"
+git push origin "$TAG"
 ```
 
 - Пуш релизного тега запускает оба workflow:
