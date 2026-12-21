@@ -99,6 +99,10 @@ test('riskPayload sends only the fields present in the patch', () => {
     max_daily_loss_pct: null,
   })
   assert.deepEqual(risk.riskPayload({ maxPositions: 4 }), { max_positions: 4 })
+  assert.deepEqual(
+    risk.riskPayload({ riskPct: 99, maxDailyLossPct: 2.3, maxPositions: 99 }),
+    { risk_pct: 5, max_daily_loss_pct: 2.5, max_positions: 30 },
+  )
 })
 
 test('persistAccountRisk keeps the server value on success', async () => {

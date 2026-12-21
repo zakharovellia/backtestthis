@@ -31,6 +31,8 @@ import {
   type ProviderSpec,
   type ProviderTestResult,
 } from '@/settings/providerForms'
+import { useAccounts } from '@/settings/AccountsContext'
+import { getSettingsSnapshot } from '@/settings/settings'
 import { useSettings } from '@/settings/SettingsContext'
 import '@/styles/settings-sections.css'
 
@@ -176,6 +178,7 @@ function FieldRows({
 
 export function ConnectionsSection() {
   const { settings, update } = useSettings()
+  const { reload: reloadAccounts } = useAccounts()
   const { t, locale } = useI18n()
 
   const [loaded, setLoaded] = useState<LoadedProviders | null>(null)
@@ -185,6 +188,7 @@ export function ConnectionsSection() {
   const [busy, setBusy] = useState<BusyState | null>(null)
   const [creating, setCreating] = useState<CreatingState | null>(null)
 
+  const confirmingRef = useRef(false)
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({})
 
   const load = useCallback(async () => {
@@ -230,35 +234,31 @@ export function ConnectionsSection() {
     [t],
   )
 
-  const draftOf = (spec: ProviderSpec, connection: ProviderConnection) =>
-    drafts[connection.id] ?? draftFromConnection(spec, connection)
+  const draftOf = (connection: ProviderConnection) =>
+    drafts[connection.id] ?? draftFromConnection(connection)
 
   const patchDraft = (
-    spec: ProviderSpec,
     connection: ProviderConnection,
     patch: Partial<ProviderDraft>,
   ) => {
     setDrafts((prev) => {
-      const current = prev[connection.id] ?? draftFromConnection(spec, connection)
+      const current = prev[connection.id] ?? draftFromConnection(connection)
       return { ...prev, [connection.id]: { ...current, ...patch } }
     })
   }
 
   const patchField = (
-    spec: ProviderSpec,
     connection: ProviderConnection,
     field: ProviderField,
     value: string,
   ) => {
-    const current = draftOf(spec, connection)
-    if (field.kind === 'secret') {
-      patchDraft(spec, connection, {
-        secrets: { ...current.secrets, [field.key]: value },
-      })
-      return
-    }
-    patchDraft(spec, connection, {
-      settings: { ...current.settings, [field.key]: value },
+    setDrafts((prev) => {
+      const current = prev[connection.id] ?? draftFromConnection(connection)
+      const next: ProviderDraft =
+        field.kind === 'secret'
+          ? { ...current, secrets: { ...current.secrets, [field.key]: value } }
+          : { ...current, settings: { ...current.settings, [field.key]: value } }
+      return { ...prev, [connection.id]: next }
     })
   }
 
@@ -278,13 +278,19 @@ export function ConnectionsSection() {
       delete next[saved.id]
       return next
     })
+    setTests((prev) => {
+      if (!(saved.id in prev)) return prev
+      const next = { ...prev }
+      delete next[saved.id]
+      return next
+    })
   }
 
   const markConn = (provider: string, ok: boolean) => {
     const exchange = exchangeIdOf(provider)
     if (!exchange) return
     update('conn', {
-      ...settings.conn,
+      ...getSettingsSnapshot().conn,
       [exchange]: { ok, at: Math.floor(Date.now() / 1000) },
     })
   }
@@ -299,7 +305,7 @@ export function ConnectionsSection() {
 
   const handleTest = async (spec: ProviderSpec, connection: ProviderConnection) => {
     if (busy) return
-    const draft = draftOf(spec, connection)
+    const draft = draftOf(connection)
     const missing = missingRequiredFields(spec, draft, connection.secrets)
     if (missing.length > 0) {
       reportMissing(missing)
@@ -329,7 +335,7 @@ export function ConnectionsSection() {
 
   const handleSave = async (spec: ProviderSpec, connection: ProviderConnection) => {
     if (busy) return
-    const draft = draftOf(spec, connection)
+    const draft = draftOf(connection)
     const missing = missingRequiredFields(spec, draft, connection.secrets)
     if (missing.length > 0) {
       reportMissing(missing)
@@ -353,19 +359,20 @@ export function ConnectionsSection() {
     spec: ProviderSpec,
     connection: ProviderConnection,
   ) => {
-    if (busy) return
-    const name = `${spec.name} · ${connection.label}`
-    const confirmed = await confirmDialog({
-      title: t('set.ex.delete.title'),
-      message: t('set.ex.delete.msg', { name }),
-      ok: t('set.ex.delete.ok'),
-      cancel: t('set.ex.delete.cancel'),
-      danger: true,
-      icon: 'trash',
-    })
-    if (!confirmed) return
+    if (busy || confirmingRef.current) return
+    confirmingRef.current = true
     setBusy({ connectionId: connection.id, action: 'delete' })
     try {
+      const name = `${spec.name} · ${connection.label}`
+      const confirmed = await confirmDialog({
+        title: t('set.ex.delete.title'),
+        message: t('set.ex.delete.msg', { name }),
+        ok: t('set.ex.delete.ok'),
+        cancel: t('set.ex.delete.cancel'),
+        danger: true,
+        icon: 'trash',
+      })
+      if (!confirmed) return
       await deleteProviderConnection(connection.id)
       setLoaded((prev) =>
         prev
@@ -378,10 +385,12 @@ export function ConnectionsSection() {
             }
           : prev,
       )
+      void reloadAccounts()
       toast({ type: 'success', title: t('set.ex.deleted'), sub: name })
     } catch (error) {
       toast({ type: 'error', title: t('set.ex.deleteFail'), sub: apiErrorMessage(error) })
     } finally {
+      confirmingRef.current = false
       setBusy(null)
     }
   }
@@ -409,6 +418,7 @@ export function ConnectionsSection() {
             }
           : prev,
       )
+      void reloadAccounts()
       toast({
         type: 'success',
         title: t('set.ex.accounts.added'),
@@ -425,28 +435,31 @@ export function ConnectionsSection() {
     connection: ProviderConnection,
     account: ProviderAccount,
   ) => {
-    if (busy) return
-    const confirmed = await confirmDialog({
-      title: t('set.ex.accounts.delete.title'),
-      message: t('set.ex.accounts.delete.msg', { name: account.label }),
-      ok: t('set.ex.delete.ok'),
-      cancel: t('set.ex.delete.cancel'),
-      danger: true,
-      icon: 'trash',
-    })
-    if (!confirmed) return
+    if (busy || confirmingRef.current) return
+    confirmingRef.current = true
     setBusy({ connectionId: connection.id, action: 'account' })
     try {
+      const confirmed = await confirmDialog({
+        title: t('set.ex.accounts.delete.title'),
+        message: t('set.ex.accounts.delete.msg', { name: account.label }),
+        ok: t('set.ex.delete.ok'),
+        cancel: t('set.ex.delete.cancel'),
+        danger: true,
+        icon: 'trash',
+      })
+      if (!confirmed) return
       await deleteProviderAccount(account.id)
       setLoaded((prev) =>
         prev
           ? { ...prev, accounts: prev.accounts.filter((item) => item.id !== account.id) }
           : prev,
       )
+      void reloadAccounts()
       toast({ type: 'success', title: t('set.ex.deleted'), sub: account.label })
     } catch (error) {
       toast({ type: 'error', title: t('set.ex.writeFail'), sub: apiErrorMessage(error) })
     } finally {
+      confirmingRef.current = false
       setBusy(null)
     }
   }
@@ -489,7 +502,6 @@ export function ConnectionsSection() {
       const result = await testProviderConnection(
         buildTestPayload({ spec, connection: null, draft }),
       )
-      markConn(spec.code, result.ok)
       const latency =
         result.latencyMs === null ? '' : ` · ${t('set.ex.ms', { ms: result.latencyMs })}`
       toast({
@@ -498,7 +510,6 @@ export function ConnectionsSection() {
         sub: `${spec.name}${latency}`,
       })
     } catch (error) {
-      markConn(spec.code, false)
       toast({ type: 'error', title: t('set.ex.testFail'), sub: apiErrorMessage(error) })
     } finally {
       setBusy(null)
@@ -740,7 +751,7 @@ export function ConnectionsSection() {
         const exchange = exchangeIdOf(connection.provider)
         const connAt = exchange ? settings.conn[exchange].at : null
         const connected = connectionOnline(connection)
-        const draft = draftOf(spec, connection)
+        const draft = draftOf(connection)
         const busyAction =
           busy && busy.connectionId === connection.id ? busy.action : null
         const result = tests[connection.id]
@@ -804,7 +815,7 @@ export function ConnectionsSection() {
                     spellCheck={false}
                     aria-label={t('set.ex.label')}
                     onChange={(event) =>
-                      patchDraft(spec, connection, { label: event.target.value })
+                      patchDraft(connection, { label: event.target.value })
                     }
                   />
                 </div>
@@ -816,7 +827,7 @@ export function ConnectionsSection() {
                 savedSecrets={connection.secrets}
                 translate={t}
                 label={label}
-                onChange={(field, value) => patchField(spec, connection, field, value)}
+                onChange={(field, value) => patchField(connection, field, value)}
               />
             </div>
 

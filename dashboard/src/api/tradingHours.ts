@@ -15,9 +15,11 @@ export interface TradingHours {
 export async function fetchTradingHours(
   symbol: string,
   date?: string,
+  exchange?: string,
 ): Promise<TradingHours> {
-  const { data } = await apiClient.get<TradingHours>('/api/GetTradingHours', {
-    params: date ? { symbol, date } : { symbol },
-  })
+  const params: Record<string, string> = { symbol }
+  if (date) params.date = date
+  if (exchange) params.exchange = exchange
+  const { data } = await apiClient.get<TradingHours>('/api/GetTradingHours', { params })
   return data
 }

@@ -2,12 +2,14 @@
 // Батч — это набор прогонов с общим batch_id; каждый прогон отдаётся
 // существующим /api/FetchBacktestResult, а сводные метрики, средняя кривая
 // капитала и объединённая таблица сделок считаются здесь на клиенте.
-import type {
-  BacktestResult,
-  BacktestRunSummary,
-  BacktestSide,
-  BacktestTrade,
-  EquityPoint,
+import {
+  boundQuoteWindow,
+  compareTimestamps,
+  type BacktestResult,
+  type BacktestRunSummary,
+  type BacktestSide,
+  type BacktestTrade,
+  type EquityPoint,
 } from './backtestResult'
 
 /** Дневной батч-прогон: сводка из /api/FetchBacktestRuns + загруженный результат. */
@@ -213,23 +215,38 @@ export function batchSummary(entries: BatchRunEntry[], equity: EquityPoint[] = [
 
 interface NormalizedPoint {
   time: string
+  ms: number
   value: number
   buyHold: number | null
 }
 
 function normalizedCurve(equity: EquityPoint[]): NormalizedPoint[] {
-  const base = equity[0]?.equity ?? 0
+  const ordered = equity
+    .filter((point) => point.datetime !== '')
+    .slice()
+    .sort((a, b) => compareTimestamps(a.datetime, b.datetime))
+  const base = ordered[0]?.equity ?? 0
   if (!(base > 0)) return []
   const points: NormalizedPoint[] = []
-  for (const point of equity) {
-    if (!point.datetime) continue
+  for (const point of ordered) {
     points.push({
       time: point.datetime,
+      ms: Date.parse(point.datetime),
       value: (point.equity / base) * 100,
       buyHold: point.buyHoldEquity !== null ? (point.buyHoldEquity / base) * 100 : null,
     })
   }
   return points
+}
+
+function pointAfter(point: NormalizedPoint, time: string, timeMs: number): boolean {
+  if (!Number.isNaN(point.ms) && !Number.isNaN(timeMs)) return point.ms > timeMs
+  return point.time > time
+}
+
+function pointAtOrBefore(point: NormalizedPoint, time: string, timeMs: number): boolean {
+  if (!Number.isNaN(point.ms) && !Number.isNaN(timeMs)) return point.ms <= timeMs
+  return point.time <= time
 }
 
 /**
@@ -253,7 +270,7 @@ export function aggregateEquity(
   for (const curve of curves) {
     for (const point of curve) times.add(point.time)
   }
-  const ordered = [...times].sort((a, b) => a.localeCompare(b))
+  const ordered = [...times].sort(compareTimestamps)
   const stride = Math.max(1, Math.ceil(ordered.length / Math.max(1, limit)))
   const sampled: string[] = []
   for (let index = 0; index < ordered.length; index += stride) sampled.push(ordered[index])
@@ -264,6 +281,7 @@ export function aggregateEquity(
   const points: EquityPoint[] = []
   let peak = 0
   for (const time of sampled) {
+    const timeMs = Date.parse(time)
     let sum = 0
     let count = 0
     let buyHoldSum = 0
@@ -271,8 +289,11 @@ export function aggregateEquity(
     for (let index = 0; index < curves.length; index += 1) {
       const curve = curves[index]
       // Кривая могла ещё не начаться на этом штампе — тогда инструмент не учитываем.
-      if (!curve.length || curve[0].time > time) continue
-      while (cursors[index] + 1 < curve.length && curve[cursors[index] + 1].time <= time) {
+      if (!curve.length || pointAfter(curve[0], time, timeMs)) continue
+      while (
+        cursors[index] + 1 < curve.length &&
+        pointAtOrBefore(curve[cursors[index] + 1], time, timeMs)
+      ) {
         cursors[index] += 1
       }
       const point = curve[cursors[index]]
@@ -335,11 +356,11 @@ export function sortBatchTrades(
     else if (key === 'pnlAbs') delta = a.pnlAbs - b.pnlAbs
     else if (key === 'bars') delta = (a.bars ?? 0) - (b.bars ?? 0)
     else if (key === 'symbol') delta = a.symbol.localeCompare(b.symbol)
-    else if (key === 'exitTime') delta = a.exitTime.localeCompare(b.exitTime)
-    else delta = a.entryTime.localeCompare(b.entryTime)
+    else if (key === 'exitTime') delta = compareTimestamps(a.exitTime, b.exitTime)
+    else delta = compareTimestamps(a.entryTime, b.entryTime)
     if (delta !== 0) return delta * sign
     // Детерминированный порядок при равных значениях: сначала время входа, затем ключ сделки.
-    const byEntry = a.entryTime.localeCompare(b.entryTime)
+    const byEntry = compareTimestamps(a.entryTime, b.entryTime)
     return byEntry !== 0 ? byEntry : a.key.localeCompare(b.key)
   })
 }
@@ -366,18 +387,27 @@ export function drillWindows(entryTime: string, exitTime: string): DrillWindows 
   )
 
   return {
-    daily: {
-      from: new Date(entryDay - DRILL_DAILY_DAYS * DAY_MS).toISOString(),
-      to: new Date(exitDayEnd).toISOString(),
-    },
-    hourly: {
-      from: new Date(entryDay - DRILL_HOURLY_DAYS * DAY_MS).toISOString(),
-      to: new Date(exitDayEnd).toISOString(),
-    },
-    minute: {
-      from: new Date(minuteStart).toISOString(),
-      to: new Date(minuteEnd).toISOString(),
-    },
+    daily: boundQuoteWindow(
+      {
+        from: new Date(entryDay - DRILL_DAILY_DAYS * DAY_MS).toISOString(),
+        to: new Date(exitDayEnd).toISOString(),
+      },
+      DRILL_INTERVALS.daily,
+    ),
+    hourly: boundQuoteWindow(
+      {
+        from: new Date(entryDay - DRILL_HOURLY_DAYS * DAY_MS).toISOString(),
+        to: new Date(exitDayEnd).toISOString(),
+      },
+      DRILL_INTERVALS.hourly,
+    ),
+    minute: boundQuoteWindow(
+      {
+        from: new Date(minuteStart).toISOString(),
+        to: new Date(minuteEnd).toISOString(),
+      },
+      DRILL_INTERVALS.minute,
+    ),
   }
 }
 

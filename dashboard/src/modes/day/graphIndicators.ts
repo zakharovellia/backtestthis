@@ -185,6 +185,13 @@ export function mergeSeries(
     const definition = definitions.find(
       (entry) => entry.code === selection.code,
     );
+    // Сегментные индикаторы (волны) линий не рисуют — только оверлей волн.
+    const outputs =
+      definition && definition.output_type !== "segments"
+        ? definition.outputs
+        : [];
+    const startColorIndex = colorIndex;
+    colorIndex += outputs.length;
     const result = byId.get(selection.instanceId);
     if (!definition || !result) continue;
     const histogramKey =
@@ -194,41 +201,33 @@ export function mergeSeries(
         : null;
     const lines: GraphLine[] = [];
     let histogram: GraphLine | null = null;
-    // Сегментные индикаторы (волны) линий не рисуют — только оверлей волн.
-    const outputs =
-      definition.output_type === "segments" ? [] : definition.outputs;
-    for (const output of outputs) {
-      const points = result.points
-        .map((point) => ({
-          datetime: point.datetime,
-          value: point.values[output.key],
-        }))
-        .filter(
-          (point): point is { datetime: string; value: number } =>
-            typeof point.value === "number" &&
-            Number.isFinite(point.value) &&
-            typeof point.datetime === "string" &&
-            Number.isFinite(Date.parse(point.datetime)),
-        )
-        .sort(
-          (left, right) =>
-            Date.parse(left.datetime) - Date.parse(right.datetime),
-        )
-        .filter(
-          (point, index, all) =>
-            index === all.length - 1 ||
-            point.datetime !== all[index + 1].datetime,
-        );
+    outputs.forEach((output, outputIndex) => {
+      const bySecond = new Map<number, { datetime: string; value: number }>();
+      for (const point of result.points) {
+        const value = point.values[output.key];
+        if (
+          typeof value !== "number" ||
+          !Number.isFinite(value) ||
+          typeof point.datetime !== "string"
+        ) {
+          continue;
+        }
+        const seconds = Math.floor(Date.parse(point.datetime) / 1000);
+        if (!Number.isFinite(seconds)) continue;
+        bySecond.set(seconds, { datetime: point.datetime, value });
+      }
+      const points = [...bySecond.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([, point]) => point);
       const line: GraphLine = {
         key: output.key,
         label: output.name,
-        color: GRAPH_PALETTE[colorIndex % GRAPH_PALETTE.length],
+        color: GRAPH_PALETTE[(startColorIndex + outputIndex) % GRAPH_PALETTE.length],
         points,
       };
-      colorIndex += 1;
       if (output.key === histogramKey) histogram = line;
       else lines.push(line);
-    }
+    });
     renders.push({
       instanceId: selection.instanceId,
       code: selection.code,

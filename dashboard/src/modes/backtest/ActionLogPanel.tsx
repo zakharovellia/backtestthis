@@ -12,6 +12,7 @@ import {
 } from './backtestResult'
 
 const ROW_HEIGHT = 48
+const ROW_HEIGHT_MOBILE = 58
 
 interface ActionLogPanelProps {
   events: BacktestEvent[]
@@ -49,8 +50,37 @@ export function ActionLogPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewport, setViewport] = useState(360)
+  const [compactRow, setCompactRow] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 600px)').matches
+      : false,
+  )
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 600px)')
+    const onChange = () => setCompactRow(mq.matches)
+    onChange()
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    mq.addListener(onChange)
+    return () => mq.removeListener(onChange)
+  }, [])
+
+  const rowHeight = compactRow ? ROW_HEIGHT_MOBILE : ROW_HEIGHT
+
+  const visible = useMemo(() => filterEvents(events, filter), [events, filter])
+  const hasRows = visible.length > 0
+
+  useEffect(() => {
+    setScrollTop(0)
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [events, filter])
+
+  useEffect(() => {
+    if (!hasRows) return
     const node = scrollRef.current
     if (!node) return
     const resize = () => setViewport(node.clientHeight || 360)
@@ -58,9 +88,7 @@ export function ActionLogPanel({
     observer.observe(node)
     resize()
     return () => observer.disconnect()
-  }, [])
-
-  const visible = useMemo(() => filterEvents(events, filter), [events, filter])
+  }, [hasRows])
 
   const counts = useMemo(() => {
     const result: Record<LogGroup, number> = {
@@ -75,8 +103,10 @@ export function ActionLogPanel({
     return result
   }, [events])
 
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - 4)
-  const end = Math.min(visible.length, Math.ceil((scrollTop + viewport) / ROW_HEIGHT) + 4)
+  const maxScrollTop = Math.max(0, visible.length * rowHeight - viewport)
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop)
+  const start = Math.max(0, Math.floor(clampedScrollTop / rowHeight) - 4)
+  const end = Math.min(visible.length, Math.ceil((clampedScrollTop + viewport) / rowHeight) + 4)
   const slice = visible.slice(start, end)
 
   const toggleGroup = (group: LogGroup) => {
@@ -146,7 +176,7 @@ export function ActionLogPanel({
           ref={scrollRef}
           onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         >
-          <div className="bt-log-inner" style={{ height: `${visible.length * ROW_HEIGHT}px` }}>
+          <div className="bt-log-inner" style={{ height: `${visible.length * rowHeight}px` }}>
             {slice.map((event, index) => {
               const position = start + index
               return (
@@ -154,7 +184,7 @@ export function ActionLogPanel({
                   key={event.ordinal || `${event.time}-${position}`}
                   type="button"
                   className={`bt-log-row${event.ordinal === selectedOrdinal ? ' is-cur' : ''}`}
-                  style={{ top: `${position * ROW_HEIGHT}px`, height: `${ROW_HEIGHT}px` }}
+                  style={{ top: `${position * rowHeight}px`, height: `${rowHeight}px` }}
                   onClick={() => onSelectEvent(event)}
                 >
                   <span className="bt-log-time tnum">{formatUtcTime(event.time, locale)}</span>

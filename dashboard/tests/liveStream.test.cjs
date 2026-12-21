@@ -152,3 +152,19 @@ test('detects a gap between the newest bar and the next minute', () => {
   assert.equal(live.isMinuteGap('2026-11-15T15:52:00Z', '2026-11-15T15:56:00Z'), true)
   assert.equal(live.isMinuteGap('2026-11-15T15:53:00Z', '2026-11-15T15:53:00Z'), false)
 })
+
+test('mergeLiveBars deduplicates by numeric epoch seconds and drops invalid timestamps', () => {
+  const history = [
+    bar('2026-11-15T15:52:00Z', 2, 3, 1.5, 2.5, 20),
+    bar('not-a-timestamp', 1, 1, 1, 1, 1),
+  ]
+  const merged = live.mergeLiveBars(history, [
+    bar('2026-11-15T18:52:00+03:00', 2, 3.5, 1.5, 3, 25),
+    bar('2026-11-15T15:51:00.000Z', 1, 2, 0.5, 1.5, 10),
+    bar('bad', 9, 9, 9, 9, 9),
+  ])
+  assert.equal(merged.length, 2)
+  assert.equal(merged[0].datetime, '2026-11-15T15:51:00.000Z')
+  assert.equal(merged[1].close, 3)
+  assert.equal(merged[1].volume, 25)
+})

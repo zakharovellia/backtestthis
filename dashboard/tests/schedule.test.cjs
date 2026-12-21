@@ -402,3 +402,35 @@ test('commitDepthDays clamps, defaults empty input to 3 and skips unchanged valu
   assert.equal(schedule.commitDepthDays('3', 3), null)
   assert.equal(schedule.commitDepthDays('nope', 3), null)
 })
+
+test('clampDepthDays and buildParams clamp out-of-range depth_days and round interval hours', () => {
+  assert.equal(schedule.clampDepthDays('0'), 1)
+  assert.equal(schedule.clampDepthDays('-5'), 1)
+  assert.equal(schedule.clampDepthDays('999999'), 36500)
+  assert.equal(schedule.clampDepthDays('12.7'), 12)
+  assert.equal(schedule.clampDepthDays(''), 3)
+  assert.equal(schedule.clampDepthDays('nope'), 3)
+
+  assert.deepEqual(
+    schedule.buildParams(depthType, { depth_days: '999999', depth_mode: 'days' }),
+    { depth_days: 36500, depth_mode: 'days' },
+  )
+  assert.deepEqual(
+    schedule.buildParams(depthType, { depth_days: '0', depth_mode: 'days' }),
+    { depth_days: 1, depth_mode: 'days' },
+  )
+
+  const captureT = (key, vars) => `${key}:${vars?.n ?? ''}`
+  assert.equal(
+    schedule.scheduleText({ ...job, scheduleKind: 'interval', intervalSeconds: 5900 }, captureT, 'en'),
+    'set.sch.mode.hours:1.6',
+  )
+  assert.equal(
+    schedule.scheduleText({ ...job, scheduleKind: 'interval', intervalSeconds: 5400 }, captureT, 'en'),
+    'set.sch.mode.hours:1.5',
+  )
+  assert.equal(
+    schedule.scheduleText({ ...job, scheduleKind: 'interval', intervalSeconds: 7200 }, captureT, 'en'),
+    'set.sch.mode.hours:2',
+  )
+})

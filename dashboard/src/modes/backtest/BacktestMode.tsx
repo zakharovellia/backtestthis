@@ -14,6 +14,7 @@ import {
   type BacktestTrade,
   type EventFilterState,
   type EventsPage,
+  type StartBacktestPayload,
 } from '@/api/backtest'
 import { apiErrorMessage } from '@/api/client'
 import { fetchQuotes, type Quote } from '@/api/quotes'
@@ -111,6 +112,21 @@ function summaryFromRun(run: BacktestRun): BacktestRunSummary {
   return summary
 }
 
+function runFromSummary(summary: BacktestRunSummary): BacktestRun {
+  return {
+    ...summary,
+    initialCapital: 0,
+    positionSizePct: 0,
+    commissionPct: 0,
+    slippagePct: 0,
+    paramsSnapshot: { strategy: {}, indicators: {} },
+    progressCompleted: 0,
+    progressTotal: 0,
+    stage: null,
+    error: null,
+  }
+}
+
 /// В пикере бэктеста не нужны мусор из синка: spot-индексы `@N` и числовые
 /// псевдотикеры. Классы инструментов отсекаются при загрузке каталога.
 function isBacktestTradeable(info: SymbolInfo): boolean {
@@ -147,6 +163,7 @@ function indicatorDefaultsOf(indicators: StrategyIndicator[]): IndicatorParamVal
 /// строки, а бэкенд валидирует значения строго (boolean/integer/number/string).
 function coerceParam(kind: string | undefined, raw: string): unknown {
   const trimmed = raw.trim()
+  if (trimmed === '') return raw
   switch (kind) {
     case 'boolean':
       return trimmed === 'true' || trimmed === '1'
@@ -177,7 +194,7 @@ function toParamPayload(
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {}
   for (const [name, value] of Object.entries(values)) {
-    if (value === '') continue
+    if (value.trim() === '') continue
     payload[name] = coerceParam(kinds[name], value)
   }
   return payload
@@ -298,6 +315,8 @@ export function BacktestMode({
   const [loadingResults, setLoadingResults] = useState(false)
   const [running, setRunning] = useState(false)
   const [cancelling, setCancelling] = useState(false)
+  const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set())
+  const [deletingRunIds, setDeletingRunIds] = useState<Set<string>>(() => new Set())
   const [launchError, setLaunchError] = useState<string | null>(null)
   const [pollError, setPollError] = useState<string | null>(null)
   const [focusTime, setFocusTime] = useState<string | null>(null)
@@ -314,8 +333,12 @@ export function BacktestMode({
   const [strategiesVersion, setStrategiesVersion] = useState(0)
 
   const pollTokenRef = useRef(0)
+  const eventsTokenRef = useRef(0)
+  const initialEventsRunRef = useRef<string | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
   const batchIdRef = useRef<string | null>(null)
+  const cancellingIdsRef = useRef(new Set<string>())
+  const deletingIdsRef = useRef(new Set<string>())
   const mainScrollRef = useRef<HTMLDivElement | null>(null)
 
   const applyActiveRun = useCallback((run: BacktestRun | null) => {
@@ -433,21 +456,34 @@ export function BacktestMode({
   )
   useEffect(() => {
     if (!hasGeneratingStrategy) return
-    const timer = window.setInterval(() => {
-      fetchStrategies()
-        .then((list) => setStrategies(list))
-        .catch(() => undefined)
-    }, 3000)
-    return () => window.clearInterval(timer)
+    let cancelled = false
+    let timer = 0
+    const poll = async () => {
+      try {
+        const list = await fetchStrategies()
+        if (!cancelled) setStrategies(list)
+      } catch {
+        /* transient poll failure */
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(() => void poll(), 3000)
+      }
+    }
+    timer = window.setTimeout(() => void poll(), 3000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [hasGeneratingStrategy])
 
   useEffect(() => {
+    const tradeable = symbols.filter(isBacktestTradeable)
     // Символ из localStorage мог исчезнуть из каталога: такой сбрасываем на дефолт.
-    if (form.symbol && symbols.some((info) => info.symbol === form.symbol)) return
-    const first = symbols.find((info) => info.is_active) ?? symbols[0]
+    if (form.symbol && tradeable.some((info) => info.symbol === form.symbol)) return
+    const first = tradeable.find((info) => info.is_active) ?? tradeable[0]
     if (!first) return
     setForm((current) =>
-      current.symbol && symbols.some((info) => info.symbol === current.symbol)
+      current.symbol && tradeable.some((info) => info.symbol === current.symbol)
         ? current
         : { ...current, symbol: first.symbol, exchange: first.exchange },
     )
@@ -490,6 +526,7 @@ export function BacktestMode({
 
   useEffect(() => {
     if (!form.strategyId) {
+      setVersionLoading(false)
       setVersions([])
       setForm((current) => (current.versionHash ? { ...current, versionHash: '' } : current))
       return
@@ -613,6 +650,7 @@ export function BacktestMode({
         if (!resultIsCurrent(token, pollTokenRef.current, run.runId, activeRunIdRef.current)) {
           return
         }
+        initialEventsRunRef.current = run.runId
         setResult(detail)
         setEventsPage(detail.eventsPage)
         const candles = await candlesPromise
@@ -661,6 +699,10 @@ export function BacktestMode({
     async (summary: BacktestRunSummary) => {
       pollTokenRef.current += 1
       const token = pollTokenRef.current
+      eventsTokenRef.current += 1
+      initialEventsRunRef.current = null
+      setLoadingResults(summary.status === 'done')
+      setLoadingMoreEvents(false)
       setLaunchError(null)
       setPollError(null)
       setResult(null)
@@ -674,6 +716,7 @@ export function BacktestMode({
       setFocusTime(null)
       batchIdRef.current = null
       setBatchRuns([])
+      applyActiveRun(runFromSummary(summary))
       if (typeof window !== 'undefined') {
         const url = new URL(window.location.href)
         url.searchParams.set('run', summary.runId)
@@ -688,12 +731,18 @@ export function BacktestMode({
         if (run.batchId) void loadBatchRuns(run.batchId)
         if (run.status === 'done') {
           await loadResults(run, token)
-        } else if (runInProgress(run.status)) {
-          void pollRun(run.runId, token)
+        } else {
+          setLoadingResults(false)
+          if (runInProgress(run.status)) {
+            void pollRun(run.runId, token)
+          }
         }
       } catch (error) {
         if (pollTokenRef.current !== token) return
-        setLaunchError(apiErrorMessage(error))
+        setLoadingResults(false)
+        const message = apiErrorMessage(error)
+        setLaunchError(message)
+        setPollError(message)
       }
     },
     [applyActiveRun, collapseRailOnNarrow, loadBatchRuns, loadResults, pollRun],
@@ -708,11 +757,11 @@ export function BacktestMode({
     }
     if (!runId) return
     let cancelled = false
+    pollTokenRef.current += 1
+    const token = pollTokenRef.current
     fetchBacktestRun(runId)
       .then((run) => {
-        if (cancelled) return
-        const token = pollTokenRef.current + 1
-        pollTokenRef.current = token
+        if (cancelled || pollTokenRef.current !== token) return
         applyActiveRun(run)
         setRuns((current) => replaceRun(current, summaryFromRun(run)))
         if (run.batchId) void loadBatchRuns(run.batchId)
@@ -725,6 +774,7 @@ export function BacktestMode({
       .catch(() => undefined)
     return () => {
       cancelled = true
+      pollTokenRef.current += 1
     }
   }, [])
 
@@ -748,13 +798,24 @@ export function BacktestMode({
 
   const backToBank = () => {
     pollTokenRef.current += 1
+    eventsTokenRef.current += 1
+    initialEventsRunRef.current = null
     applyActiveRun(null)
     batchIdRef.current = null
     setBatchRuns([])
     setResult(null)
     setQuotes([])
     setQuotesNotice(null)
+    setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
+    setEventFilter({ groups: [], side: 'all', query: '' })
+    setLoadingResults(false)
+    setLoadingMoreEvents(false)
     setLaunchError(null)
+    setPollError(null)
+    setSelectedTrade(null)
+    setSelectedTradeOrdinal(null)
+    setSelectedEventOrdinal(null)
+    setFocusTime(null)
     clearRunParam()
   }
 
@@ -777,49 +838,54 @@ export function BacktestMode({
     template: selectedTemplate,
   })
 
-  const runBacktest = async () => {
+  const launchRun = async (
+    payload: StartBacktestPayload,
+    meta: {
+      strategyId: string | null
+      strategyName: string
+      instruments: Array<{ symbol: string; exchange: string }>
+    },
+  ) => {
     if (running) return
-    if (!form.versionHash || !launchInstruments.length) return
+    pollTokenRef.current += 1
+    const token = pollTokenRef.current
+    eventsTokenRef.current += 1
+    initialEventsRunRef.current = null
     setRunning(true)
+    setLoadingResults(false)
+    setLoadingMoreEvents(false)
     setLaunchError(null)
+    setPollError(null)
     setResult(null)
     setQuotes([])
     setQuotesNotice(null)
     setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
+    setEventFilter({ groups: [], side: 'all', query: '' })
     setSelectedTrade(null)
     setSelectedTradeOrdinal(null)
+    setSelectedEventOrdinal(null)
     setFocusTime(null)
-    const payload = {
-      versionHash: form.versionHash,
-      instruments: instrumentPayload(launchInstruments),
-      timeframe: form.timeframe,
-      dateFrom: form.dateFrom,
-      dateTo: form.dateTo,
-      initialCapital: Number(form.capital) || 0,
-      positionSizePct: Number(form.positionSize) || 0,
-      commissionPct: Number(form.commission) || 0,
-      slippagePct: Number(form.slippage) || 0,
-      strategyParams: toParamPayload(strategyParams, strategyParamKinds),
-      indicatorParams: toIndicatorPayload(indicatorParams, indicatorParamKinds),
-    }
+    batchIdRef.current = null
+    setBatchRuns([])
     try {
       const response = await startBacktest(payload)
+      if (pollTokenRef.current !== token) return
       const now = new Date().toISOString()
       const runIds = response.runIds.length ? response.runIds : [response.runId]
       const summaries: BacktestRunSummary[] = runIds.map((runId, index) => {
-        const instrument = launchInstruments[index] ?? launchInstruments[0]
+        const instrument = meta.instruments[index] ?? meta.instruments[0]
         return {
           runId,
           batchId: response.batchId || null,
           batchOrdinal: index,
-          strategyId: form.strategyId || null,
-          strategyName: strategies.find((item) => item.id === form.strategyId)?.name ?? '',
+          strategyId: meta.strategyId,
+          strategyName: meta.strategyName,
           versionHash: response.versionHash,
           symbol: instrument?.symbol ?? '',
           exchange: instrument?.exchange || null,
-          timeframe: form.timeframe,
-          dateFrom: form.dateFrom,
-          dateTo: form.dateTo,
+          timeframe: payload.timeframe,
+          dateFrom: payload.dateFrom,
+          dateTo: payload.dateTo,
           status: 'pending',
           netProfitPct: null,
           tradeCount: null,
@@ -836,7 +902,10 @@ export function BacktestMode({
         positionSizePct: payload.positionSizePct,
         commissionPct: payload.commissionPct,
         slippagePct: payload.slippagePct,
-        paramsSnapshot: { strategy: {}, indicators: {} },
+        paramsSnapshot: {
+          strategy: payload.strategyParams ?? {},
+          indicators: payload.indicatorParams ?? {},
+        },
         progressCompleted: 0,
         progressTotal: 0,
         stage: null,
@@ -851,10 +920,9 @@ export function BacktestMode({
       batchIdRef.current = null
       setBatchRuns(runIds.length > 1 ? summaries : [])
       if (response.batchId) void loadBatchRuns(response.batchId)
-      const token = pollTokenRef.current + 1
-      pollTokenRef.current = token
       void pollRun(response.runId, token)
     } catch (error) {
+      if (pollTokenRef.current !== token) return
       const message = apiErrorMessage(error)
       setLaunchError(
         message.includes('409') ? `${t('bt.launch.conflict')} ${message}` : message,
@@ -864,38 +932,129 @@ export function BacktestMode({
     }
   }
 
+  const runBacktest = async () => {
+    if (running) return
+    if (!form.versionHash || !launchInstruments.length) return
+    const payload: StartBacktestPayload = {
+      versionHash: form.versionHash,
+      instruments: instrumentPayload(launchInstruments),
+      timeframe: form.timeframe,
+      dateFrom: form.dateFrom,
+      dateTo: form.dateTo,
+      initialCapital: Number(form.capital) || 0,
+      positionSizePct: Number(form.positionSize) || 0,
+      commissionPct: Number(form.commission) || 0,
+      slippagePct: Number(form.slippage) || 0,
+      strategyParams: toParamPayload(strategyParams, strategyParamKinds),
+      indicatorParams: toIndicatorPayload(indicatorParams, indicatorParamKinds),
+    }
+    await launchRun(payload, {
+      strategyId: form.strategyId || null,
+      strategyName: strategies.find((item) => item.id === form.strategyId)?.name ?? '',
+      instruments: launchInstruments,
+    })
+  }
+
+  const retryActiveRun = async (run: BacktestRun) => {
+    if (running || !run.versionHash || !run.symbol) return
+    const instruments = [{ symbol: run.symbol, exchange: run.exchange ?? '' }]
+    const payload: StartBacktestPayload = {
+      versionHash: run.versionHash,
+      instruments: instrumentPayload(instruments),
+      timeframe: run.timeframe,
+      dateFrom: run.dateFrom,
+      dateTo: run.dateTo,
+      initialCapital: run.initialCapital,
+      positionSizePct: run.positionSizePct,
+      commissionPct: run.commissionPct,
+      slippagePct: run.slippagePct,
+      strategyParams: run.paramsSnapshot.strategy,
+      indicatorParams: run.paramsSnapshot.indicators,
+    }
+    await launchRun(payload, {
+      strategyId: run.strategyId,
+      strategyName: run.strategyName,
+      instruments,
+    })
+  }
+
   const cancelRun = async (run: BacktestRunSummary) => {
+    if (cancellingIdsRef.current.has(run.runId)) return
+    cancellingIdsRef.current.add(run.runId)
+    setCancellingRunIds((current) => new Set(current).add(run.runId))
     setCancelling(true)
     try {
       await cancelBacktest({ runId: run.runId, batchId: run.batchId ?? undefined })
     } catch (error) {
       setLaunchError(apiErrorMessage(error))
     } finally {
-      setCancelling(false)
+      cancellingIdsRef.current.delete(run.runId)
+      setCancellingRunIds((current) => {
+        const next = new Set(current)
+        next.delete(run.runId)
+        return next
+      })
+      setCancelling(cancellingIdsRef.current.size > 0)
     }
   }
 
   const removeRun = async (runId: string) => {
+    if (deletingIdsRef.current.has(runId)) return
+    deletingIdsRef.current.add(runId)
+    setDeletingRunIds((current) => new Set(current).add(runId))
     try {
       await deleteBacktestRun(runId)
     } catch (error) {
       setLaunchError(apiErrorMessage(error))
       return
+    } finally {
+      deletingIdsRef.current.delete(runId)
+      setDeletingRunIds((current) => {
+        const next = new Set(current)
+        next.delete(runId)
+        return next
+      })
     }
     setRuns((current) => current.filter((item) => item.runId !== runId))
     setBatchRuns((current) => current.filter((item) => item.runId !== runId))
     if (activeRun?.runId === runId) {
       pollTokenRef.current += 1
+      eventsTokenRef.current += 1
+      initialEventsRunRef.current = null
       applyActiveRun(null)
+      batchIdRef.current = null
+      setBatchRuns([])
       setResult(null)
       setQuotes([])
       setQuotesNotice(null)
+      setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
+      setEventFilter({ groups: [], side: 'all', query: '' })
+      setLoadingResults(false)
+      setLoadingMoreEvents(false)
+      setPollError(null)
+      setSelectedTrade(null)
+      setSelectedTradeOrdinal(null)
+      setSelectedEventOrdinal(null)
+      setFocusTime(null)
       clearRunParam()
     }
   }
 
+  const showBank = !activeRun
+  const showProgress = Boolean(activeRun && !result && runInProgress(activeRun.status))
+  const showTerminal = Boolean(
+    activeRun && !result && (activeRun.status === 'error' || activeRun.status === 'cancelled'),
+  )
+  const showResults = Boolean(activeRun && result)
+  // Батч (шаблон из нескольких инструментов) всегда показываем сводным экраном:
+  // у него свои прогресс/ошибки по инструментам, и один упавший прогон не
+  // должен подменять сводку. Одиночный прогон — прежний дашборд с волнами.
+  const showBatch = batchRuns.length > 1
+
   const loadMoreEvents = async () => {
     if (!activeRun || eventsPage.nextCursor === null || loadingMoreEvents) return
+    const pollToken = pollTokenRef.current
+    const eventsToken = eventsTokenRef.current
     setLoadingMoreEvents(true)
     try {
       const page = await fetchBacktestEvents({
@@ -905,17 +1064,29 @@ export function BacktestMode({
         cursor: eventsPage.nextCursor,
         limit: 100,
       })
+      if (pollTokenRef.current !== pollToken || eventsTokenRef.current !== eventsToken) return
       setEventsPage((current) => mergeEventsPage(current, page))
     } catch (error) {
+      if (pollTokenRef.current !== pollToken || eventsTokenRef.current !== eventsToken) return
       setPollError(apiErrorMessage(error))
     } finally {
-      setLoadingMoreEvents(false)
+      if (pollTokenRef.current === pollToken && eventsTokenRef.current === eventsToken) {
+        setLoadingMoreEvents(false)
+      }
     }
   }
 
   useEffect(() => {
-    if (!activeRun || !result) return
-    const token = pollTokenRef.current
+    if (!showResults || showBatch || !activeRun || !result) return
+    const isDefaultFilter = eventFilter.groups.length === 0 && eventFilter.side === 'all'
+    if (isDefaultFilter && initialEventsRunRef.current === activeRun.runId) {
+      initialEventsRunRef.current = null
+      return
+    }
+    initialEventsRunRef.current = null
+    eventsTokenRef.current += 1
+    const eventsToken = eventsTokenRef.current
+    const pollToken = pollTokenRef.current
     let cancelled = false
     setLoadingMoreEvents(true)
     fetchBacktestEvents({
@@ -926,20 +1097,25 @@ export function BacktestMode({
       limit: 100,
     })
       .then((page) => {
-        if (cancelled || pollTokenRef.current !== token) return
+        if (cancelled || pollTokenRef.current !== pollToken || eventsTokenRef.current !== eventsToken) {
+          return
+        }
         setEventsPage(page)
         setSelectedEventOrdinal(null)
       })
       .catch((error) => {
-        if (!cancelled) setPollError(apiErrorMessage(error))
+        if (cancelled || pollTokenRef.current !== pollToken || eventsTokenRef.current !== eventsToken) {
+          return
+        }
+        setPollError(apiErrorMessage(error))
       })
       .finally(() => {
-        if (!cancelled) setLoadingMoreEvents(false)
+        if (!cancelled && eventsTokenRef.current === eventsToken) setLoadingMoreEvents(false)
       })
     return () => {
       cancelled = true
     }
-  }, [activeRun, result, eventFilter.groups, eventFilter.side])
+  }, [showResults, showBatch, activeRun, result, eventFilter.groups, eventFilter.side])
 
   const selectEvent = (event: BacktestEvent) => {
     setSelectedEventOrdinal(event.ordinal)
@@ -977,7 +1153,7 @@ export function BacktestMode({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (selectedTrade || !result) return
+      if (selectedTrade || !result || newOpen || detailId || showBatch) return
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       const target = event.target as HTMLElement | null
       if (
@@ -992,15 +1168,19 @@ export function BacktestMode({
       if (!result.trades.length) return
       const index = result.trades.findIndex((trade) => trade.ordinal === selectedTradeOrdinal)
       const next =
-        (index + (event.key === 'ArrowRight' ? 1 : -1) + result.trades.length) %
-        result.trades.length
+        index < 0
+          ? event.key === 'ArrowRight'
+            ? 0
+            : result.trades.length - 1
+          : (index + (event.key === 'ArrowRight' ? 1 : -1) + result.trades.length) %
+            result.trades.length
       const trade = result.trades[next]
       setSelectedTradeOrdinal(trade.ordinal)
       setFocusTime(trade.entryTime)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [result, selectedTrade, selectedTradeOrdinal])
+  }, [result, selectedTrade, selectedTradeOrdinal, newOpen, detailId, showBatch])
 
   const exportCsv = () => {
     if (!result) return
@@ -1010,7 +1190,7 @@ export function BacktestMode({
     link.href = url
     link.download = `backtest-${activeRun?.symbol ?? 'trades'}.csv`
     link.click()
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const runLive = () => {
@@ -1077,6 +1257,11 @@ export function BacktestMode({
     }
     setStrategiesVersion((value) => value + 1)
     setDetailId((current) => (current === strategy.id ? null : current))
+    setForm((current) =>
+      current.strategyId === strategy.id
+        ? { ...current, strategyId: '', versionHash: '' }
+        : current,
+    )
     toast({ title: t('ns.deleteToast'), type: 'info' })
   }
 
@@ -1100,15 +1285,6 @@ export function BacktestMode({
           ? t('bt.launch.blockTemplateEmpty')
           : null
       : t('bt.launch.blockNoSymbol')
-
-  const showBank = !activeRun
-  const showProgress = Boolean(activeRun && !result && runInProgress(activeRun.status))
-  const showTerminal = Boolean(activeRun && !result && !runInProgress(activeRun.status))
-  const showResults = Boolean(activeRun && result)
-  // Батч (шаблон из нескольких инструментов) всегда показываем сводным экраном:
-  // у него свои прогресс/ошибки по инструментам, и один упавший прогон не
-  // должен подменять сводку. Одиночный прогон — прежний дашборд с волнами.
-  const showBatch = batchRuns.length > 1
 
   return (
     <div className={`backtest-mode${railOpen ? '' : ' rail-closed'}`}>
@@ -1154,6 +1330,8 @@ export function BacktestMode({
         onOpenRun={(run) => void openRun(run)}
         onCancelRun={(run) => void cancelRun(run)}
         onDeleteRun={(runId) => void removeRun(runId)}
+        cancellingRunIds={cancellingRunIds}
+        deletingRunIds={deletingRunIds}
         running={running}
         launchError={launchError}
         onRun={() => void runBacktest()}
@@ -1164,7 +1342,7 @@ export function BacktestMode({
       />
 
       <div className="bt-main">
-        <div className="bt-crumbs">
+        <div className={`bt-crumbs${showBank ? ' is-bank' : ''}`}>
           <button
             type="button"
             className="bt-rail-toggle"
@@ -1235,10 +1413,10 @@ export function BacktestMode({
           ) : showProgress || showTerminal ? (
             <BacktestProgress
               run={activeRun as BacktestRun}
-              cancelling={cancelling}
+              cancelling={cancelling || Boolean(activeRun && cancellingRunIds.has(activeRun.runId))}
               errorText={pollError}
               onCancel={() => void cancelRun(activeRun as BacktestRun)}
-              onRetry={() => void runBacktest()}
+              onRetry={() => void retryActiveRun(activeRun as BacktestRun)}
             />
           ) : showResults ? (
             <ResultsDashboard
@@ -1266,6 +1444,28 @@ export function BacktestMode({
             <div className="bt-state glass">
               <span className="bt-spinner lg" aria-hidden="true" />
               <h3>{t('bt.state.loading')}</h3>
+            </div>
+          ) : activeRun && activeRun.status === 'done' ? (
+            <div className="bt-state glass" role="alert">
+              <span className="bt-state-ico is-error" aria-hidden="true">
+                !
+              </span>
+              <h3>{t('bt.error')}</h3>
+              {pollError ? <p>{pollError}</p> : null}
+              <div className="bt-state-actions">
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    const token = pollTokenRef.current + 1
+                    pollTokenRef.current = token
+                    setPollError(null)
+                    void loadResults(activeRun, token)
+                  }}
+                >
+                  {t('bt.state.retry')}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="bt-state glass">

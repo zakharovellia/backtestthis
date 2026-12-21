@@ -135,8 +135,13 @@ export function SessionInspector({
                 </div>
               </>
             ) : (
-              <div className={`empty-note${status.status === 'error' ? ' is-error' : ''}`}>
-                {statusText ? t(statusText) : t('day.noData')}
+              <div
+                className={`empty-note${status.status === 'error' ? ' is-error' : ''}${status.status === 'loading' ? ' is-loading' : ''}`}
+              >
+                {status.status === 'loading' ? (
+                  <span className="day-spinner" aria-hidden="true" />
+                ) : null}
+                <span>{statusText ? t(statusText) : t('day.noData')}</span>
               </div>
             )}
           </section>

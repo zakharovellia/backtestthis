@@ -3,6 +3,8 @@ import { AuthLayout } from '@/components/AuthLayout'
 import { LogoMark } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
 
+const LEGAL_REVISION_DATE = new Date(Date.UTC(2026, 0, 1))
+
 export function LegalPage({ kind }: { kind: 'terms' | 'privacy' }) {
   const { t, locale } = useI18n()
   const title = kind === 'terms' ? t('auth.termsTitle') : t('auth.privacyTitle')
@@ -11,7 +13,8 @@ export function LegalPage({ kind }: { kind: 'terms' | 'privacy' }) {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
-  }).format(new Date())
+    timeZone: 'UTC',
+  }).format(LEGAL_REVISION_DATE)
 
   return (
     <AuthLayout>

@@ -20,6 +20,7 @@ import {
   type Time,
 } from "lightweight-charts";
 import type { Quote } from "@/api/quotes";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { createThemedChart, toTimestamp } from "@/components/lwcChart";
 import { useI18n } from "@/i18n/I18nContext";
 import type { TranslationKey } from "@/i18n/translations";
@@ -57,12 +58,20 @@ function cssVar(name: string, fallback: string): string {
 
 function timeKey(time: Time): number {
   if (typeof time === "number") return time;
-  if (typeof time === "string") return Date.parse(`${time}T00:00:00Z`);
-  return Date.UTC(time.year, time.month - 1, time.day);
+  if (typeof time === "string") return Date.parse(`${time}T00:00:00Z`) / 1000;
+  return Date.UTC(time.year, time.month - 1, time.day) / 1000;
+}
+
+function timeToIso(time: Time): string | null {
+  const seconds = timeKey(time);
+  if (!Number.isFinite(seconds)) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 function monotonic<T extends { time: Time }>(points: T[]): T[] {
   const sorted = points
+    .filter((point) => Number.isFinite(timeKey(point.time)))
     .slice()
     .sort((a, b) => timeKey(a.time) - timeKey(b.time));
   const result: T[] = [];
@@ -115,10 +124,10 @@ function useThemedChart(
   return { containerRef, chart, chartRef };
 }
 
-export function EquityChart({ equity }: { equity: EquityPoint[] }) {
+function EquityChartInner({ equity }: { equity: EquityPoint[] }) {
   const { t } = useI18n();
   const { settings } = useSettings();
-  const { containerRef, chart, chartRef } = useThemedChart(
+  const { containerRef, chart } = useThemedChart(
     settings.grid,
     settings.crosshair,
   );
@@ -213,6 +222,16 @@ export function EquityChart({ equity }: { equity: EquityPoint[] }) {
         <div className="lwc-host" ref={containerRef} />
       </div>
     </div>
+  );
+}
+
+export function EquityChart({ equity }: { equity: EquityPoint[] }) {
+  return (
+    <ErrorBoundary
+      resetKey={`${equity.length}:${equity[0]?.datetime ?? ""}`}
+    >
+      <EquityChartInner equity={equity} />
+    </ErrorBoundary>
   );
 }
 
@@ -320,18 +339,7 @@ function toSeriesPoints(
   );
 }
 
-export function WaveChart({
-  quotes,
-  segments,
-  markers,
-  trades,
-  graphSeries,
-  waveTruncated,
-  markerTruncated,
-  focusTime,
-  selectedTradeOrdinal,
-  onSelectTrade,
-}: {
+interface WaveChartProps {
   quotes: Quote[];
   segments: WaveSegment[];
   markers: BacktestMarker[];
@@ -342,7 +350,20 @@ export function WaveChart({
   focusTime: string | null;
   selectedTradeOrdinal: number | null;
   onSelectTrade: (ordinal: number | null) => void;
-}) {
+}
+
+function WaveChartInner({
+  quotes,
+  segments,
+  markers,
+  trades,
+  graphSeries,
+  waveTruncated,
+  markerTruncated,
+  focusTime,
+  selectedTradeOrdinal,
+  onSelectTrade,
+}: WaveChartProps) {
   const { t } = useI18n();
   const { settings } = useSettings();
   const { containerRef, chart, chartRef } = useThemedChart(
@@ -505,7 +526,8 @@ export function WaveChart({
         color: string,
         lineStyle: LineStyle,
       ) => {
-        if (points.length < 2) return;
+        const data = toSeriesPoints(points);
+        if (data.length < 2) return;
         const line = chart.addSeries(LineSeries, {
           color,
           lineWidth: 1,
@@ -514,7 +536,7 @@ export function WaveChart({
           lastValueVisible: false,
           crosshairMarkerVisible: false,
         });
-        line.setData(toSeriesPoints(points));
+        line.setData(data);
         series.push(line);
       };
       for (const segment of visible) {
@@ -535,11 +557,14 @@ export function WaveChart({
   useEffect(() => {
     if (!chart || !candleRef.current) return;
     const list: SeriesMarker<Time>[] = [];
+    const pushIfFinite = (item: SeriesMarker<Time>) => {
+      if (Number.isFinite(timeKey(item.time))) list.push(item);
+    };
     if (layers.markers) {
       for (const marker of markers) {
         if (MARKER_GROUPS[marker.kind] === "stop" && !layers.stops) continue;
         const style = markerStyle(marker.kind, marker.side);
-        list.push({
+        pushIfFinite({
           time: toTimestamp(marker.time),
           position: style.position,
           shape: style.shape,
@@ -551,7 +576,7 @@ export function WaveChart({
       for (const marker of markers) {
         if (MARKER_GROUPS[marker.kind] !== "stop") continue;
         const style = markerStyle(marker.kind, marker.side);
-        list.push({
+        pushIfFinite({
           time: toTimestamp(marker.time),
           position: style.position,
           shape: style.shape,
@@ -563,7 +588,7 @@ export function WaveChart({
     if (layers.trades) {
       for (const trade of trades) {
         const selected = trade.ordinal === selectedTradeOrdinal;
-        list.push({
+        pushIfFinite({
           time: toTimestamp(trade.entryTime),
           position: trade.side === "long" ? "belowBar" : "aboveBar",
           shape: trade.side === "long" ? "arrowUp" : "arrowDown",
@@ -574,7 +599,7 @@ export function WaveChart({
               : cssVar("--red", "#ff453a"),
           text: selected ? "*" : trade.side === "long" ? "L" : "S",
         });
-        list.push({
+        pushIfFinite({
           time: toTimestamp(trade.exitTime),
           position: "inBar",
           shape: "circle",
@@ -596,6 +621,9 @@ export function WaveChart({
 
   useEffect(() => {
     if (!chart) return;
+    const TIP_WIDTH = 240;
+    const TIP_HEIGHT = 110;
+    const PAD = 12;
     const handler = (
       param: Parameters<Parameters<IChartApi["subscribeCrosshairMove"]>[0]>[0],
     ) => {
@@ -606,14 +634,32 @@ export function WaveChart({
         setLegendSegment(null);
         return;
       }
-      const iso = new Date(timeKey(time) * 1000).toISOString();
+      const iso = timeToIso(time);
+      if (!iso) {
+        setTooltip(null);
+        setLegendSegment(null);
+        return;
+      }
       const marker = nearestMarker(markers, iso);
       setLegendSegment(activeSegmentAt(segments, iso));
-      setTooltip(marker ? { x: point.x, y: point.y, marker, time: iso } : null);
+      if (!marker) {
+        setTooltip(null);
+        return;
+      }
+      const box = containerRef.current;
+      const maxX = box
+        ? Math.max(PAD, box.clientWidth - TIP_WIDTH - PAD)
+        : point.x + PAD;
+      const maxY = box
+        ? Math.max(PAD, box.clientHeight - TIP_HEIGHT - PAD)
+        : point.y + PAD;
+      const x = Math.max(PAD, Math.min(point.x + PAD, maxX));
+      const y = Math.max(PAD, Math.min(point.y + PAD, maxY));
+      setTooltip({ x, y, marker, time: iso });
     };
     chart.subscribeCrosshairMove(handler);
     return () => chart.unsubscribeCrosshairMove(handler);
-  }, [chart, markers, segments]);
+  }, [chart, containerRef, markers, segments]);
 
   useEffect(() => {
     if (!chart) return;
@@ -621,7 +667,8 @@ export function WaveChart({
       param: Parameters<Parameters<IChartApi["subscribeClick"]>[0]>[0],
     ) => {
       if (param.time === undefined) return;
-      const iso = new Date(timeKey(param.time) * 1000).toISOString();
+      const iso = timeToIso(param.time);
+      if (!iso) return;
       const marker = nearestMarker(markers, iso);
       if (marker && marker.tradeOrdinal !== null)
         onSelectTrade(marker.tradeOrdinal);
@@ -632,22 +679,51 @@ export function WaveChart({
 
   useEffect(() => {
     if (!chart || !focusTime || !quotes.length) return;
-    const target = toTimestamp(focusTime);
+    const target = Number(toTimestamp(focusTime));
+    if (!Number.isFinite(target)) return;
+    const stamps = monotonic(
+      quotes.map((quote) => ({ time: toTimestamp(quote.datetime) })),
+    ).map((point) => Number(point.time));
+    if (stamps.length < 2) {
+      try {
+        chart.timeScale().fitContent();
+      } catch {
+        /* ignore chart range error */
+      }
+      return;
+    }
     let index = 0;
     let distance = Infinity;
-    quotes.forEach((quote, position) => {
-      const stamp = toTimestamp(quote.datetime);
-      const current = Math.abs(Number(stamp) - Number(target));
+    stamps.forEach((stamp, position) => {
+      const current = Math.abs(stamp - target);
       if (current < distance) {
         distance = current;
         index = position;
       }
     });
-    const from = quotes[Math.max(0, index - 20)].datetime;
-    const to = quotes[Math.min(quotes.length - 1, index + 20)].datetime;
-    chart
-      .timeScale()
-      .setVisibleRange({ from: toTimestamp(from), to: toTimestamp(to) });
+    let fromIdx = Math.max(0, index - 20);
+    let toIdx = Math.min(stamps.length - 1, index + 20);
+    if (fromIdx >= toIdx) {
+      fromIdx = 0;
+      toIdx = stamps.length - 1;
+    }
+    const from = stamps[fromIdx];
+    const to = stamps[toIdx];
+    try {
+      if (Number.isFinite(from) && Number.isFinite(to) && from < to) {
+        chart
+          .timeScale()
+          .setVisibleRange({ from: from as Time, to: to as Time });
+      } else {
+        chart.timeScale().fitContent();
+      }
+    } catch {
+      try {
+        chart.timeScale().fitContent();
+      } catch {
+        /* ignore chart range error */
+      }
+    }
   }, [chart, focusTime, quotes]);
 
   const toggle = (key: keyof WaveLayerState) => {
@@ -709,7 +785,7 @@ export function WaveChart({
         {tooltip ? (
           <div
             className="bt-chart-tip glass"
-            style={{ left: `${tooltip.x + 12}px`, top: `${tooltip.y + 12}px` }}
+            style={{ left: `${tooltip.x}px`, top: `${tooltip.y}px` }}
           >
             <b>
               {t(
@@ -751,6 +827,16 @@ export function WaveChart({
   );
 }
 
+export function WaveChart(props: WaveChartProps) {
+  return (
+    <ErrorBoundary
+      resetKey={`${props.quotes.length}:${props.quotes[0]?.datetime ?? ""}`}
+    >
+      <WaveChartInner {...props} />
+    </ErrorBoundary>
+  );
+}
+
 export function MonthlyHeatmap({
   months,
 }: {
@@ -766,7 +852,7 @@ export function MonthlyHeatmap({
     new Set([...monthly.keys()].map((key) => key.slice(0, 4))),
   ).sort();
   const monthLabels = Array.from({ length: 12 }, (_, index) =>
-    new Intl.DateTimeFormat(locale, { month: "short" }).format(
+    new Intl.DateTimeFormat(locale, { month: "short", timeZone: "UTC" }).format(
       new Date(Date.UTC(2026, index, 1)),
     ),
   );

@@ -696,7 +696,8 @@
   }
 
   .job-meta,
-  .job-progress {
+  .job-progress,
+  .job-runs {
     margin-left: 0;
   }
 
@@ -717,28 +718,34 @@
   .general-tz,
   .general-symbol,
   .general-api {
-    width: 200px;
+    width: 100%;
     max-width: 100%;
   }
 
   .toast-host .toast {
     white-space: normal;
+    max-width: calc(100vw - 24px);
+    text-align: center;
   }
 }
 /* ---------- instrument templates menu ---------- */
 
 .tpl-sheet {
-  width: min(760px, calc(100vw - 40px));
-  max-height: min(560px, calc(100vh - 60px));
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(600px, calc(100dvh - 32px));
 }
 
 .tpl {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
 
 .tpl-head {
+  flex: none;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -759,6 +766,7 @@
 }
 
 .tpl-body {
+  flex: 1 1 auto;
   display: flex;
   min-height: 0;
 }
@@ -772,7 +780,6 @@
   gap: 4px;
   border-right: 0.5px solid var(--sep);
   overflow-y: auto;
-  max-height: 460px;
 }
 
 .tpl-item {
@@ -820,14 +827,14 @@
 }
 
 .tpl-main {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   padding: 14px 18px 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
-  max-height: 460px;
 }
 
 .tpl-field {
@@ -970,8 +977,9 @@
 
 .job-monitor-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   padding-bottom: 8px;
 }
 

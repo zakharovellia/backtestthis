@@ -39,7 +39,12 @@ export function classifyLiveFailure(error: unknown): LiveStreamFailure {
   return status === 401 || status === 403 ? 'unauthorized' : 'unavailable'
 }
 
-export function createSseParser(): { push: (chunk: string) => SseMessage[] } {
+const MAX_SSE_BUFFER_CHARS = 1024 * 1024
+
+export function createSseParser(): {
+  push: (chunk: string) => SseMessage[]
+  flush: () => SseMessage[]
+} {
   let buffer = ''
   return {
     push(chunk: string): SseMessage[] {
@@ -53,7 +58,20 @@ export function createSseParser(): { push: (chunk: string) => SseMessage[] } {
         if (message) messages.push(message)
         boundary = findBoundary(buffer)
       }
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        buffer = ''
+        throw new LiveStreamError(502, 'SSE frame exceeded buffer limit')
+      }
       return messages
+    },
+    flush(): SseMessage[] {
+      if (!buffer.trim()) {
+        buffer = ''
+        return []
+      }
+      const message = parseFrame(buffer)
+      buffer = ''
+      return message ? [message] : []
     },
   }
 }

@@ -239,6 +239,20 @@ export function parseStrategy(raw: unknown): Strategy | null {
   }
 }
 
+function serializeParamSchemaItem(item: ParamSchemaItem): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    name: item.name,
+    type: item.kind,
+    default: item.defaultValue,
+  }
+  if (item.label !== null) out.label = item.label
+  if (item.min !== null) out.min = item.min
+  if (item.max !== null) out.max = item.max
+  if (item.step !== null) out.step = item.step
+  if (item.options.length > 0) out.options = item.options
+  return out
+}
+
 export async function createStrategy(payload: CreateStrategyPayload): Promise<Strategy | null> {
   const version: Record<string, unknown> = {
     source: payload.initialVersion.source,
@@ -246,7 +260,8 @@ export async function createStrategy(payload: CreateStrategyPayload): Promise<St
     warmup_bars: payload.initialVersion.warmupBars ?? 0,
   }
   if (payload.initialVersion.strategyParamsSchema) {
-    version.strategy_params_schema = payload.initialVersion.strategyParamsSchema
+    version.strategy_params_schema =
+      payload.initialVersion.strategyParamsSchema.map(serializeParamSchemaItem)
   }
   if (payload.initialVersion.indicators) version.indicators = payload.initialVersion.indicators
   const body: Record<string, unknown> = { name: payload.name, initial_version: version }

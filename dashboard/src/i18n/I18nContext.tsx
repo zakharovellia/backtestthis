@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
 } from 'react'
+import { readStoredString, writeStoredString } from '@/utils/localStorage'
 import {
   detectLocale,
   locales,
@@ -26,8 +27,8 @@ interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue | null>(null)
 
 function initialLocale(): Locale {
-  const stored = typeof localStorage === 'undefined' ? null : localStorage.getItem(STORAGE_KEY)
-  const browser = typeof navigator === 'undefined' ? 'ru' : navigator.language
+  const stored = readStoredString(STORAGE_KEY) || null
+  const browser = typeof navigator === 'undefined' ? 'ru' : navigator.language ?? 'ru'
   return detectLocale(stored, browser)
 }
 
@@ -36,11 +37,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next)
-    try {
-      localStorage.setItem(STORAGE_KEY, next)
-    } catch {
-      /* localStorage can be unavailable in private mode */
-    }
+    writeStoredString(STORAGE_KEY, next)
   }, [])
 
   useEffect(() => {

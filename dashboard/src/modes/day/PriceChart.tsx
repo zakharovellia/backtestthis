@@ -18,6 +18,7 @@ import {
   type ISeriesApi,
   type Logical,
   type MouseEventParams,
+  type UTCTimestamp,
 } from "lightweight-charts";
 import type { Quote } from "@/api/quotes";
 import { FitIcon, MaximizeIcon, MinimizeIcon } from "@/components/Icons";
@@ -34,6 +35,7 @@ import type { CandlePalette, ChartStyle } from "@/settings/settings";
 import { timeZoneFor } from "@/utils/time";
 import {
   CHART_COLORS,
+  SESSION_TIME_ZONE,
   candleColors,
   floorIndex,
   logicalToTime,
@@ -185,7 +187,22 @@ function escapeHtml(value: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function normalizeBars(
+  quotes: Quote[],
+): Array<{ time: UTCTimestamp; quote: Quote }> {
+  const byTime = new Map<number, Quote>();
+  for (const quote of quotes) {
+    const time = toTimestamp(quote.datetime);
+    if (!Number.isFinite(time)) continue;
+    byTime.set(time, quote);
+  }
+  return [...byTime.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([time, quote]) => ({ time: time as UTCTimestamp, quote }));
 }
 
 export function PriceChart(props: PriceChartProps) {
@@ -213,6 +230,7 @@ export function PriceChart(props: PriceChartProps) {
   const { t, locale } = useI18n();
   const { settings } = useSettings();
   const timeZone = timeZoneFor(settings.timezone);
+  const chartTimeZone = pane === "D1" ? SESSION_TIME_ZONE : timeZone;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bgRef = useRef<HTMLCanvasElement | null>(null);
@@ -227,6 +245,7 @@ export function PriceChart(props: PriceChartProps) {
   const priorLinesRef = useRef<IPriceLine[]>([]);
   const levelLinesRef = useRef(new Map<string, IPriceLine>());
   const appliedViewRef = useRef("");
+  const barsRef = useRef<Quote[]>([]);
   const timesRef = useRef<number[]>([]);
   const graphMapsRef = useRef(new Map<string, Map<number, number>>());
   const hoverRef = useRef<{ x: number; y: number } | null>(null);
@@ -396,6 +415,9 @@ export function PriceChart(props: PriceChartProps) {
     if (!bgContext || !fgContext || !times.length || !width || !height) return;
     const paneWidth = width - chart.priceScale("right").width();
     const paneHeight = height - chart.timeScale().height();
+    const rawPriceHeight = chart.paneSize(0).height;
+    const pricePaneHeight =
+      rawPriceHeight > 0 ? Math.min(paneHeight, rawPriceHeight) : paneHeight;
     for (const context of [bgContext, fgContext]) {
       context.save();
       context.beginPath();
@@ -426,26 +448,45 @@ export function PriceChart(props: PriceChartProps) {
 
     const sync = syncRef.current;
     if (sync) {
-      const first = floorIndex(times, sync.time);
-      const last = floorIndex(times, sync.time + sync.span - 1);
-      const a = last >= 0 ? xOfLogical(Math.max(first, -1)) : null;
-      const b = last >= 0 ? xOfLogical(last) : null;
-      if (a !== null && b !== null) {
-        const left = a - spacing / 2;
-        const right = b + spacing / 2;
-        bgContext.fillStyle = SYNC_FILL;
-        bgContext.fillRect(left, 0, Math.max(1, right - left), paneHeight);
-        fgContext.strokeStyle = SYNC_LINE;
-        fgContext.setLineDash([3, 3]);
-        fgContext.lineWidth = 1;
-        const lineX = Math.round(left) + 0.5;
-        fgContext.beginPath();
-        fgContext.moveTo(lineX, 0);
-        fgContext.lineTo(lineX, paneHeight);
-        fgContext.stroke();
-        fgContext.setLineDash([]);
+      const targetSpan =
+        state.pane === "D1"
+          ? 86400
+          : state.pane === "H1"
+            ? 3600
+            : state.badge === "M15"
+              ? 900
+              : state.badge === "M5"
+                ? 300
+                : 60;
+      const rangeStart = times[0];
+      const rangeEnd = times[times.length - 1] + targetSpan;
+      if (sync.time < rangeEnd && sync.time + sync.span > rangeStart) {
+        const first = floorIndex(times, sync.time);
+        const last = floorIndex(times, sync.time + sync.span - 1);
+        const a = last >= 0 ? xOfLogical(Math.max(first, 0)) : null;
+        const b = last >= 0 ? xOfLogical(last) : null;
+        if (a !== null && b !== null) {
+          const left = a - spacing / 2;
+          const right = b + spacing / 2;
+          bgContext.fillStyle = SYNC_FILL;
+          bgContext.fillRect(left, 0, Math.max(1, right - left), paneHeight);
+          fgContext.strokeStyle = SYNC_LINE;
+          fgContext.setLineDash([3, 3]);
+          fgContext.lineWidth = 1;
+          const lineX = Math.round(left) + 0.5;
+          fgContext.beginPath();
+          fgContext.moveTo(lineX, 0);
+          fgContext.lineTo(lineX, paneHeight);
+          fgContext.stroke();
+          fgContext.setLineDash([]);
+        }
       }
     }
+
+    fgContext.save();
+    fgContext.beginPath();
+    fgContext.rect(0, 0, paneWidth, pricePaneHeight);
+    fgContext.clip();
 
     const hover = hoverRef.current;
     const hotId =
@@ -492,6 +533,7 @@ export function PriceChart(props: PriceChartProps) {
       }
     }
 
+    fgContext.restore();
     bgContext.restore();
     fgContext.restore();
   };
@@ -505,7 +547,7 @@ export function PriceChart(props: PriceChartProps) {
     const element = legendRef.current;
     if (!element) return;
     const state = propsRef.current;
-    const bars = state.quotes;
+    const bars = barsRef.current;
     if (!bars.length) {
       element.innerHTML = "";
       return;
@@ -582,9 +624,9 @@ export function PriceChart(props: PriceChartProps) {
         pills.push(
           `<span class="lg-ind${first && badge ? " is-tf" : ""}"${
             first ? attrs : ""
-          }><i style="background:${
-            line.color
-          }"></i>${first ? badge : ""}${escapeHtml(label)} <b>${
+          }><i style="background:${escapeHtml(
+            line.color,
+          )}"></i>${first ? badge : ""}${escapeHtml(label)} <b>${
             value === undefined ? "—" : escapeHtml(format.price(value))
           }</b></span>`,
         );
@@ -628,9 +670,10 @@ export function PriceChart(props: PriceChartProps) {
     const series = priceRef.current;
     if (!chart || !series) return;
     const state = propsRef.current;
-    const bars = state.quotes;
+    const bars = normalizeBars(state.quotes);
 
-    timesRef.current = bars.map((quote) => toTimestamp(quote.datetime));
+    barsRef.current = bars.map((entry) => entry.quote);
+    timesRef.current = bars.map((entry) => entry.time);
     series.applyOptions({
       priceFormat: {
         type: "price",
@@ -644,15 +687,15 @@ export function PriceChart(props: PriceChartProps) {
 
     if (settings.chartStyle === "line") {
       series.setData(
-        bars.map((quote) => ({
-          time: toTimestamp(quote.datetime),
+        bars.map(({ time, quote }) => ({
+          time,
           value: quote.close,
         })),
       );
     } else {
       series.setData(
-        bars.map((quote) => ({
-          time: toTimestamp(quote.datetime),
+        bars.map(({ time, quote }) => ({
+          time,
           open: quote.open,
           high: quote.high,
           low: quote.low,
@@ -662,8 +705,8 @@ export function PriceChart(props: PriceChartProps) {
     }
 
     volumeRef.current?.setData(
-      bars.map((quote) => ({
-        time: toTimestamp(quote.datetime),
+      bars.map(({ time, quote }) => ({
+        time,
         value: quote.volume,
         color: volumeColor(settings.candlePalette, quote.close >= quote.open),
       })),
@@ -674,11 +717,14 @@ export function PriceChart(props: PriceChartProps) {
     const graphMaps = new Map<string, Map<number, number>>();
     const applyPoints = (line: GraphLine) => {
       const values = new Map<number, number>();
-      const data = line.points.map((point) => {
+      for (const point of line.points) {
         const time = toTimestamp(point.datetime);
+        if (!Number.isFinite(time) || !Number.isFinite(point.value)) continue;
         values.set(time, point.value);
-        return { time, value: point.value };
-      });
+      }
+      const data = [...values.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
       return { values, data };
     };
     for (const render of state.graphSeries) {
@@ -763,7 +809,16 @@ export function PriceChart(props: PriceChartProps) {
           ["trigger", lines.trigger, CHART_COLORS.orange, LineStyle.Dotted],
         ];
         for (const [kind, points, color, lineStyle] of entries) {
-          if (points.length < 2) continue;
+          const waveByTime = new Map<number, number>();
+          for (const point of points) {
+            const time = toTimestamp(point.time);
+            if (!Number.isFinite(time) || !Number.isFinite(point.price)) continue;
+            waveByTime.set(time, point.price);
+          }
+          const waveData = [...waveByTime.entries()]
+            .sort(([left], [right]) => left - right)
+            .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
+          if (waveData.length < 2) continue;
           const id = `${render.instanceId}:seg:${segment.ordinal}:${kind}`;
           wantedWaves.add(id);
           let target = waveLineRefs.current.get(id);
@@ -784,12 +839,7 @@ export function PriceChart(props: PriceChartProps) {
           } else {
             target.applyOptions({ color, lineStyle });
           }
-          target.setData(
-            points.map((point) => ({
-              time: toTimestamp(point.time),
-              value: point.price,
-            })),
-          );
+          target.setData(waveData);
         }
       }
     }
@@ -855,7 +905,9 @@ export function PriceChart(props: PriceChartProps) {
       );
     }
 
-    if (bars.length && appliedViewRef.current !== state.view.key) {
+    if (!bars.length) {
+      appliedViewRef.current = "";
+    } else if (appliedViewRef.current !== state.view.key) {
       appliedViewRef.current = state.view.key;
       applyView();
     }
@@ -869,10 +921,12 @@ export function PriceChart(props: PriceChartProps) {
     if (state.tool === "cursor") {
       if (state.pane === "D1" && state.onOpenBar) {
         const index = indexOf(param);
-        if (index !== null) state.onOpenBar(state.quotes[index].datetime);
+        if (index !== null && barsRef.current[index])
+          state.onOpenBar(barsRef.current[index].datetime);
       }
       return;
     }
+    if (param.paneIndex !== undefined && param.paneIndex !== 0) return;
     const series = priceRef.current;
     if (!series) return;
     const { x, y } = param.point;
@@ -916,15 +970,19 @@ export function PriceChart(props: PriceChartProps) {
     if (state.tool !== "cursor") return;
     if (state.pane === "D1" && state.onOpenBar) {
       const index = indexOf(param);
-      if (index !== null) state.onOpenBar(state.quotes[index].datetime);
+      if (index !== null && barsRef.current[index])
+        state.onOpenBar(barsRef.current[index].datetime);
       return;
     }
     chartRef.current?.timeScale().fitContent();
   };
 
   const handleMove = (param: MouseEventParams) => {
-    hoverRef.current = param.point
-      ? { x: param.point.x, y: param.point.y }
+    const onPricePane =
+      param.point !== undefined &&
+      (param.paneIndex === undefined || param.paneIndex === 0);
+    hoverRef.current = onPricePane
+      ? { x: param.point!.x, y: param.point!.y }
       : null;
     const index = indexOf(param);
     hoverIndexRef.current = index;
@@ -970,7 +1028,7 @@ export function PriceChart(props: PriceChartProps) {
     const chart = createThemedChart(container, {
       grid: settings.grid,
       crosshair: settings.crosshair,
-      display: { locale, timeZone, intraday: pane !== "D1" },
+      display: { locale, timeZone: chartTimeZone, intraday: pane !== "D1" },
     });
     chartRef.current = chart;
     priceRef.current = addPriceSeries(
@@ -1013,6 +1071,16 @@ export function PriceChart(props: PriceChartProps) {
         width: container.clientWidth,
         height: container.clientHeight,
       });
+      const panes = chart.panes();
+      const paneHeight = oscillatorPaneHeight(
+        container.clientHeight,
+        Math.max(0, panes.length - 1),
+      );
+      if (paneHeight > 0) {
+        for (let index = 1; index < panes.length; index += 1) {
+          panes[index].setHeight(paneHeight);
+        }
+      }
       if (!frameRef.current)
         frameRef.current = requestAnimationFrame(() =>
           handlersRef.current.draw(),
@@ -1035,6 +1103,8 @@ export function PriceChart(props: PriceChartProps) {
       chartRef.current = null;
       priceRef.current = null;
       volumeRef.current = null;
+      barsRef.current = [];
+      timesRef.current = [];
       graphLines.clear();
       graphHistograms.clear();
       waveLinesMap.clear();
@@ -1050,7 +1120,7 @@ export function PriceChart(props: PriceChartProps) {
     settings.crosshair,
     settings.candlePalette,
     locale,
-    timeZone,
+    chartTimeZone,
     pane,
   ]);
 
@@ -1079,6 +1149,7 @@ export function PriceChart(props: PriceChartProps) {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || !pendingRef.current) return;
+      event.preventDefault();
       pendingRef.current = null;
       if (!frameRef.current)
         frameRef.current = requestAnimationFrame(() =>
@@ -1156,8 +1227,17 @@ export function PriceChart(props: PriceChartProps) {
         <canvas className="pane-canvas pane-fg" ref={fgRef} />
         <div className="legend" ref={legendRef} />
         {showState ? (
-          <div className={`pane-state${status === "error" ? " is-error" : ""}`}>
-            {statusText}
+          <div
+            className={`pane-state${status === "error" ? " is-error" : ""}${status === "loading" ? " is-loading" : ""}`}
+            role={status === "error" ? "alert" : "status"}
+            aria-live="polite"
+          >
+            <span className="pane-state-inner">
+              {status === "loading" ? (
+                <span className="day-spinner" aria-hidden="true" />
+              ) : null}
+              <span>{statusText}</span>
+            </span>
           </div>
         ) : null}
       </div>

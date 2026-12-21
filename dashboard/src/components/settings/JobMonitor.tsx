@@ -181,6 +181,9 @@ export function JobMonitor({
   const [busyRun, setBusyRun] = useState<string | null>(null)
   const [more, setMore] = useState(false)
   const requestId = useRef(0)
+  const confirmingRef = useRef(false)
+  const onChangedRef = useRef(onChanged)
+  onChangedRef.current = onChanged
 
   const load = useCallback(
     async (offset: number) => {
@@ -220,39 +223,54 @@ export function JobMonitor({
   useEffect(() => {
     if (activeKey === '') return
     let cancelled = false
+    let timer: number | undefined
     const ids = activeKey.split(',')
-    const tick = async () => {
-      try {
-        const fresh = await Promise.all(ids.map((id) => fetchRun(id)))
-        if (cancelled) return
-        setRuns((previous) => (previous ? mergeRuns(previous, fresh) : fresh))
-      } catch {
-        // A failed poll keeps the last known progress; the next tick retries.
-      }
+    const generation = requestId.current
+
+    const schedule = () => {
+      if (cancelled) return
+      timer = window.setTimeout(() => void tick(), pollIntervalMs)
     }
-    const timer = window.setInterval(() => void tick(), pollIntervalMs)
+
+    const tick = async () => {
+      const settled = await Promise.allSettled(ids.map((id) => fetchRun(id)))
+      if (cancelled || requestId.current !== generation) return
+      const fresh: JobRun[] = []
+      for (const result of settled) {
+        if (result.status === 'fulfilled') fresh.push(result.value)
+      }
+      if (fresh.length > 0) {
+        const finished = fresh.some((run) => !isActiveRunStatus(run.status))
+        setRuns((previous) => (previous ? mergeRuns(previous, fresh) : fresh))
+        if (finished) onChangedRef.current()
+      }
+      schedule()
+    }
+
+    schedule()
     return () => {
       cancelled = true
-      window.clearInterval(timer)
+      if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [activeKey, pollIntervalMs])
+  }, [activeKey, pollIntervalMs, statusFilter])
 
   const cancel = async (run: JobRun) => {
-    if (busyRun) return
-    const confirmed = await confirmDialog({
-      title: t('set.sch.mon.cancelConfirm'),
-      message: t('set.sch.mon.cancelMsg'),
-      ok: t('set.sch.mon.cancel'),
-      cancel: t('set.sch.confirm.cancel'),
-      danger: true,
-    })
-    if (!confirmed) return
+    if (busyRun || confirmingRef.current) return
+    confirmingRef.current = true
     setBusyRun(run.id)
     try {
+      const confirmed = await confirmDialog({
+        title: t('set.sch.mon.cancelConfirm'),
+        message: t('set.sch.mon.cancelMsg'),
+        ok: t('set.sch.mon.cancel'),
+        cancel: t('set.sch.confirm.cancel'),
+        danger: true,
+      })
+      if (!confirmed) return
       const cancelled = await cancelJobRun(run.id)
       setRuns((previous) => (previous ? mergeRuns(previous, [cancelled]) : [cancelled]))
       toast({ type: 'info', title: t('set.sch.mon.cancelled'), sub: run.id })
-      onChanged()
+      onChangedRef.current()
     } catch (caught) {
       toast({
         type: 'error',
@@ -260,6 +278,7 @@ export function JobMonitor({
         sub: apiErrorMessage(caught),
       })
     } finally {
+      confirmingRef.current = false
       setBusyRun(null)
     }
   }

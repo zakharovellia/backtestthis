@@ -2994,7 +2994,7 @@ export const translations: Record<Locale, Record<TranslationKey, string>> = {
 
 export function detectLocale(stored: string | null, browserLanguage: string): Locale {
   if (stored && locales.includes(stored as Locale)) return stored as Locale
-  const base = browserLanguage.toLowerCase().split('-')[0]
+  const base = (browserLanguage ?? '').toLowerCase().split('-')[0]
   if (locales.includes(base as Locale)) return base as Locale
   return 'ru'
 }
@@ -3004,7 +3004,13 @@ export function translate(
   key: TranslationKey,
   vars?: Record<string, string | number>,
 ): string {
-  const value = translations[locale]?.[key] ?? translations.ru[key] ?? key
+  const dict = translations[locale]
+  const value =
+    dict && Object.prototype.hasOwnProperty.call(dict, key)
+      ? dict[key]
+      : Object.prototype.hasOwnProperty.call(translations.ru, key)
+        ? translations.ru[key]
+        : key
   if (!vars) return value
   return value.replace(/\{(\w+)\}/g, (_, name: string) => String(vars[name] ?? ''))
 }

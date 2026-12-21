@@ -123,16 +123,28 @@ export function StrategyBank({
 }: StrategyBankProps) {
   const { t } = useI18n()
 
-  const rows = useMemo(
-    () => filterBankStrategies(strategies, filters, tab, login),
-    [strategies, filters, tab, login],
-  )
   const owners = useMemo(() => bankOwners(strategies, tab, login), [strategies, tab, login])
+  const effectiveOwner =
+    filters.owner === 'all' || owners.includes(filters.owner) ? filters.owner : 'all'
+  const effectiveFilters = useMemo(
+    () => (effectiveOwner === filters.owner ? filters : { ...filters, owner: effectiveOwner }),
+    [filters, effectiveOwner],
+  )
+  const rows = useMemo(
+    () => filterBankStrategies(strategies, effectiveFilters, tab, login),
+    [strategies, effectiveFilters, tab, login],
+  )
   const publishedCount = useMemo(
     () => bankScope(strategies, 'rating', login).length,
     [strategies, login],
   )
   const mineCount = useMemo(() => bankScope(strategies, 'mine', login).length, [strategies, login])
+
+  const handleTabChange = (nextTab: BankTab) => {
+    if (nextTab === tab) return
+    onFiltersChange({ owner: 'all' })
+    onTabChange(nextTab)
+  }
 
   const emptyText =
     tab === 'mine'
@@ -144,7 +156,7 @@ export function StrategyBank({
       <header className="bt-bank-head">
         <div className="bt-bank-heading">
           <span className="bt-page-ico" aria-hidden="true">
-            <ChartIcon size={20} />
+            <ChartIcon size={17} />
           </span>
           <div>
             <h1>{t('bt.bank.title' as TranslationKey)}</h1>
@@ -171,7 +183,7 @@ export function StrategyBank({
             role="tab"
             aria-selected={tab === 'rating'}
             className={`bt-tab${tab === 'rating' ? ' is-active' : ''}`}
-            onClick={() => onTabChange('rating')}
+            onClick={() => handleTabChange('rating')}
           >
             {t('bt.bank.tab.rating' as TranslationKey)}
             <span className="bt-tab-count">{publishedCount}</span>
@@ -181,7 +193,7 @@ export function StrategyBank({
             role="tab"
             aria-selected={tab === 'mine'}
             className={`bt-tab${tab === 'mine' ? ' is-active' : ''}`}
-            onClick={() => onTabChange('mine')}
+            onClick={() => handleTabChange('mine')}
           >
             {t('bt.bank.tab.mine' as TranslationKey, { count: mineCount })}
           </button>
@@ -204,7 +216,7 @@ export function StrategyBank({
             <span className="bt-f-label">{t('bt.bank.author' as TranslationKey)}</span>
             <select
               className="select bt-select"
-              value={filters.owner}
+              value={effectiveOwner}
               aria-label={t('bt.bank.author' as TranslationKey)}
               onChange={(event) => onFiltersChange({ owner: event.target.value })}
             >
@@ -250,8 +262,10 @@ export function StrategyBank({
               ) : loading ? (
                 <tr>
                   <td colSpan={5} className="bt-empty-row">
-                    <span className="bt-spinner" aria-hidden="true" />
-                    {t('bt.bank.loading' as TranslationKey)}
+                    <span className="bt-loading-inline">
+                      <span className="bt-spinner" aria-hidden="true" />
+                      <span>{t('bt.bank.loading' as TranslationKey)}</span>
+                    </span>
                   </td>
                 </tr>
               ) : rows.length ? (
@@ -327,13 +341,6 @@ export function StrategyBank({
                                   />
                                   <span />
                                 </span>
-                                <small>
-                                  {t(
-                                    (strategy.is_public
-                                      ? 'bt.mine.shared'
-                                      : 'bt.mine.private') as TranslationKey,
-                                  )}
-                                </small>
                               </label>
                             ) : null}
                             <button

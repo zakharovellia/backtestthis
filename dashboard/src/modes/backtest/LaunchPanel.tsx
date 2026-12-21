@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Strategy, StrategyIndicator, StrategyVersionSummary } from '@/api/strategies'
 import type { SymbolInfo } from '@/api/symbolCatalog'
 import { ChevronDownIcon, FlaskIcon, SearchIcon, SidebarIcon } from '@/components/Icons'
@@ -63,6 +63,8 @@ interface LaunchPanelProps {
   onOpenRun: (run: BacktestRunSummary) => void
   onCancelRun: (run: BacktestRunSummary) => void
   onDeleteRun: (runId: string) => void
+  cancellingRunIds?: ReadonlySet<string>
+  deletingRunIds?: ReadonlySet<string>
   running: boolean
   launchError: string | null
   onRun: () => void
@@ -194,6 +196,8 @@ export function LaunchPanel({
   onOpenRun,
   onCancelRun,
   onDeleteRun,
+  cancellingRunIds,
+  deletingRunIds,
   running,
   launchError,
   onRun,
@@ -206,6 +210,46 @@ export function LaunchPanel({
   const [pickerOpen, setPickerOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [instrOpen, setInstrOpen] = useState(false)
+  const strategyPickerRef = useRef<HTMLDivElement | null>(null)
+  const symbolPickerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (running) {
+      setPickerOpen(false)
+      setInstrOpen(false)
+    }
+  }, [running])
+
+  useEffect(() => {
+    setPickerOpen(false)
+    setInstrOpen(false)
+  }, [form.instrumentMode])
+
+  useEffect(() => {
+    if (!pickerOpen && !instrOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (pickerOpen && strategyPickerRef.current && !strategyPickerRef.current.contains(target)) {
+        setPickerOpen(false)
+      }
+      if (instrOpen && symbolPickerRef.current && !symbolPickerRef.current.contains(target)) {
+        setInstrOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPickerOpen(false)
+        setInstrOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [pickerOpen, instrOpen])
 
   const options = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -265,13 +309,16 @@ export function LaunchPanel({
         <section className="bt-rail-block">
         <div className="bt-field">
           <span className="bt-field-label">{t('bt.launch.strategy')}</span>
-          <div className="bt-pick-wrap">
+          <div className="bt-pick-wrap" ref={strategyPickerRef}>
             <button
               type="button"
               className="bt-pick"
               aria-expanded={pickerOpen}
               disabled={running}
-              onClick={() => setPickerOpen((open) => !open)}
+              onClick={() => {
+                setInstrOpen(false)
+                setPickerOpen((open) => !open)
+              }}
             >
               <span className="bt-pick-ava" aria-hidden="true">
                 {selectedStrategy ? selectedStrategy.name.trim().slice(0, 1).toUpperCase() : '—'}
@@ -433,13 +480,16 @@ export function LaunchPanel({
               ) : null}
             </div>
           ) : (
-            <div className="bt-pick-wrap">
+            <div className="bt-pick-wrap" ref={symbolPickerRef}>
               <button
                 type="button"
                 className="bt-pick"
                 aria-expanded={instrOpen}
                 disabled={running}
-                onClick={() => setInstrOpen((open) => !open)}
+                onClick={() => {
+                  setPickerOpen(false)
+                  setInstrOpen((open) => !open)
+                }}
               >
                 <span className="bt-pick-ava is-symbol" aria-hidden="true">
                   {form.symbol ? form.symbol.slice(0, 2).toUpperCase() : '·'}
@@ -730,6 +780,7 @@ export function LaunchPanel({
                         className="bt-run-del"
                         aria-label={t('bt.launch.cancel')}
                         title={t('bt.launch.cancel')}
+                        disabled={Boolean(cancellingRunIds?.has(run.runId))}
                         onClick={() => onCancelRun(run)}
                       >
                         ■
@@ -740,7 +791,7 @@ export function LaunchPanel({
                         className="bt-run-del"
                         aria-label={t('bt.deleteRun')}
                         title={t('bt.deleteRun')}
-                        disabled={!terminal}
+                        disabled={!terminal || Boolean(deletingRunIds?.has(run.runId))}
                         onClick={() => onDeleteRun(run.runId)}
                       >
                         ×

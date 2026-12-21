@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { useAuth } from '@/auth/AuthContext'
 import {
   fetchIndicatorDefinitions,
@@ -13,7 +13,8 @@ import { filterVisibleSymbols, findSymbolInfo } from '@/api/symbolCatalog'
 import { fetchTradingHours, type TradingHours } from '@/api/tradingHours'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
-import { InfoIcon, TrashIcon } from '@/components/Icons'
+import { TrashIcon } from '@/components/Icons'
+import { toast } from '@/components/ToastHost'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { useSettings } from '@/settings/SettingsContext'
@@ -27,6 +28,7 @@ import {
   clampSeriesFrom,
   indicatorStatuses,
   indicatorTimeframe,
+  isIntradayOnly,
   mergeSeries,
   removeIndicator,
   selectChartRenders,
@@ -42,7 +44,7 @@ import {
   type GraphSeriesRender,
 } from './graphIndicators'
 import type { IndicatorTimeframe } from '@/settings/settings'
-import { DayPopover } from './DayPopover'
+import { DayPopover, type PopoverRect } from './DayPopover'
 import { IndicatorTfMenu } from './IndicatorsPopover'
 import { SessionInspector } from './SessionInspector'
 import { aggregateMinutes, mergeLiveBars } from './liveData'
@@ -54,6 +56,7 @@ import {
   H1_VISIBLE_SESSIONS,
   HISTORY_DAYS,
   MINUTE_INTERVALS,
+  SESSION_TIME_ZONE,
   activeTradingDate,
   buildLevelLinesAt,
   clampIndex,
@@ -107,12 +110,6 @@ interface KeyedSeries {
   series: GraphSeriesRender[]
 }
 
-interface ToastState {
-  id: number
-  text: string
-  sub?: string
-}
-
 function errorText(error: unknown): string {
   if (typeof error === 'object' && error && 'response' in error) {
     const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
@@ -123,8 +120,14 @@ function errorText(error: unknown): string {
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 type SymbolsState = 'loading' | 'ready' | 'empty' | 'error'
+type GraphErrorPane = '1D' | '1h' | 'M1'
 
 const EMPTY_SERIES: KeyedSeries = { key: '', series: [] }
+const EMPTY_GRAPH_ERRORS: Record<GraphErrorPane, string> = {
+  '1D': '',
+  '1h': '',
+  M1: '',
+}
 const TIMEFRAMES: Timeframe[] = ['D1', 'H1', 'M1']
 const TOOL_KEYS: Record<string, DrawingTool> = {
   v: 'cursor',
@@ -212,11 +215,13 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   const [symbols, setSymbols] = useState<SymbolInfo[]>([])
   const [symbolsState, setSymbolsState] = useState<SymbolsState>('loading')
   const [symbol, setSymbol] = useState(() => readStoredString('bt.day.symbol'))
+  const [loadedSymbol, setLoadedSymbol] = useState('')
   const [daily, setDaily] = useState<Quote[]>([])
   const [dailyState, setDailyState] = useState<LoadState>('idle')
   const [sessionIndex, setSessionIndex] = useState(-1)
-  const [dailySeries, setDailySeries] = useState<GraphSeriesRender[]>([])
-  const [graphError, setGraphError] = useState('')
+  const [dailySeries, setDailySeries] = useState<KeyedSeries>(EMPTY_SERIES)
+  const [graphErrors, setGraphErrors] =
+    useState<Record<GraphErrorPane, string>>(EMPTY_GRAPH_ERRORS)
   const [hourly, setHourly] = useState<DayPaneData>(IDLE_DAY_PANE)
   const [minute, setMinute] = useState<DayPaneData>(IDLE_DAY_PANE)
   const [hourlySeries, setHourlySeries] = useState<KeyedSeries>(EMPTY_SERIES)
@@ -240,15 +245,34 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   const [indMenu, setIndMenu] = useState<{
     instanceId: string
     chartInterval: ChartInterval
+    rect: PopoverRect
   } | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
-  const [toast, setToast] = useState<ToastState | null>(null)
 
   const loadedSymbolRef = useRef('')
-  const indMenuAnchorRef = useRef<HTMLElement | null>(null)
+  const dailyStateRef = useRef<LoadState>(dailyState)
+  dailyStateRef.current = dailyState
+  const indMenuLegendRef = useRef<HTMLElement | null>(null)
+  const indMenuIdRef = useRef('')
+  const indMenuAnchorRef = useMemo<RefObject<HTMLElement | null>>(
+    () => ({
+      get current() {
+        const legend = indMenuLegendRef.current
+        const instanceId = indMenuIdRef.current
+        if (!legend || !legend.isConnected || !instanceId) return null
+        for (const element of legend.querySelectorAll<HTMLElement>('[data-ind]')) {
+          if (element.dataset.ind === instanceId) return element
+        }
+        return null
+      },
+      set current(_value: HTMLElement | null) {
+        // Derived live from the legend container.
+      },
+    }),
+    [],
+  )
   const pendingDateRef = useRef<string | null>(null)
   const hoursCacheRef = useRef(new Map<string, TradingHours>())
-  const toastTimerRef = useRef<number | undefined>(undefined)
   const chartsRef = useRef<Record<Timeframe, PriceChartHandle | null>>({
     D1: null,
     H1: null,
@@ -278,6 +302,10 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   const hourlyFrom =
     sessionIndex >= 0 ? sessions[Math.max(0, sessionIndex - (H1_CONTEXT_SESSIONS - 1))] ?? null : null
   const symbolInfo = useMemo(() => findSymbolInfo(symbols, symbol), [symbols, symbol])
+  const symbolExchange = symbolInfo?.exchange
+  const symbolReady = Boolean(symbol && loadedSymbol === symbol)
+  const graphError = graphErrors['1D'] || graphErrors['1h'] || graphErrors.M1
+  const dailySeriesKey = symbol && dateKey ? `${symbol}:${dateKey}` : ''
   const visibleSymbols = useMemo(
     () => filterVisibleSymbols(symbols, settings.showInactiveSymbols, symbol),
     [symbols, settings.showInactiveSymbols, symbol],
@@ -294,21 +322,35 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     () => dayPaneState({ symbols: symbolsState, daily: dailyState, pane: minute.status }),
     [symbolsState, dailyState, minute.status],
   )
-  const liveEnabled = Boolean(symbol && dateKey && currentTradingDate === dateKey)
-  const live = useLiveQuotes(symbol, liveEnabled)
-  const minuteQuotes = useMemo(
-    () => mergeLiveBars(minute.quotes, live.bars),
-    [minute.quotes, live.bars],
-  )
+  const liveEnabled = Boolean(symbolReady && symbol && dateKey && currentTradingDate === dateKey)
+  const liveResetKey = `${symbol}:${dateKey ?? ''}:${refreshSignal}`
+  const live = useLiveQuotes(symbol, liveEnabled, symbolExchange, liveResetKey)
+  const minuteQuotes = useMemo(() => {
+    if (!dateKey || minute.date !== dateKey || !live.bars.length) return minute.quotes
+    const barTimeZone = hours?.exchange_timezone || SESSION_TIME_ZONE
+    const lastHistoryMs = minute.quotes.length
+      ? Date.parse(minute.quotes[minute.quotes.length - 1].datetime)
+      : Number.NEGATIVE_INFINITY
+    const relevant = live.bars.filter((bar) => {
+      if (sessionDateOf(bar.datetime, barTimeZone) !== dateKey) return false
+      const barMs = Date.parse(bar.datetime)
+      return Number.isFinite(barMs) && (!Number.isFinite(lastHistoryMs) || barMs >= lastHistoryMs)
+    })
+    return mergeLiveBars(minute.quotes, relevant)
+  }, [minute.quotes, minute.date, dateKey, live.bars, hours?.exchange_timezone])
   const minuteBars = useMemo(
     () => aggregateMinutes(minuteQuotes, intervalSeconds(minuteInterval)),
     [minuteQuotes, minuteInterval],
   )
-  const minuteSeriesBars = useThrottledValue(minuteBars, INDICATOR_THROTTLE_MS)
   const minuteSeriesKey = `${minute.key}:${minuteInterval}`
+  const minuteSeriesBars = useThrottledValue(
+    minuteBars,
+    INDICATOR_THROTTLE_MS,
+    minuteSeriesKey,
+  )
 
   useEffect(() => {
-    pendingDateRef.current = dateKey
+    if (dateKey !== null) pendingDateRef.current = dateKey
   }, [dateKey])
 
   useEffect(() => {
@@ -319,18 +361,41 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     setDrawingsSnapshot(store)
   }, [store])
 
-  useEffect(() => () => window.clearTimeout(toastTimerRef.current), [])
-
   const showToast = useCallback((text: string, sub?: string) => {
-    window.clearTimeout(toastTimerRef.current)
-    setToast({ id: Date.now(), text, sub })
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200)
+    toast({ type: 'info', title: text, sub })
   }, [])
 
-  const pickSymbol = useCallback((next: string) => {
-    setSymbol(next)
-    writeStoredString('bt.day.symbol', next)
+  const resetSymbolState = useCallback(() => {
+    const cleared = emptyDayHistory()
+    setDaily(cleared.daily)
+    setSessionIndex(cleared.sessionIndex)
+    setDailySeries(EMPTY_SERIES)
+    setHourly(cleared.hourly)
+    setMinute(cleared.minute)
+    setHourlySeries(EMPTY_SERIES)
+    setMinuteSeries(EMPTY_SERIES)
+    setGraphErrors(EMPTY_GRAPH_ERRORS)
+    setNotes([])
+    setNotesState('idle')
+    setHours(null)
+    setCurrentTradingDate(null)
+    setExpanded(null)
+    indMenuLegendRef.current = null
+    indMenuIdRef.current = ''
+    setIndMenu(null)
   }, [])
+
+  const pickSymbol = useCallback(
+    (next: string) => {
+      if (next !== symbol) {
+        resetSymbolState()
+        setDailyState(next ? 'loading' : 'idle')
+      }
+      setSymbol(next)
+      writeStoredString('bt.day.symbol', next)
+    },
+    [symbol, resetSymbolState],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -359,38 +424,26 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   useEffect(() => {
     if (shouldClearDayHistory(symbol, loadedSymbolRef.current)) {
       loadedSymbolRef.current = ''
-      const cleared = emptyDayHistory()
-      setDaily(cleared.daily)
-      setSessionIndex(cleared.sessionIndex)
-      setHourly(cleared.hourly)
-      setMinute(cleared.minute)
+      pendingDateRef.current = null
+      setLoadedSymbol('')
+      resetSymbolState()
       setDailyState('idle')
-      setNotes([])
-      setNotesState('idle')
-      setHours(null)
-      setCurrentTradingDate(null)
-      setExpanded(null)
       return
     }
     if (!symbol) return
     let cancelled = false
-    if (loadedSymbolRef.current !== symbol) {
-      setDaily([])
-      setSessionIndex(-1)
-      setHourly(IDLE_DAY_PANE)
-      setMinute(IDLE_DAY_PANE)
-      setNotes([])
-      setNotesState('idle')
-      setHours(null)
-      setCurrentTradingDate(null)
-      setExpanded(null)
+    const sameSymbol = loadedSymbolRef.current === symbol
+    if (!sameSymbol) {
+      resetSymbolState()
+      setDailyState('loading')
+    } else if (dailyStateRef.current === 'idle' || dailyStateRef.current === 'error') {
+      setDailyState('loading')
     }
-    setDailyState('loading')
     const now = new Date()
     const today = isoDateInTimeZone(now)
     Promise.all([
       fetchQuotes(symbol, isoDayStart(shiftIsoDate(today, -HISTORY_DAYS)), isoDayEnd(today), '1D'),
-      fetchTradingHours(symbol).catch(() => null),
+      fetchTradingHours(symbol, undefined, symbolExchange).catch(() => null),
     ])
       .then(([bars, tradingHours]) => {
         if (cancelled) return
@@ -399,6 +452,7 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
         const dates = sessionsWithCurrent(sessionDates(bars), tradingDate)
         const wanted = pendingDateRef.current
         const keep = wanted ? dates.lastIndexOf(wanted) : -1
+        setLoadedSymbol(symbol)
         setCurrentTradingDate(tradingDate)
         setDaily(bars)
         setSessionIndex(dates.length ? (keep >= 0 ? keep : dates.length - 1) : -1)
@@ -407,6 +461,7 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       .catch(() => {
         if (cancelled) return
         loadedSymbolRef.current = symbol
+        setLoadedSymbol(symbol)
         setCurrentTradingDate(null)
         setDaily([])
         setSessionIndex(-1)
@@ -415,7 +470,7 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     return () => {
       cancelled = true
     }
-  }, [symbol, refreshSignal])
+  }, [symbol, symbolExchange, refreshSignal, resetSymbolState])
 
   useEffect(() => {
     let cancelled = false
@@ -435,8 +490,6 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       cancelled = true
     }
   }, [])
-
-  const symbolExchange = symbolInfo?.exchange
 
   const loadGraphSeries = useCallback(
     async (interval: ChartInterval, from: string, to: string) => {
@@ -488,8 +541,9 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
   )
 
   useEffect(() => {
-    if (!daily.length || !settings.graphIndicators.length) {
-      setDailySeries([])
+    if (!symbolReady || !daily.length || !dateKey || !settings.graphIndicators.length) {
+      setDailySeries({ key: dailySeriesKey, series: [] })
+      setGraphErrors((current) => (current['1D'] ? { ...current, '1D': '' } : current))
       return
     }
     const to = (daily[sessionIndex] ?? daily[daily.length - 1]).datetime
@@ -497,20 +551,36 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     loadGraphSeries('1D', daily[0].datetime, to)
       .then(({ series, error }) => {
         if (!cancelled) {
-          setDailySeries(series)
-          setGraphError(error)
+          setDailySeries({ key: dailySeriesKey, series })
+          setGraphErrors((current) =>
+            current['1D'] === error ? current : { ...current, '1D': error },
+          )
         }
       })
-      .catch(() => {
-        if (!cancelled) setDailySeries([])
+      .catch((error) => {
+        if (!cancelled) {
+          setDailySeries({ key: dailySeriesKey, series: [] })
+          const message = errorText(error)
+          setGraphErrors((current) =>
+            current['1D'] === message ? current : { ...current, '1D': message },
+          )
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [daily, sessionIndex, loadGraphSeries, settings.graphIndicators.length])
+  }, [
+    symbolReady,
+    daily,
+    dateKey,
+    dailySeriesKey,
+    sessionIndex,
+    loadGraphSeries,
+    settings.graphIndicators.length,
+  ])
 
   useEffect(() => {
-    if (!symbol || !dateKey || !hourlyFrom) return
+    if (!symbolReady || !symbol || !dateKey || !hourlyFrom) return
     let cancelled = false
     const key = `${symbol}:${dateKey}`
     setHourly((current) => ({ ...current, status: 'loading' }))
@@ -531,24 +601,27 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     return () => {
       cancelled = true
     }
-  }, [symbol, dateKey, hourlyFrom, refreshSignal])
+  }, [symbolReady, symbol, dateKey, hourlyFrom, refreshSignal])
 
   useEffect(() => {
-    if (!symbol || !dateKey) return
+    if (!symbolReady || !symbol || !dateKey) return
     let cancelled = false
     const key = `${symbol}:${dateKey}:1min`
     setMinute((current) => ({ ...current, status: 'loading' }))
     const load = async () => {
-      const cacheKey = `${symbol}:${dateKey}`
-      let tradingHours = hoursCacheRef.current.get(cacheKey)
+      const cacheKey = `${symbol}:${symbolExchange ?? ''}:${dateKey}`
+      let tradingHours: TradingHours | null = hoursCacheRef.current.get(cacheKey) ?? null
       if (!tradingHours) {
-        tradingHours = await fetchTradingHours(symbol, dateKey)
-        hoursCacheRef.current.set(cacheKey, tradingHours)
+        tradingHours = await fetchTradingHours(symbol, dateKey, symbolExchange).catch(() => null)
+        if (tradingHours) hoursCacheRef.current.set(cacheKey, tradingHours)
       }
-      const bounded =
-        tradingHours.is_trading_day && tradingHours.trading_start_utc && tradingHours.trading_end_utc
-      const from = bounded ? (tradingHours.trading_start_utc as string) : isoDayStart(dateKey)
-      const to = bounded ? (tradingHours.trading_end_utc as string) : isoDayEnd(dateKey)
+      const bounded = Boolean(
+        tradingHours?.is_trading_day &&
+          tradingHours.trading_start_utc &&
+          tradingHours.trading_end_utc,
+      )
+      const from = bounded ? (tradingHours!.trading_start_utc as string) : isoDayStart(dateKey)
+      const to = bounded ? (tradingHours!.trading_end_utc as string) : isoDayEnd(dateKey)
       const quotes = await fetchQuotes(symbol, from, to, '1min')
       return { tradingHours, quotes }
     }
@@ -566,17 +639,19 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       })
       .catch(() => {
         if (!cancelled) {
+          setHours(null)
           setMinute({ key, date: dateKey, quotes: [], status: 'error', interval: '1min' })
         }
       })
     return () => {
       cancelled = true
     }
-  }, [symbol, dateKey, refreshSignal, live.reloadKey])
+  }, [symbolReady, symbol, symbolExchange, dateKey, refreshSignal, live.reloadKey])
 
   useEffect(() => {
-    if (!hourly.quotes.length || !settings.graphIndicators.length) {
+    if (!symbolReady || !hourly.quotes.length || !settings.graphIndicators.length) {
       setHourlySeries({ key: hourly.key, series: [] })
+      setGraphErrors((current) => (current['1h'] ? { ...current, '1h': '' } : current))
       return
     }
     const to = hourly.quotes[hourly.quotes.length - 1].datetime
@@ -585,16 +660,24 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       .then(({ series, error }) => {
         if (!cancelled) {
           setHourlySeries({ key: hourly.key, series })
-          setGraphError(error)
+          setGraphErrors((current) =>
+            current['1h'] === error ? current : { ...current, '1h': error },
+          )
         }
       })
-      .catch(() => {
-        if (!cancelled) setHourlySeries({ key: hourly.key, series: [] })
+      .catch((error) => {
+        if (!cancelled) {
+          setHourlySeries({ key: hourly.key, series: [] })
+          const message = errorText(error)
+          setGraphErrors((current) =>
+            current['1h'] === message ? current : { ...current, '1h': message },
+          )
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [hourly.key, hourly.quotes, loadGraphSeries, settings.graphIndicators.length])
+  }, [symbolReady, hourly.key, hourly.quotes, loadGraphSeries, settings.graphIndicators.length])
 
   const minuteSeriesFrom = minuteSeriesBars.length
     ? warmupFrom(
@@ -612,8 +695,9 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     : ''
 
   useEffect(() => {
-    if (!minuteSeriesFrom || !settings.graphIndicators.length) {
+    if (!symbolReady || !minuteSeriesFrom || !settings.graphIndicators.length) {
       setMinuteSeries({ key: minuteSeriesKey, series: [] })
+      setGraphErrors((current) => (current.M1 ? { ...current, M1: '' } : current))
       return
     }
     let cancelled = false
@@ -621,19 +705,35 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       .then(({ series, error }) => {
         if (!cancelled) {
           setMinuteSeries({ key: minuteSeriesKey, series })
-          setGraphError(error)
+          setGraphErrors((current) =>
+            current.M1 === error ? current : { ...current, M1: error },
+          )
         }
       })
-      .catch(() => {
-        if (!cancelled) setMinuteSeries({ key: minuteSeriesKey, series: [] })
+      .catch((error) => {
+        if (!cancelled) {
+          setMinuteSeries({ key: minuteSeriesKey, series: [] })
+          const message = errorText(error)
+          setGraphErrors((current) =>
+            current.M1 === message ? current : { ...current, M1: message },
+          )
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [minuteSeriesKey, minuteSeriesFrom, minuteSeriesTo, minuteInterval, loadGraphSeries, settings.graphIndicators.length])
+  }, [
+    symbolReady,
+    minuteSeriesKey,
+    minuteSeriesFrom,
+    minuteSeriesTo,
+    minuteInterval,
+    loadGraphSeries,
+    settings.graphIndicators.length,
+  ])
 
   useEffect(() => {
-    if (!symbol || !firstSession) return
+    if (!symbolReady || !symbol || !firstSession) return
     let cancelled = false
     setNotesState('loading')
     fetchSessionNotes({ symbol, date_from: firstSession })
@@ -648,7 +748,7 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
     return () => {
       cancelled = true
     }
-  }, [symbol, firstSession, notesVersion, refreshSignal])
+  }, [symbolReady, symbol, firstSession, notesVersion, refreshSignal])
 
   const goToIndex = useCallback(
     (index: number) => {
@@ -807,11 +907,30 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
 
   const onIndicatorMenu = useCallback(
     (chartInterval: ChartInterval, instanceId: string, anchor: HTMLElement) => {
-      indMenuAnchorRef.current = anchor
-      setIndMenu({ instanceId, chartInterval })
+      indMenuLegendRef.current = anchor.closest<HTMLElement>('.legend')
+      indMenuIdRef.current = instanceId
+      const rect = anchor.getBoundingClientRect()
+      setIndMenu({
+        instanceId,
+        chartInterval,
+        rect: {
+          top: rect.top,
+          left: rect.left,
+          right: rect.right,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        },
+      })
     },
     [],
   )
+
+  const closeIndMenu = useCallback(() => {
+    indMenuLegendRef.current = null
+    indMenuIdRef.current = ''
+    setIndMenu(null)
+  }, [])
 
   const visibleSelections = useMemo(
     () => settings.graphIndicators.filter((entry) => entry.visible),
@@ -866,7 +985,10 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
 
   const chartInputs = useMemo<ChartSeriesInput[]>(
     () => [
-      { interval: '1D', renders: dailySeries },
+      {
+        interval: '1D',
+        renders: dailySeries.key === dailySeriesKey ? dailySeries.series : [],
+      },
       {
         interval: '1h',
         renders: hourlySeries.key === hourly.key ? hourlySeries.series : [],
@@ -876,7 +998,15 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
         renders: minuteSeries.key === minuteSeriesKey ? minuteSeries.series : [],
       },
     ],
-    [dailySeries, hourlySeries, hourly.key, minuteSeries, minuteSeriesKey, minuteInterval],
+    [
+      dailySeries,
+      dailySeriesKey,
+      hourlySeries,
+      hourly.key,
+      minuteSeries,
+      minuteSeriesKey,
+      minuteInterval,
+    ],
   )
 
   const dailyRenders = useMemo(
@@ -1181,27 +1311,29 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
       {menuInstance ? (
         <DayPopover
           anchorRef={indMenuAnchorRef}
+          fallbackRect={indMenu?.rect ?? null}
           align="start"
-          onClose={() => setIndMenu(null)}
+          onClose={closeIndMenu}
         >
           <IndicatorTfMenu
             label={menuDefinition?.name ?? menuInstance.code}
             timeframe={indicatorTimeframe(menuInstance)}
             minuteInterval={minuteInterval}
             status={indicatorStates.get(menuInstance.instanceId)}
+            intradayOnly={isIntradayOnly(menuInstance.code, menuInstance.params)}
             visible={menuInstance.visible}
             chartInterval={indMenu?.chartInterval ?? minuteInterval}
             onTimeframe={(next) => {
               onIndicatorTimeframe(menuInstance.instanceId, next)
-              setIndMenu(null)
+              closeIndMenu()
             }}
             onVisible={(next) => {
               onIndicatorVisible(menuInstance.instanceId, next)
-              setIndMenu(null)
+              closeIndMenu()
             }}
             onRemove={() => {
               onRemoveIndicator(menuInstance.instanceId)
-              setIndMenu(null)
+              closeIndMenu()
             }}
           />
         </DayPopover>
@@ -1223,18 +1355,6 @@ export function DayMode({ refreshSignal }: { refreshSignal: number }) {
             setConfirmClear(false)
           }}
         />
-      ) : null}
-
-      {toast ? (
-        <div className="day-toasts" role="status" aria-live="polite">
-          <div className="toast" key={toast.id}>
-            <span className="t-ico">
-              <InfoIcon size={13} strokeWidth={2} />
-            </span>
-            {toast.text}
-            {toast.sub ? <small>{toast.sub}</small> : null}
-          </div>
-        </div>
       ) : null}
     </div>
   )

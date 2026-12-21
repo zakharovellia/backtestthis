@@ -600,10 +600,17 @@ export function filterEvents(events: BacktestEvent[], filter: EventFilterState):
 export function filterTrades(trades: BacktestTrade[], filter: TradeFilterState): BacktestTrade[] {
   return trades.filter((trade) => {
     if (filter.side !== 'all' && trade.side !== filter.side) return false
-    if (filter.result === 'win' && trade.pnlPct < 0) return false
+    if (filter.result === 'win' && trade.pnlPct <= 0) return false
     if (filter.result === 'loss' && trade.pnlPct >= 0) return false
     return true
   })
+}
+
+export function compareTimestamps(a: string, b: string): number {
+  const ta = Date.parse(a)
+  const tb = Date.parse(b)
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb
+  return a.localeCompare(b)
 }
 
 export type TradeSortKey = 'ordinal' | 'entryTime' | 'exitTime' | 'pnlPct' | 'bars'
@@ -617,28 +624,40 @@ export function sortTrades(
   return trades.slice().sort((a, b) => {
     if (key === 'pnlPct') return (a.pnlPct - b.pnlPct) * sign
     if (key === 'bars') return ((a.bars ?? 0) - (b.bars ?? 0)) * sign
-    if (key === 'entryTime') return a.entryTime.localeCompare(b.entryTime) * sign
-    if (key === 'exitTime') return a.exitTime.localeCompare(b.exitTime) * sign
+    if (key === 'entryTime') return compareTimestamps(a.entryTime, b.entryTime) * sign
+    if (key === 'exitTime') return compareTimestamps(a.exitTime, b.exitTime) * sign
     return (a.ordinal - b.ordinal) * sign
   })
 }
 
 export function intervalForTimeframe(timeframe: string): string {
-  switch (timeframe.toUpperCase()) {
+  switch (timeframe.trim().toUpperCase()) {
     case 'M1':
+    case '1MIN':
       return '1min'
+    case 'M3':
+    case '3MIN':
+      return '3min'
     case 'M5':
+    case '5MIN':
       return '5min'
     case 'M15':
+    case '15MIN':
       return '15min'
     case 'M30':
+    case '30MIN':
       return '30min'
     case 'H1':
+    case '1H':
       return '1h'
     case 'H2':
+    case '2H':
       return '2h'
     case 'H4':
+    case '4H':
       return '4h'
+    case 'D1':
+    case '1D':
     default:
       return '1D'
   }
@@ -752,6 +771,12 @@ export function waveLines(segment: WaveSegment): WaveLines {
 
 export function segmentCoversTime(segment: WaveSegment, time: string): boolean {
   if (!segment.armedAt || !segment.endedAt) return false
+  const target = Date.parse(time)
+  const start = Date.parse(segment.armedAt)
+  const end = Date.parse(segment.endedAt)
+  if (!Number.isNaN(target) && !Number.isNaN(start) && !Number.isNaN(end)) {
+    return target >= start && target <= end
+  }
   return time >= segment.armedAt && time <= segment.endedAt
 }
 
@@ -787,8 +812,11 @@ export function nearestMarker(
 
 function csvCell(value: string | number | null): string {
   if (value === null) return ''
-  const raw = String(value)
-  return /[",\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw
+  let raw = String(value)
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(raw)) {
+    raw = `'${raw}`
+  }
+  return /[",\r\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw
 }
 
 export type PeriodPreset = '1m' | '3m' | '6m' | 'ytd' | '1y' | 'all'
@@ -798,7 +826,11 @@ export const PERIOD_PRESETS: PeriodPreset[] = ['1m', '3m', '6m', 'all']
 function shiftMonths(isoDate: string, months: number): string {
   const [year, month, day] = isoDate.split('-').map((part) => Number(part))
   if (!year || !month || !day) return isoDate
-  const shifted = new Date(Date.UTC(year, month - 1 + months, day))
+  const targetMonthStart = new Date(Date.UTC(year, month - 1 + months, 1))
+  const targetYear = targetMonthStart.getUTCFullYear()
+  const targetMonth = targetMonthStart.getUTCMonth()
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate()
+  const shifted = new Date(Date.UTC(targetYear, targetMonth, Math.min(day, lastDay)))
   return shifted.toISOString().slice(0, 10)
 }
 

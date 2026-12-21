@@ -14,13 +14,16 @@ apiClient.interceptors.request.use((config) => {
 })
 
 export function effectiveApiBaseUrl(override: string): string {
-  if (override) return override
-  return import.meta.env.VITE_API_URL || ''
+  const raw = override || import.meta.env.VITE_API_URL || ''
+  return raw.trim().replace(/\/+$/, '')
 }
 
 export async function pingHealth(): Promise<number> {
   const started = performance.now()
-  await apiClient.get('/health', { timeout: 10000 })
+  const { data } = await apiClient.get<{ status?: unknown }>('/health', { timeout: 10000 })
+  if (typeof data !== 'object' || data === null || data.status !== 'healthy') {
+    throw new Error('Unexpected health response')
+  }
   return Math.round(performance.now() - started)
 }
 

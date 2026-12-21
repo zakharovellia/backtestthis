@@ -127,3 +127,34 @@ test('stores saved before shared levels still load', () => {
   const mixed = drawings.normalizeDrawingsStore({ levels: { SBER: [level, trend] } })
   assert.deepEqual(mixed.levels.SBER, [level])
 })
+
+test('normalizeDrawingsStore rejects non-finite prices and invalid timestamps', () => {
+  const normalized = drawings.normalizeDrawingsStore({
+    levels: {
+      SBER: [
+        level,
+        { id: 'nan-level', kind: 'level', price: Number.NaN },
+        { id: 'inf-level', kind: 'level', price: Number.POSITIVE_INFINITY },
+      ],
+    },
+    H1: {
+      'SBER:2026-03-11': [
+        trend,
+        {
+          id: 'bad-time',
+          kind: 'trend',
+          from: { time: 'not-a-date', price: 100 },
+          to: { time: '2026-03-11T12:00:00Z', price: 105 },
+        },
+        {
+          id: 'bad-price',
+          kind: 'zone',
+          from: { time: '2026-03-10T10:00:00Z', price: Number.NaN },
+          to: { time: '2026-03-11T12:00:00Z', price: 105 },
+        },
+      ],
+    },
+  })
+  assert.deepEqual(normalized.levels.SBER, [level])
+  assert.deepEqual(normalized.H1['SBER:2026-03-11'], [trend])
+})

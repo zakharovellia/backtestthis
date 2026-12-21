@@ -5,6 +5,7 @@ import {
   parseBacktestResult,
   parseBacktestRun,
   parseBacktestRuns,
+  parseBacktestStatus,
   parseEventsPage,
   type BacktestResult,
   type BacktestRun,
@@ -111,12 +112,16 @@ export async function startBacktest(payload: StartBacktestPayload): Promise<Star
   const record = isRecord(data) ? data : {}
   const runIds = stringList(record.run_ids)
   const runId = typeof record.run_id === 'string' ? record.run_id : runIds[0] ?? ''
+  const resolvedRunIds = runIds.length ? runIds : runId ? [runId] : []
+  if (!runId || !resolvedRunIds.length) {
+    throw new Error('Invalid StartBacktest response')
+  }
   return {
     batchId: typeof record.batch_id === 'string' ? record.batch_id : '',
     runId,
-    runIds: runIds.length ? runIds : runId ? [runId] : [],
+    runIds: resolvedRunIds,
     versionHash: typeof record.version_hash === 'string' ? record.version_hash : payload.versionHash,
-    status: 'pending',
+    status: typeof record.status === 'string' ? parseBacktestStatus(record.status) : 'pending',
   }
 }
 

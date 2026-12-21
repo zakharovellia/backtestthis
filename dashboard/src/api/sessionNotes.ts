@@ -36,11 +36,11 @@ export interface UpdateSessionNoteInput {
 export async function fetchSessionNotes(
   filters: SessionNoteFilters = {},
 ): Promise<SessionNote[]> {
-  const { data } = await apiClient.get<{ notes: SessionNote[] }>(
+  const { data } = await apiClient.get<{ notes?: SessionNote[] }>(
     '/api/FetchSessionNotes',
     { params: filters },
   )
-  return data.notes ?? []
+  return Array.isArray(data?.notes) ? data.notes : []
 }
 
 export async function createSessionNote(

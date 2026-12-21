@@ -31,7 +31,7 @@ import {
 const MODE_ICONS = { day: CandlesIcon, backtest: FlaskIcon, live: LiveIcon } as const
 
 export function DashboardPage() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const { user } = useAuth()
   const { settings } = useSettings()
   const role = roleOf(user)
@@ -75,13 +75,13 @@ export function DashboardPage() {
 
   useLayoutEffect(() => {
     measureThumb()
-  }, [effectiveMode, measureThumb])
+  }, [effectiveMode, locale, modes, measureThumb])
 
   const selectMode = useCallback((next: DashboardMode) => {
     setActiveMode(next)
     setSettingsOpen(false)
     if (window.location.hash !== modeHash(next)) {
-      window.history.replaceState(null, '', modeHash(next))
+      window.history.replaceState(window.history.state, '', modeHash(next))
     }
   }, [])
 
@@ -93,7 +93,7 @@ export function DashboardPage() {
         return
       }
       if (next && window.location.hash !== modeHash(effectiveMode)) {
-        window.history.replaceState(null, '', modeHash(effectiveMode))
+        window.history.replaceState(window.history.state, '', modeHash(effectiveMode))
       }
     }
     window.addEventListener('hashchange', handleHashChange)
@@ -108,7 +108,7 @@ export function DashboardPage() {
 
   useEffect(() => {
     if (window.location.hash !== modeHash(effectiveMode)) {
-      window.history.replaceState(null, '', modeHash(effectiveMode))
+      window.history.replaceState(window.history.state, '', modeHash(effectiveMode))
     }
   }, [effectiveMode])
 
@@ -116,6 +116,9 @@ export function DashboardPage() {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return
       if (settingsOpen || hotkeysOpen || aboutOpen || templatesOpen) return
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+        return
+      }
       const target = event.target as HTMLElement | null
       if (
         target &&

@@ -223,13 +223,21 @@ export function ResultsDashboard({
 
   const applyTradeFilter = (id: 'all' | 'long' | 'short' | 'win' | 'loss') => {
     if (id === 'long' || id === 'short') {
-      setFilter((current) => ({ ...current, side: id }))
+      setFilter((current) => ({ ...current, side: current.side === id ? 'all' : id }))
     } else if (id === 'win' || id === 'loss') {
-      setFilter((current) => ({ ...current, result: id }))
+      setFilter((current) => ({ ...current, result: current.result === id ? 'all' : id }))
     } else {
       setFilter({ side: 'all', result: 'all' })
     }
   }
+
+  const isTradeFilterActive = (id: 'all' | 'long' | 'short' | 'win' | 'loss'): boolean =>
+    id === 'all'
+      ? filter.side === 'all' && filter.result === 'all'
+      : filter.side === id || filter.result === id
+
+  const ariaSortOf = (key: TradeSortKey): 'ascending' | 'descending' | 'none' =>
+    sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'
 
   const renderKpi = (code: string, kind: KpiKind): string => {
     const value = result.kpis[code] ?? null
@@ -439,19 +447,20 @@ export function ResultsDashboard({
           </span>
           <div className="grow" />
           <div className="segmented" role="group" aria-label={t('bt.trades.title')}>
-            {TRADE_FILTERS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={
-                  filter.side === item.id || filter.result === item.id ? 'is-active' : undefined
-                }
-                aria-pressed={filter.side === item.id || filter.result === item.id}
-                onClick={() => applyTradeFilter(item.id)}
-              >
-                {t(item.labelKey)}
-              </button>
-            ))}
+            {TRADE_FILTERS.map((item) => {
+              const active = isTradeFilterActive(item.id)
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={active ? 'is-active' : undefined}
+                  aria-pressed={active}
+                  onClick={() => applyTradeFilter(item.id)}
+                >
+                  {t(item.labelKey)}
+                </button>
+              )
+            })}
           </div>
         </div>
         {visibleTrades.length ? (
@@ -459,15 +468,55 @@ export function ResultsDashboard({
             <table className="bt-table">
               <thead>
                 <tr>
-                  <th onClick={() => toggleSort('ordinal')}>{t('bt.table.n')}</th>
+                  <th aria-sort={ariaSortOf('ordinal')}>
+                    <button
+                      type="button"
+                      className="bt-th-sort"
+                      onClick={() => toggleSort('ordinal')}
+                    >
+                      {t('bt.table.n')}
+                    </button>
+                  </th>
                   <th>{t('bt.table.symbol')}</th>
                   <th>{t('bt.table.side')}</th>
-                  <th onClick={() => toggleSort('entryTime')}>{t('bt.table.entry')}</th>
+                  <th aria-sort={ariaSortOf('entryTime')}>
+                    <button
+                      type="button"
+                      className="bt-th-sort"
+                      onClick={() => toggleSort('entryTime')}
+                    >
+                      {t('bt.table.entry')}
+                    </button>
+                  </th>
                   <th>{t('bt.table.entryPrice')}</th>
-                  <th onClick={() => toggleSort('exitTime')}>{t('bt.table.exit')}</th>
+                  <th aria-sort={ariaSortOf('exitTime')}>
+                    <button
+                      type="button"
+                      className="bt-th-sort"
+                      onClick={() => toggleSort('exitTime')}
+                    >
+                      {t('bt.table.exit')}
+                    </button>
+                  </th>
                   <th>{t('bt.table.exitPrice')}</th>
-                  <th onClick={() => toggleSort('pnlPct')}>{t('bt.table.pnl')}</th>
-                  <th onClick={() => toggleSort('bars')}>{t('bt.table.bars')}</th>
+                  <th aria-sort={ariaSortOf('pnlPct')}>
+                    <button
+                      type="button"
+                      className="bt-th-sort"
+                      onClick={() => toggleSort('pnlPct')}
+                    >
+                      {t('bt.table.pnl')}
+                    </button>
+                  </th>
+                  <th aria-sort={ariaSortOf('bars')}>
+                    <button
+                      type="button"
+                      className="bt-th-sort"
+                      onClick={() => toggleSort('bars')}
+                    >
+                      {t('bt.table.bars')}
+                    </button>
+                  </th>
                 </tr>
               </thead>
               <tbody>

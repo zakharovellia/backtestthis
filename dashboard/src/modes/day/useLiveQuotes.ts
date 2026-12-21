@@ -14,31 +14,52 @@ import {
 
 export const INDICATOR_THROTTLE_MS = 1000
 
-export function useThrottledValue<T>(value: T, intervalMs: number): T {
-  const [throttled, setThrottled] = useState(value)
+export function useThrottledValue<T>(
+  value: T,
+  intervalMs: number,
+  resetKey?: string,
+): T {
+  const [throttled, setThrottled] = useState<{ key: string | undefined; value: T }>(() => ({
+    key: resetKey,
+    value,
+  }))
   const latest = useRef(value)
+  const keyRef = useRef(resetKey)
   const timer = useRef<number | undefined>(undefined)
   const lastAt = useRef(0)
 
   useEffect(
     () => () => {
-      if (timer.current !== undefined) window.clearTimeout(timer.current)
+      if (timer.current !== undefined) {
+        window.clearTimeout(timer.current)
+        timer.current = undefined
+      }
     },
     [],
   )
 
   useEffect(() => {
     latest.current = value
+    if (keyRef.current !== resetKey) {
+      keyRef.current = resetKey
+      if (timer.current !== undefined) {
+        window.clearTimeout(timer.current)
+        timer.current = undefined
+      }
+      lastAt.current = Date.now()
+      setThrottled({ key: resetKey, value })
+      return
+    }
     if (timer.current !== undefined) return
     const wait = Math.max(0, intervalMs - (Date.now() - lastAt.current))
     timer.current = window.setTimeout(() => {
       timer.current = undefined
       lastAt.current = Date.now()
-      setThrottled(latest.current)
+      setThrottled({ key: keyRef.current, value: latest.current })
     }, wait)
-  }, [value, intervalMs])
+  }, [value, intervalMs, resetKey])
 
-  return throttled
+  return throttled.key === resetKey ? throttled.value : value
 }
 
 export interface LiveQuotes {
@@ -47,45 +68,68 @@ export interface LiveQuotes {
   reloadKey: number
 }
 
-export function useLiveQuotes(symbol: string, enabled: boolean): LiveQuotes {
+export function useLiveQuotes(
+  symbol: string,
+  enabled: boolean,
+  exchange?: string,
+  resetKey?: string,
+): LiveQuotes {
   const [bars, setBars] = useState<Quote[]>([])
-  const [mode, setMode] = useState<LiveFeedMode>('off')
+  const [mode, setMode] = useState<LiveFeedMode>(() => (enabled && symbol ? 'stream' : 'off'))
   const [reloadKey, setReloadKey] = useState(0)
   const symbolRef = useRef(symbol)
+  const resetKeyRef = useRef(resetKey)
+  const exchangeRef = useRef(exchange)
+  exchangeRef.current = exchange
   const newestRef = useRef<string | null>(null)
-  const modeRef = useRef<LiveFeedMode>('off')
+  const modeRef = useRef<LiveFeedMode>(mode)
 
   useEffect(() => {
-    if (symbolRef.current === symbol) return
+    const contextChanged = symbolRef.current !== symbol || resetKeyRef.current !== resetKey
     symbolRef.current = symbol
-    newestRef.current = null
-    setBars([])
-    setReloadKey((value) => value + 1)
-  }, [symbol])
-
-  useEffect(() => {
-    if (enabled) return
-    newestRef.current = null
-    setBars([])
-    setMode('off')
-  }, [enabled])
+    resetKeyRef.current = resetKey
+    if (!enabled || !symbol) {
+      newestRef.current = null
+      setBars([])
+      setMode('off')
+      return
+    }
+    if (contextChanged) {
+      newestRef.current = null
+      setBars([])
+      setMode('stream')
+      return
+    }
+    setMode((current) => (current === 'off' ? 'stream' : current))
+  }, [symbol, enabled, resetKey])
 
   useEffect(() => {
     const previous = modeRef.current
     modeRef.current = mode
-    if (previous === 'off' || previous === mode) return
-    setReloadKey((value) => value + 1)
+    if (previous === 'polling' && mode === 'stream') {
+      newestRef.current = null
+      setBars([])
+      setReloadKey((value) => value + 1)
+    }
   }, [mode])
 
   useEffect(() => {
-    if (!enabled || !symbol) return
+    if (!enabled || !symbol || mode === 'off') return
     let cancelled = false
     const controller = new AbortController()
 
     const push = (bar: Quote) => {
       const newest = newestRef.current
-      newestRef.current = bar.datetime
-      if (isMinuteGap(newest, bar.datetime)) setReloadKey((value) => value + 1)
+      const nextMs = Date.parse(bar.datetime)
+      const newestMs = newest ? Date.parse(newest) : Number.NEGATIVE_INFINITY
+      if (Number.isFinite(nextMs) && nextMs >= newestMs) {
+        newestRef.current = bar.datetime
+      }
+      if (isMinuteGap(newest, bar.datetime)) {
+        setBars([])
+        setReloadKey((value) => value + 1)
+        return
+      }
       setBars((current) => mergeLiveBars(current, [bar]))
     }
 
@@ -93,7 +137,7 @@ export function useLiveQuotes(symbol: string, enabled: boolean): LiveQuotes {
       let timer: number | undefined
       const tick = async () => {
         try {
-          const quote = await fetchLastQuote(symbol, '1min', true)
+          const quote = await fetchLastQuote(symbol, '1min', true, exchangeRef.current)
           if (!cancelled && quote) push(quote)
         } catch (error) {
           if (classifyLiveFailure(error) === 'unauthorized') {

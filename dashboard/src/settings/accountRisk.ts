@@ -100,11 +100,15 @@ export function riskPayload(patch: AccountRiskPatch): Omit<UpdateAccountPayload,
     max_daily_loss_pct?: number | null
     max_positions?: number | null
   } = {}
-  if (patch.riskPct !== undefined) payload.risk_pct = patch.riskPct
+  if (patch.riskPct !== undefined) payload.risk_pct = clampRiskPct(patch.riskPct)
   if (patch.maxDailyLossPct !== undefined) {
-    payload.max_daily_loss_pct = patch.maxDailyLossPct
+    payload.max_daily_loss_pct =
+      patch.maxDailyLossPct === null ? null : clampMaxDailyLossPct(patch.maxDailyLossPct)
   }
-  if (patch.maxPositions !== undefined) payload.max_positions = patch.maxPositions
+  if (patch.maxPositions !== undefined) {
+    payload.max_positions =
+      patch.maxPositions === null ? null : clampMaxPositions(patch.maxPositions)
+  }
   return payload
 }
 

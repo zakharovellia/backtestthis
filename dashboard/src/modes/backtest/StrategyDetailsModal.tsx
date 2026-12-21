@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   fetchStrategyVersion,
@@ -36,6 +36,18 @@ export function StrategyDetailsModal({
   const [version, setVersion] = useState<StrategyVersion | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const isOpen = Boolean(strategy)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    dialogRef.current?.focus()
+    return () => {
+      previousFocus?.focus?.()
+    }
+  }, [isOpen])
 
   useEffect(() => {
     if (!strategy) return
@@ -90,10 +102,15 @@ export function StrategyDetailsModal({
   const copyLink = () => {
     const url = `${window.location.origin}${window.location.pathname}?strategy=${encodeURIComponent(strategy.id)}#backtest`
     const done = () => toast({ title: t('sd.linkCopied' as TranslationKey), type: 'success' })
+    const fail = (caught?: unknown) =>
+      toast({
+        title: caught ? apiErrorMessage(caught) : t('bt.error' as TranslationKey),
+        type: 'error',
+      })
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(url).then(done).catch(done)
+      navigator.clipboard.writeText(url).then(done).catch(fail)
     } else {
-      done()
+      fail()
     }
   }
 
@@ -102,7 +119,14 @@ export function StrategyDetailsModal({
 
   return createPortal(
     <div className="bt-modal-backdrop ns-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="bt-modal sd-modal" role="dialog" aria-modal="true" aria-labelledby="sd-title">
+      <div
+        className="bt-modal sd-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sd-title"
+        ref={dialogRef}
+        tabIndex={-1}
+      >
         <header className="bt-modal-head ns-head">
           <div className="bt-modal-title">
             <b id="sd-title">{strategy.name}</b>

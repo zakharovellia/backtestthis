@@ -1,6 +1,6 @@
 .dashboard-page:has(.day-mode) .dashboard-main {
   max-width: none;
-  padding: 14px 16px 16px;
+  padding: var(--space-page, 14px) calc(var(--space-page, 14px) + 2px) calc(var(--space-page, 14px) + 2px);
   gap: 0;
 }
 
@@ -40,6 +40,14 @@
   color: var(--label-3);
 }
 
+/* Obsidian Glass surface refinement: replace the loud gradient mask ring with
+   a whisper-thin 1px border and subtle top specular highlight. */
+.day-toolbar.glass::before,
+.day-mode .pane.glass::before,
+.day-mode .inspector.glass::before {
+  display: none;
+}
+
 /* ---------- buttons ---------- */
 
 .day-mode .btn.plain,
@@ -47,11 +55,12 @@
   background: transparent;
   box-shadow: none;
   color: var(--label-2);
+  transition: background 0.15s var(--ease), color 0.15s var(--ease), transform 0.1s;
 }
 
 .day-mode .btn.plain:hover,
 .day-popover .btn.plain:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.065);
   color: var(--label);
 }
 
@@ -103,8 +112,9 @@
   flex: none;
   padding: 2px;
   border-radius: 9px;
-  background: rgba(118, 118, 128, 0.2);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.05);
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  box-shadow: none;
 }
 
 .day-mode .seg button {
@@ -121,7 +131,7 @@
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
-  transition: color 0.2s, background 0.2s, box-shadow 0.2s;
+  transition: color 0.15s var(--ease), background 0.15s var(--ease), box-shadow 0.15s var(--ease);
 }
 
 .day-mode .seg button:hover {
@@ -130,8 +140,8 @@
 
 .day-mode .seg button.on {
   color: var(--label);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.21), rgba(255, 255, 255, 0.12));
-  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .day-mode .seg.icons button {
@@ -155,14 +165,17 @@
   align-items: center;
   gap: 10px;
   padding: 7px 10px;
-  border-radius: 15px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(24, 25, 31, 0.9), rgba(16, 17, 22, 0.88));
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .day-toolbar .tb-sep {
   flex: none;
-  width: 0.5px;
-  height: 22px;
-  background: rgba(255, 255, 255, 0.12);
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.085);
 }
 
 .day-toolbar .inst-btn {
@@ -172,17 +185,18 @@
   align-items: center;
   gap: 10px;
   padding: 0 10px 0 5px;
-  border: 0;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.045);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   color: var(--label);
   text-align: left;
-  transition: background 0.15s;
+  transition: background 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
 .day-toolbar .inst-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.12);
 }
 
 .day-toolbar .inst-btn svg {
@@ -206,16 +220,16 @@
 }
 
 .day-toolbar .ex-tag {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: inline-grid;
   place-items: center;
   border-radius: 50%;
   background: linear-gradient(145deg, var(--ava), color-mix(in srgb, var(--ava) 62%, black));
   color: var(--label);
-  font-size: 8.5px;
+  font-size: 9.5px;
   font-weight: 700;
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.3);
 }
 
 .day-toolbar .sess-nav {
@@ -229,19 +243,20 @@
   min-width: 214px;
   height: 38px;
   padding: 0 12px;
-  border: 0;
-  border-radius: 11px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
   color: var(--label);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  transition: background 0.15s;
+  transition: background 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
 .day-toolbar .sess-date:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.075);
 }
 
 .day-toolbar .sess-date b {
@@ -250,11 +265,13 @@
   gap: 6px;
   font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .day-toolbar .sess-date small {
   color: var(--label-3);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .day-toolbar .sess-date .nd {
@@ -279,15 +296,17 @@
 .day-toolbar .qs small {
   display: block;
   color: var(--label-3);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
+  line-height: 1.25;
 }
 
 .day-toolbar .qs b {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 /* ---------- body ---------- */
@@ -296,7 +315,7 @@
   flex: 1;
   min-height: 0;
   display: flex;
-  margin-top: 12px;
+  margin-top: var(--space-gap, 12px);
 }
 
 .day-charts {
@@ -305,7 +324,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
+  gap: var(--space-gap, 12px);
 }
 
 .day-mode .pane {
@@ -314,6 +333,14 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: rgba(17, 18, 23, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  transition: border-color 0.15s var(--ease);
+}
+
+.day-mode .pane:hover {
+  border-color: rgba(255, 255, 255, 0.11);
 }
 
 .day-mode .pane-D1 {
@@ -351,7 +378,8 @@
   align-items: center;
   gap: 8px;
   padding: 0 8px 0 14px;
-  border-bottom: 0.5px solid rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   user-select: none;
 }
 
@@ -365,11 +393,13 @@
 .day-mode .tf-badge {
   padding: 2px 6px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.065);
   color: var(--label-2);
   font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
 }
 
 .day-mode .pane-sub {
@@ -379,6 +409,7 @@
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .day-mode .pane-actions {
@@ -398,7 +429,7 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
 }
 
 .day-mode .pane-body .lwc-host {
@@ -442,7 +473,7 @@
   color: var(--label-3);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
   pointer-events: none;
 }
 
@@ -484,6 +515,7 @@
   pointer-events: auto;
   cursor: pointer;
   border: 0;
+  border-radius: 4px;
   background: none;
   padding: 0;
   font: inherit;
@@ -506,25 +538,25 @@
   padding: 1px 6px;
   border-radius: 999px;
   color: var(--label-3);
-  font-size: 10px;
+  font-size: 10.5px;
   line-height: 15px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.09);
   white-space: nowrap;
 }
 
 .day-mode .lg-tf.auto-ghost {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.065);
 }
 
 .day-mode .lg-tf.is-pinned {
-  background: rgba(10, 132, 255, 0.28);
+  background: rgba(10, 132, 255, 0.26);
   color: #9cd0ff;
 }
 
 .day-mode .lg-tf.is-warn {
-  background: rgba(255, 159, 10, 0.24);
+  background: rgba(255, 159, 10, 0.22);
   color: #ffd48a;
 }
 
@@ -556,7 +588,7 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background: rgba(10, 132, 255, 0.3);
+  background: rgba(10, 132, 255, 0.28);
   color: #9cd0ff;
   font-size: 10.5px;
   font-weight: 600;
@@ -581,8 +613,34 @@
   pointer-events: none;
 }
 
+.day-mode .pane-state-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(18, 19, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+}
+
 .day-mode .pane-state.is-error {
   color: var(--red-t);
+}
+
+.day-mode .pane-state.is-error .pane-state-inner {
+  border-color: rgba(255, 69, 58, 0.22);
+  background: rgba(42, 16, 18, 0.72);
+}
+
+.day-mode .day-spinner {
+  display: inline-block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 1.5px solid rgba(235, 235, 245, 0.18);
+  border-top-color: var(--blue-t);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
 }
 
 .day-mode .block-error.pane {
@@ -597,15 +655,15 @@
 }
 
 .day-banner.is-error {
-  background: rgba(255, 69, 58, 0.1);
+  background: rgba(255, 69, 58, 0.09);
   color: var(--red-t);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 69, 58, 0.28);
+  border: 1px solid rgba(255, 69, 58, 0.26);
 }
 
 .day-banner.is-empty {
-  background: var(--fill-3);
+  background: rgba(255, 255, 255, 0.04);
   color: var(--label-2);
-  box-shadow: inset 0 0 0 0.5px var(--label-4);
+  border: 1px solid rgba(255, 255, 255, 0.075);
 }
 
 /* ---------- inspector ---------- */
@@ -613,16 +671,20 @@
 .day-mode .inspector {
   flex: none;
   width: 312px;
-  margin-left: 12px;
+  margin-left: var(--space-gap, 12px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: rgba(17, 18, 23, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.055);
   transition: width 0.32s var(--ease), margin 0.32s var(--ease), opacity 0.25s;
 }
 
 .day-mode .inspector.closed {
   width: 0;
   margin-left: 0;
+  border-width: 0;
   opacity: 0;
   pointer-events: none;
 }
@@ -631,12 +693,14 @@
   flex: 1;
   width: 312px;
   overflow: auto;
-  padding: 14px 14px 18px;
+  padding: var(--pad-card, 16px);
   scrollbar-width: thin;
 }
 
 .day-mode .insp-sec + .insp-sec {
   margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .day-mode .sec-title {
@@ -644,7 +708,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 9px;
+  margin-bottom: 10px;
   color: var(--label-3);
   font-size: 11px;
   font-weight: 600;
@@ -666,15 +730,16 @@
 }
 
 .day-mode .big-price b {
-  font-size: 26px;
+  font-size: 27px;
   font-weight: 600;
-  letter-spacing: -0.025em;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
 }
 
 .day-mode .big-price span {
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
@@ -682,16 +747,17 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 1px;
-  margin-top: 12px;
+  margin-top: 13px;
   overflow: hidden;
-  border-radius: 12px;
-  background: var(--sep);
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .day-mode .stat-grid > div {
   min-width: 0;
-  padding: 8px 11px;
-  background: rgba(32, 33, 38, 0.96);
+  padding: 9px 11px;
+  background: rgba(22, 23, 29, 0.96);
 }
 
 .day-mode .stat-grid > div.wide {
@@ -702,14 +768,15 @@
   display: block;
   color: var(--label-3);
   font-size: 10.5px;
+  line-height: 1.3;
 }
 
 .day-mode .stat-grid b {
   display: block;
-  margin-top: 1px;
+  margin-top: 2px;
   overflow: hidden;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -721,24 +788,24 @@
 
 .day-mode .range-bar .track {
   position: relative;
-  height: 6px;
+  height: 5px;
   border-radius: 6px;
-  background: linear-gradient(90deg, rgba(255, 69, 58, 0.45), rgba(255, 255, 255, 0.12) 50%, rgba(48, 209, 88, 0.45));
+  background: linear-gradient(90deg, rgba(255, 69, 58, 0.42), rgba(255, 255, 255, 0.1) 50%, rgba(48, 209, 88, 0.42));
 }
 
 .day-mode .range-bar .mk {
   position: absolute;
   top: 50%;
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   transform: translate(-50%, -50%);
-  box-shadow: 0 0 0 2px rgba(36, 37, 42, 1);
+  box-shadow: 0 0 0 2px rgba(17, 18, 23, 1);
 }
 
 .day-mode .range-bar .mk.o {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   background: rgba(174, 174, 178, 1);
 }
 
@@ -769,26 +836,26 @@
   align-items: center;
   gap: 6px;
   padding: 0 10px;
-  border: 0;
+  border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 999px;
-  background: rgba(120, 120, 128, 0.15);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.045);
   color: var(--label-2);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
-  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+  transition: background 0.15s var(--ease), color 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
 .day-mode .chip:hover {
-  background: rgba(120, 120, 128, 0.24);
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.13);
   color: var(--label);
 }
 
 .day-mode .chip.on {
-  background: rgba(10, 132, 255, 0.2);
+  background: rgba(10, 132, 255, 0.18);
+  border-color: rgba(10, 132, 255, 0.45);
   color: var(--blue-t);
-  box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.55);
 }
 
 .day-mode .chip-input {
@@ -796,11 +863,13 @@
   outline: none;
   font: inherit;
   font-size: 12px;
+  transition: width 0.2s var(--ease), border-color 0.15s var(--ease), background 0.15s var(--ease);
 }
 
 .day-mode .chip-input:focus {
   width: 130px;
-  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.55);
+  border-color: rgba(10, 132, 255, 0.55);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .day-mode .chip-input::placeholder {
@@ -810,22 +879,24 @@
 .day-mode .textarea {
   width: 100%;
   min-height: 110px;
-  margin-top: 14px;
+  margin-top: 12px;
   padding: 9px 10px;
-  border: 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
-  background: rgba(118, 118, 128, 0.15);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
   color: var(--label);
   font: inherit;
   font-size: 12.5px;
-  line-height: 1.45;
+  line-height: 1.48;
   resize: vertical;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease), background 0.15s var(--ease);
 }
 
 .day-mode .textarea:focus {
   outline: none;
-  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.55), 0 0 0 3px rgba(10, 132, 255, 0.22);
+  border-color: rgba(10, 132, 255, 0.55);
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.18);
 }
 
 .day-mode .textarea::placeholder {
@@ -881,12 +952,12 @@
 .day-mode .note-item {
   width: 100%;
   padding: 9px 11px;
-  border: 0;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
   color: var(--label);
   text-align: left;
-  transition: background 0.15s;
+  transition: background 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
 .day-mode button.note-item {
@@ -894,11 +965,13 @@
 }
 
 .day-mode button.note-item:hover {
-  background: rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.11);
 }
 
 .day-mode .note-item.cur {
-  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.5);
+  border-color: rgba(10, 132, 255, 0.45);
+  background: rgba(10, 132, 255, 0.055);
 }
 
 .day-mode .note-item .top {
@@ -921,6 +994,7 @@
   overflow: hidden;
   color: var(--label-2);
   font-size: 12px;
+  line-height: 1.42;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: pre-line;
@@ -959,66 +1033,14 @@
   font-size: 12px;
 }
 
-.day-mode .empty-note.is-error {
-  color: var(--red-t);
-}
-
-/* ---------- toasts ---------- */
-
-.day-toasts {
-  position: fixed;
-  left: 50%;
-  bottom: 22px;
-  z-index: 95;
-  display: flex;
-  flex-direction: column;
+.day-mode .empty-note.is-loading {
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  transform: translateX(-50%);
-  pointer-events: none;
 }
 
-.day-toasts .toast {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px 10px 12px;
-  border-radius: 999px;
-  background: rgba(48, 49, 56, 0.82);
-  -webkit-backdrop-filter: blur(30px) saturate(170%);
-  backdrop-filter: blur(30px) saturate(170%);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  font-weight: 500;
-  white-space: nowrap;
-  animation: day-toast-in 0.35s var(--ease);
-}
-
-.day-toasts .toast small {
-  margin-left: 4px;
-  color: var(--label-2);
-  font-weight: 400;
-}
-
-.day-toasts .t-ico {
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--blue);
-  color: var(--label);
-}
-
-@keyframes day-toast-in {
-  from {
-    opacity: 0;
-    transform: translateY(14px) scale(0.96);
-  }
-
-  to {
-    opacity: 1;
-    transform: none;
-  }
+.day-mode .empty-note.is-error {
+  color: var(--red-t);
 }
 
 /* ---------- popovers (portal) ---------- */
@@ -1034,25 +1056,13 @@
   max-width: calc(100vw - 20px);
   padding: 6px;
   border-radius: 14px;
-  background: rgba(44, 45, 52, 0.76);
-  -webkit-backdrop-filter: blur(40px) saturate(180%);
-  backdrop-filter: blur(40px) saturate(180%);
-  box-shadow: 0 26px 70px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
+  background: rgba(23, 24, 30, 0.94);
+  -webkit-backdrop-filter: blur(36px) saturate(160%);
+  backdrop-filter: blur(36px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   color: var(--label);
-  animation: day-popover-in 0.2s var(--ease);
-}
-
-.day-popover::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  padding: 1px;
-  border-radius: inherit;
-  background: var(--glass-ring);
-  -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  pointer-events: none;
+  animation: day-popover-in 0.18s var(--ease);
 }
 
 @keyframes day-popover-in {
@@ -1106,10 +1116,11 @@
   padding: 7px 8px;
   border-radius: 8px;
   cursor: pointer;
+  transition: background 0.15s var(--ease);
 }
 
 .day-popover .ind-row:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.055);
 }
 
 .day-popover .ind-row .sw {
@@ -1138,6 +1149,14 @@
   background: rgba(255, 255, 255, 0.04);
   color: inherit;
   font-size: 12px;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+
+.day-popover .ind-search:focus-visible,
+.day-popover .ind-param-input:focus-visible {
+  outline: none;
+  border-color: rgba(10, 132, 255, 0.6);
+  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.22);
 }
 
 .day-popover .ind-row.is-head {
@@ -1196,8 +1215,9 @@
 .day-popover .ind-group {
   padding: 8px 8px 2px;
   color: var(--label-3);
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
 }
 
@@ -1228,6 +1248,7 @@
   background: rgba(255, 255, 255, 0.04);
   color: inherit;
   font-size: 11px;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
 }
 
 .day-popover .ind-note {
@@ -1247,7 +1268,7 @@
   gap: 4px;
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 
@@ -1285,7 +1306,7 @@
   position: sticky;
   top: -4px;
   z-index: 2;
-  background: rgba(44, 45, 52, 0.96);
+  background: rgba(23, 24, 30, 0.98);
   border-radius: 10px 10px 0 0;
 }
 
@@ -1301,7 +1322,7 @@
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: rgba(10, 132, 255, 0.3);
+  background: rgba(10, 132, 255, 0.28);
   color: #9cd0ff;
   font-size: 10.5px;
   font-weight: 600;
@@ -1313,12 +1334,12 @@
   padding: 7px 12px 8px;
   font-size: 10.5px;
   color: var(--label-3);
-  border-top: 0.5px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgba(255, 255, 255, 0.065);
   border-radius: 0 0 10px 10px;
   position: sticky;
   bottom: -4px;
   z-index: 2;
-  background: rgba(32, 33, 39, 0.96);
+  background: rgba(18, 19, 24, 0.98);
 }
 
 .day-popover .ind-tf-strip {
@@ -1329,7 +1350,7 @@
 }
 
 .day-popover .ind-tf-chip {
-  border: 0;
+  border: 1px solid rgba(255, 255, 255, 0.075);
   cursor: pointer;
   font: inherit;
   font-size: 10.5px;
@@ -1338,26 +1359,31 @@
   padding: 3px 9px;
   border-radius: 999px;
   color: var(--label-2);
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.05);
+  transition: background 0.15s var(--ease), color 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
 .day-popover .ind-tf-chip:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.13);
+  color: var(--label);
 }
 
 .day-popover .ind-tf-chip.on {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.18);
   color: var(--label);
 }
 
 .day-popover .ind-tf-chip.on.is-pinned {
-  background: rgba(10, 132, 255, 0.3);
+  background: rgba(10, 132, 255, 0.26);
+  border-color: rgba(10, 132, 255, 0.48);
   color: #9cd0ff;
 }
 
 .day-popover .ind-tf-chip.is-empty {
-  background: rgba(255, 159, 10, 0.22);
+  background: rgba(255, 159, 10, 0.2);
+  border-color: rgba(255, 159, 10, 0.35);
   color: #ffd48a;
 }
 
@@ -1378,9 +1404,10 @@
 
 .day-popover .ind-note-act {
   border: 0;
+  border-radius: 4px;
   cursor: pointer;
   font: inherit;
-  padding: 0;
+  padding: 0 2px;
   font-size: 10.5px;
   font-weight: 600;
   color: #9cd0ff;
@@ -1406,55 +1433,6 @@
 
 .day-popover.tf-quick-pop .menu-item .r {
   font-size: 10.5px;
-}
-
-.day-popover .switch {
-  position: relative;
-  flex: none;
-  display: inline-block;
-  width: 34px;
-  height: 20px;
-}
-
-.day-popover .switch input {
-  position: absolute;
-  width: 0;
-  height: 0;
-  opacity: 0;
-}
-
-.day-popover .switch span {
-  position: absolute;
-  inset: 0;
-  border-radius: 999px;
-  background: rgba(120, 120, 128, 0.34);
-  cursor: pointer;
-  transition: background 0.2s;
-}
-
-.day-popover .switch span::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--label);
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
-  transition: transform 0.25s var(--ease);
-}
-
-.day-popover .switch input:checked + span {
-  background: var(--green);
-}
-
-.day-popover .switch input:checked + span::after {
-  transform: translateX(14px);
-}
-
-.day-popover .switch input:focus-visible + span {
-  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.45);
 }
 
 .day-popover.day-calendar {
@@ -1497,6 +1475,7 @@
   color: var(--label);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
+  transition: box-shadow 0.15s var(--ease), background 0.15s var(--ease);
 }
 
 .day-popover .cal-d.na {
@@ -1513,7 +1492,7 @@
 }
 
 .day-popover .cal-d:not(.na):hover {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
 }
 
 .day-popover .cal-d.sel {
@@ -1566,7 +1545,76 @@
   background: var(--orange);
 }
 
+/* ---------- focus states ---------- */
+
+.day-toolbar .inst-btn:focus-visible,
+.day-toolbar .sess-date:focus-visible,
+.day-mode .seg button:focus-visible,
+.day-mode .chip:focus-visible,
+.day-mode button.note-item:focus-visible,
+.day-mode .legend .lg-ind.is-tf:focus-visible,
+.day-popover .cal-d:focus-visible,
+.day-popover .ind-tf-chip:focus-visible,
+.day-popover .ind-note-act:focus-visible {
+  outline: 2px solid rgba(10, 132, 255, 0.78);
+  outline-offset: 2px;
+}
+
 /* ---------- responsive ---------- */
+
+@media (min-width: 2200px) {
+  .dashboard-page:has(.day-mode) .dashboard-main {
+    max-width: 2440px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .day-mode .inspector {
+    width: 340px;
+  }
+
+  .day-mode .insp-scroll {
+    width: 340px;
+  }
+}
+
+@media (max-width: 1440px) {
+  .day-toolbar {
+    gap: 8px;
+    padding: 6px 9px;
+  }
+
+  .day-toolbar .quote-sum {
+    gap: 12px;
+  }
+
+  .day-toolbar .sess-date {
+    min-width: 176px;
+    padding: 0 9px;
+  }
+}
+
+@media (max-width: 1360px) {
+  .day-toolbar .day-indicators-btn > span:not(.btn-badge) {
+    display: none;
+  }
+
+  .day-toolbar .day-indicators-btn {
+    padding: 0 8px;
+    gap: 4px;
+  }
+
+  .day-toolbar .day-indicators-btn .btn-badge {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 1340px) {
+  .day-toolbar .sess-date {
+    min-width: 156px;
+    padding: 0 7px;
+  }
+}
 
 @media (max-width: 1280px) {
   .day-toolbar .qs.opt {
@@ -1577,11 +1625,16 @@
 @media (max-width: 1080px) {
   .day-toolbar {
     position: sticky;
-    top: 0;
+    top: 58px;
+    z-index: 12;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
-    background: linear-gradient(180deg, rgba(44, 45, 52, 0.9), rgba(30, 31, 36, 0.86));
+    background: rgba(20, 21, 26, 0.92);
+    -webkit-backdrop-filter: blur(26px) saturate(150%);
+    backdrop-filter: blur(26px) saturate(150%);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
 
   .day-toolbar::-webkit-scrollbar {
@@ -1601,7 +1654,11 @@
   .day-charts {
     flex: none;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-rows: 300px 380px;
+    grid-template-rows: minmax(300px, 340px) minmax(380px, 440px);
+  }
+
+  .day-mode .pane {
+    min-height: 300px;
   }
 
   .day-mode .pane-D1 {
@@ -1617,16 +1674,24 @@
   .day-mode .pane-M1 {
     grid-column: 1 / -1;
     grid-row: 2;
+    min-height: 380px;
+  }
+
+  .day-charts.max-D1,
+  .day-charts.max-H1,
+  .day-charts.max-M1 {
+    grid-template-rows: minmax(480px, calc(100dvh - 190px));
   }
 
   .day-mode .inspector {
     width: auto;
-    margin: 12px 0 0;
+    margin: var(--space-gap, 12px) 0 0;
   }
 
   .day-mode .inspector.closed {
     height: 0;
     margin: 0;
+    border-width: 0;
   }
 
   .day-mode .insp-scroll {
@@ -1640,18 +1705,22 @@
     padding: 10px 10px 12px;
   }
 
-  /* The toolbar cannot fit one line at phone widths: with the strip left as
-     `overflow-x: auto` the session date and the tools past it were scrolled
-     out of a 390px viewport. Wrap the controls into rows instead so every
-     control stays reachable and nothing is clipped. */
+  /* The toolbar cannot fit one line at phone widths: wrap controls into rows
+     and disable sticky positioning so it does not consume half the viewport
+     while scrolling through stacked panes. */
   .day-toolbar {
+    position: static;
     flex-wrap: wrap;
     overflow: visible;
     row-gap: 6px;
-    padding: 6px 8px;
+    padding: 8px;
   }
 
   .day-toolbar .tb-sep {
+    display: none;
+  }
+
+  .day-toolbar .grow {
     display: none;
   }
 
@@ -1671,7 +1740,7 @@
 
   .day-toolbar .quote-sum {
     flex-wrap: wrap;
-    gap: 12px;
+    gap: 8px 14px;
   }
 
   .day-toolbar .day-indicators-btn > span:not(.btn-badge) {
@@ -1686,10 +1755,12 @@
 
   .day-mode .pane {
     height: 280px;
+    min-height: 260px;
   }
 
   .day-mode .pane-M1 {
     height: 340px;
+    min-height: 320px;
   }
 
   .day-charts.max-D1,
@@ -1714,8 +1785,33 @@
   }
 
   .day-mode .btn .btn-badge {
-    min-width: 15px;
-    height: 15px;
-    font-size: 9.5px;
+    min-width: 16px;
+    height: 16px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 480px) {
+  .day-mode .pane-sub {
+    display: none;
+  }
+
+  .day-mode .pane-head {
+    height: 36px;
+    gap: 6px;
+    padding: 0 6px 0 10px;
+  }
+
+  .day-mode .pane-title {
+    font-size: 12.5px;
+  }
+
+  .day-mode .pane-actions .seg {
+    margin-right: 2px;
+  }
+
+  .day-mode .seg-sm button {
+    padding: 0 6px;
+    font-size: 11px;
   }
 }

@@ -67,6 +67,7 @@ async function renderRun(options) {
     disconnect() {}
   }
   const quoteCalls = []
+  const eventCalls = []
   const { load } = createLoader()
   const { translate } = load('i18n/translations.ts')
   // The real API module parses the payload; the stub answers with the same
@@ -84,10 +85,15 @@ async function renderRun(options) {
     },
     '@/api/backtest': {
       fetchBacktestRun: async () => runDetail(options.run ?? {}),
-      fetchBacktestResult: async () =>
-        parseBacktestResult(resultPayload({ run: runDetail(options.run ?? {}) })),
+      fetchBacktestResult: async () => {
+        if (options.result === 'reject') throw new Error(options.resultError ?? 'result failed')
+        return parseBacktestResult(resultPayload({ run: runDetail(options.run ?? {}) }))
+      },
       fetchBacktestRuns: async () => [],
-      fetchBacktestEvents: async () => ({ items: [], total: 0, limit: 100, nextCursor: null }),
+      fetchBacktestEvents: async (params) => {
+        eventCalls.push(params)
+        return { items: [], total: 0, limit: 100, nextCursor: null }
+      },
       startBacktest: async () => {
         throw new Error('not used')
       },
@@ -165,6 +171,7 @@ async function renderRun(options) {
   return {
     env,
     quoteCalls,
+    eventCalls,
     text: () => env.container.textContent ?? '',
     results: () => env.container.querySelector('.bt-results'),
     errors: () => [...env.container.querySelectorAll('.bt-error')].map((n) => n.textContent),
@@ -284,6 +291,34 @@ test('an ISO dateFrom is sent unchanged instead of doubled with T00:00:00Z', asy
     const [, from, to] = view.quoteCalls[0]
     assert.equal(from, '2026-01-02T09:30:00Z')
     assert.equal(to, '2026-01-03T17:45:00Z')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('default event filter does not redundantly refetch events after initial result load', async () => {
+  const view = await renderRun({ settings, quotes: 'resolve' })
+  try {
+    assert.ok(view.results())
+    assert.equal(view.eventCalls.length, 0)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('a done run whose result fetch fails shows an error and retry action instead of BacktestProgress', async () => {
+  const view = await renderRun({
+    settings,
+    quotes: 'resolve',
+    result: 'reject',
+    resultError: 'Result service unavailable',
+  })
+  try {
+    assert.equal(view.results(), null)
+    const text = view.text()
+    assert.match(text, /Result service unavailable/)
+    assert.match(text, /Retry/)
+    assert.ok(!text.includes('Run cancelled'))
   } finally {
     await view.unmount()
   }

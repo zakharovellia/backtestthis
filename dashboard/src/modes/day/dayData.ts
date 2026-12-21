@@ -146,15 +146,21 @@ export interface ChartPalette {
 const isoDateFormatters = new Map<string, Intl.DateTimeFormat>()
 
 export function isoDateInTimeZone(date: Date, timeZone = SESSION_TIME_ZONE): string {
-  let formatter = isoDateFormatters.get(timeZone)
+  const zone = timeZone || SESSION_TIME_ZONE
+  let formatter = isoDateFormatters.get(zone)
   if (!formatter) {
-    formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    })
-    isoDateFormatters.set(timeZone, formatter)
+    try {
+      formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      })
+      isoDateFormatters.set(zone, formatter)
+    } catch {
+      if (zone !== SESSION_TIME_ZONE) return isoDateInTimeZone(date, SESSION_TIME_ZONE)
+      throw new RangeError(`Invalid time zone: ${zone}`)
+    }
   }
   return formatter.format(date)
 }
@@ -405,32 +411,45 @@ export function floorIndex(times: number[], time: number): number {
 
 export function timeToLogical(times: number[], time: number): number | null {
   const count = times.length
-  if (!count) return null
-  if (time <= times[0]) {
+  if (!count || !Number.isFinite(time)) return null
+  if (time === times[0]) return 0
+  if (time < times[0]) {
     const step = count > 1 ? times[1] - times[0] : 60
+    if (!Number.isFinite(step) || step <= 0) return null
     return (time - times[0]) / step
   }
-  if (time >= times[count - 1]) {
+  if (time === times[count - 1]) return count - 1
+  if (time > times[count - 1]) {
     const step = count > 1 ? times[count - 1] - times[count - 2] : 60
+    if (!Number.isFinite(step) || step <= 0) return null
     return count - 1 + (time - times[count - 1]) / step
   }
   const index = floorIndex(times, time)
-  return index + (time - times[index]) / (times[index + 1] - times[index])
+  if (index < 0 || index + 1 >= count) return null
+  const span = times[index + 1] - times[index]
+  if (!Number.isFinite(span) || span <= 0) return null
+  return index + (time - times[index]) / span
 }
 
 export function logicalToTime(times: number[], logical: number): number | null {
   const count = times.length
-  if (!count) return null
-  if (logical <= 0) {
+  if (!count || !Number.isFinite(logical)) return null
+  if (logical === 0) return times[0]
+  if (logical < 0) {
     const step = count > 1 ? times[1] - times[0] : 60
+    if (!Number.isFinite(step) || step <= 0) return null
     return times[0] + logical * step
   }
-  if (logical >= count - 1) {
+  if (logical === count - 1) return times[count - 1]
+  if (logical > count - 1) {
     const step = count > 1 ? times[count - 1] - times[count - 2] : 60
+    if (!Number.isFinite(step) || step <= 0) return null
     return times[count - 1] + (logical - (count - 1)) * step
   }
   const index = Math.floor(logical)
-  return times[index] + (logical - index) * (times[index + 1] - times[index])
+  const span = times[index + 1] - times[index]
+  if (!Number.isFinite(span) || span <= 0) return null
+  return times[index] + (logical - index) * span
 }
 
 export function sessionBounds(
@@ -466,7 +485,11 @@ export function activeTradingDate(hours: TradingHours | null, now: Date): string
   const end = new Date(hours.trading_end_utc).getTime()
   const at = now.getTime()
   if (!Number.isFinite(start) || !Number.isFinite(end) || at < start || at >= end) return null
-  return isoDateInTimeZone(now, hours.exchange_timezone)
+  try {
+    return isoDateInTimeZone(now, hours.exchange_timezone || SESSION_TIME_ZONE)
+  } catch {
+    return isoDateInTimeZone(now, SESSION_TIME_ZONE)
+  }
 }
 
 export function sessionsWithCurrent(dates: string[], current: string | null): string[] {

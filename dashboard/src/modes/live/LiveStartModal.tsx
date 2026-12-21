@@ -15,6 +15,8 @@ import type { InstrumentTemplate } from '@/components/templates/templateModel'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { useAccounts } from '@/settings/AccountsContext'
+import { trapDialogTab } from './dialogFocus'
+import { MAX_LIVE_INSTRUMENTS } from './liveInstruments'
 import './live.css'
 
 // Таймфреймы, которые принимает StartLiveStrategy (timeframeSecs в
@@ -22,16 +24,16 @@ import './live.css'
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
 const DEFAULT_TIMEFRAME = 'M5'
 
-function instrumentKey(item: LiveInstrumentInput): string {
-  return `${item.symbol.trim().toUpperCase()}@${(item.exchange ?? '').toUpperCase()}`
+function symbolKey(symbol: string): string {
+  return symbol.trim().toUpperCase()
 }
 
 function withoutInstrument(
   list: LiveInstrumentInput[],
   target: LiveInstrumentInput,
 ): LiveInstrumentInput[] {
-  const key = instrumentKey(target)
-  return list.filter((item) => instrumentKey(item) !== key)
+  const key = symbolKey(target.symbol)
+  return list.filter((item) => symbolKey(item.symbol) !== key)
 }
 
 export interface LiveStartModalProps {
@@ -46,11 +48,14 @@ export interface LiveStartModalProps {
 export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
   const { t } = useI18n()
   const titleId = useId()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
   const restoreRef = useRef<HTMLElement | null>(null)
+  const mountedRef = useRef(true)
   const { accounts } = useAccounts()
   const [strategies, setStrategies] = useState<{ id: string; name: string }[]>([])
   const [strategyId, setStrategyId] = useState('')
   const [versions, setVersions] = useState<StrategyVersionSummary[]>([])
+  const [loadingVersions, setLoadingVersions] = useState(false)
   const [versionHash, setVersionHash] = useState('')
   const [name, setName] = useState('')
   const [timeframe, setTimeframe] = useState(DEFAULT_TIMEFRAME)
@@ -62,12 +67,24 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
+  const activeAccounts = useMemo(
+    () => accounts.filter((account) => account.isActive !== false),
+    [accounts],
+  )
+
   useEffect(() => {
+    mountedRef.current = true
     restoreRef.current = document.activeElement as HTMLElement | null
+    dialogRef.current?.focus({ preventScroll: true })
     let alive = true
     fetchStrategies()
       .then((list) => {
-        if (alive) setStrategies(list.map((item) => ({ id: item.id, name: item.name })))
+        if (!alive) return
+        setStrategies(
+          list
+            .filter((item) => item.isactive !== false)
+            .map((item) => ({ id: item.id, name: item.name })),
+        )
       })
       .catch((err) => {
         if (alive) setError(apiErrorMessage(err))
@@ -76,23 +93,30 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
       .then((list) => {
         if (alive) setTemplates(list)
       })
-      .catch(() => {
-        if (alive) setTemplates([])
+      .catch((err) => {
+        if (alive) {
+          setTemplates([])
+          setError(apiErrorMessage(err))
+        }
       })
     return () => {
       alive = false
+      mountedRef.current = false
       const restore = restoreRef.current
       if (restore && document.contains(restore)) restore.focus({ preventScroll: true })
     }
   }, [])
 
   useEffect(() => {
+    setVersions([])
+    setVersionHash('')
+    setError(null)
     if (!strategyId) {
-      setVersions([])
-      setVersionHash('')
+      setLoadingVersions(false)
       return
     }
     let alive = true
+    setLoadingVersions(true)
     fetchStrategyVersions(strategyId)
       .then((list) => {
         if (!alive) return
@@ -106,6 +130,9 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
         setVersionHash('')
         setError(apiErrorMessage(err))
       })
+      .finally(() => {
+        if (alive) setLoadingVersions(false)
+      })
     return () => {
       alive = false
     }
@@ -113,15 +140,18 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      event.stopImmediatePropagation()
-      onClose()
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        event.stopImmediatePropagation()
+        if (!saving) onClose()
+        return
+      }
+      trapDialogTab(event, dialogRef.current)
     }
     window.addEventListener('keydown', handleKeyDown, true)
     return () => window.removeEventListener('keydown', handleKeyDown, true)
-  }, [onClose])
+  }, [onClose, saving])
 
   const selectedTemplate = useMemo(
     () => templates.find((item) => item.id === templateId) ?? null,
@@ -130,19 +160,45 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
 
   const addTemplate = () => {
     if (!selectedTemplate) return
-    setInstruments((current) => {
-      const seen = new Set(current.map(instrumentKey))
-      const added = selectedTemplate.instruments
-        .map((item) =>
-          item.exchange ? { symbol: item.symbol, exchange: item.exchange } : { symbol: item.symbol },
-        )
-        .filter((item) => !seen.has(instrumentKey(item)))
-      return [...current, ...added]
-    })
+    const next = [...instruments]
+    const indexBySymbol = new Map<string, number>()
+    next.forEach((item, index) => indexBySymbol.set(symbolKey(item.symbol), index))
+    let truncated = false
+
+    for (const item of selectedTemplate.instruments) {
+      const symbol = item.symbol.trim()
+      const key = symbolKey(symbol)
+      if (!key) continue
+      const exchange = (item.exchange ?? '').trim()
+      const existingIndex = indexBySymbol.get(key)
+      if (existingIndex !== undefined) {
+        if (!next[existingIndex].exchange && exchange) {
+          next[existingIndex] = { symbol: next[existingIndex].symbol, exchange }
+        }
+        continue
+      }
+      if (next.length >= MAX_LIVE_INSTRUMENTS) {
+        truncated = true
+        continue
+      }
+      indexBySymbol.set(key, next.length)
+      next.push(exchange ? { symbol, exchange } : { symbol })
+    }
+
+    setInstruments(next)
+    setError(truncated ? t('live.start.needInstruments') : null)
   }
 
   const submit = async () => {
-    if (saving || !versionHash || !instruments.length) return
+    if (
+      saving ||
+      loadingVersions ||
+      !versionHash ||
+      instruments.length < 1 ||
+      instruments.length > MAX_LIVE_INSTRUMENTS
+    ) {
+      return
+    }
     setSaving(true)
     setError(null)
     try {
@@ -154,24 +210,37 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
         name: name.trim() || undefined,
         accountId: accountId || undefined,
       })
+      if (!mountedRef.current) return
       onStarted(card)
     } catch (err) {
+      if (!mountedRef.current) return
       setError(apiErrorMessage(err))
       setSaving(false)
     }
   }
 
-  const canSubmit = Boolean(versionHash) && instruments.length > 0
+  const canSubmit =
+    !loadingVersions &&
+    Boolean(versionHash) &&
+    instruments.length >= 1 &&
+    instruments.length <= MAX_LIVE_INSTRUMENTS
 
   return createPortal(
     <div
       className="backdrop in"
       onPointerDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
+        if (event.target === event.currentTarget && !saving) onClose()
       }}
     >
       <div className="sheet lv-inst-sheet">
-        <div className="lv-inst" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <div
+          ref={dialogRef}
+          tabIndex={-1}
+          className="lv-inst"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+        >
           <div className="lv-inst-head">
             <div>
               <h3 id={titleId}>{t('live.start.title')}</h3>
@@ -180,9 +249,12 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
             <button
               type="button"
               className="btn sm icon"
+              disabled={saving}
               aria-label={t('live.start.cancel')}
               title={t('live.start.cancel')}
-              onClick={onClose}
+              onClick={() => {
+                if (!saving) onClose()
+              }}
             >
               <CloseIcon size={14} />
             </button>
@@ -210,10 +282,12 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
               <select
                 className="input lv-inst-select"
                 value={versionHash}
-                disabled={!versions.length}
+                disabled={loadingVersions || !versions.length}
                 onChange={(event) => setVersionHash(event.target.value)}
               >
-                <option value="">{t('live.start.versionPick')}</option>
+                <option value="">
+                  {loadingVersions ? t('auth.loading') : t('live.start.versionPick')}
+                </option>
                 {versions.map((item) => (
                   <option key={item.versionHash} value={item.versionHash}>
                     {item.versionHash.slice(0, 12)} · {item.createdAt}
@@ -257,7 +331,7 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
                   onChange={(event) => setAccountId(event.target.value)}
                 >
                   <option value="">{t('live.start.accountNone')}</option>
-                  {accounts.map((account) => (
+                  {activeAccounts.map((account) => (
                     <option key={account.id} value={account.id}>
                       {account.label || account.externalAccountId}
                       {account.currency ? ` · ${account.currency}` : ''}
@@ -285,8 +359,11 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
             </div>
 
             <div className="lv-inst-pick">
-              <span className="lv-inst-pick-label">{t('live.start.instruments')}</span>
+              <label className="lv-inst-pick-label" htmlFor={`${titleId}-template`}>
+                {t('live.start.instruments')}
+              </label>
               <select
+                id={`${titleId}-template`}
                 className="input lv-inst-select"
                 value={templateId}
                 onChange={(event) => setTemplateId(event.target.value)}
@@ -298,7 +375,12 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
                   </option>
                 ))}
               </select>
-              <button type="button" className="btn" disabled={!selectedTemplate} onClick={addTemplate}>
+              <button
+                type="button"
+                className="btn"
+                disabled={!selectedTemplate}
+                onClick={addTemplate}
+              >
                 {t('live.inst.add')}
               </button>
             </div>
@@ -307,13 +389,15 @@ export function LiveStartModal({ onClose, onStarted }: LiveStartModalProps) {
               <div className="lv-inst-grid">
                 {instruments.map((instrument) => (
                   <button
-                    key={instrumentKey(instrument)}
+                    key={symbolKey(instrument.symbol)}
                     type="button"
                     className="lv-inst-chip is-on"
                     title={t('live.start.removeInstrument')}
-                    onClick={() =>
+                    aria-label={`${t('live.start.removeInstrument')}: ${instrument.symbol}`}
+                    onClick={() => {
                       setInstruments((current) => withoutInstrument(current, instrument))
-                    }
+                      setError(null)
+                    }}
                   >
                     <b>{instrument.symbol}</b>
                     {instrument.exchange ? <small>{instrument.exchange}</small> : null}

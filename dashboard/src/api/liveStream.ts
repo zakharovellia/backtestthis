@@ -31,27 +31,45 @@ export async function openLiveStream(
   if (!response.ok) {
     throw new LiveStreamError(response.status, await detailOf(response))
   }
+  const contentType = response.headers.get('content-type') ?? ''
+  if (contentType && !contentType.toLowerCase().includes('text/event-stream')) {
+    throw new LiveStreamError(502, 'Unexpected stream content type')
+  }
   const reader = response.body?.getReader()
   if (!reader) return 'ended'
 
   const parser = createSseParser()
   const decoder = new TextDecoder()
+  const handleMessages = (messages: ReturnType<typeof parser.push>): LiveStreamOutcome | null => {
+    for (const message of messages) {
+      if (message.event === 'bar') {
+        const event = parseLiveBar(message.data)
+        if (event) handlers.onBar(event)
+        continue
+      }
+      if (message.event === 'heartbeat') {
+        handlers.onHeartbeat?.()
+        continue
+      }
+      if (message.event === 'unauthorized') return 'unauthorized'
+    }
+    return null
+  }
   try {
     for (;;) {
       const { value, done } = await reader.read()
-      if (done) return 'ended'
-      for (const message of parser.push(decoder.decode(value, { stream: true }))) {
-        if (message.event === 'bar') {
-          const event = parseLiveBar(message.data)
-          if (event) handlers.onBar(event)
-          continue
+      if (done) {
+        const tail = decoder.decode()
+        if (tail) {
+          const outcome = handleMessages(parser.push(tail))
+          if (outcome) return outcome
         }
-        if (message.event === 'heartbeat') {
-          handlers.onHeartbeat?.()
-          continue
-        }
-        if (message.event === 'unauthorized') return 'unauthorized'
+        const flushed = handleMessages(parser.flush())
+        if (flushed) return flushed
+        return 'ended'
       }
+      const outcome = handleMessages(parser.push(decoder.decode(value, { stream: true })))
+      if (outcome) return outcome
     }
   } finally {
     reader.cancel().catch(() => undefined)

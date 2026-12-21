@@ -360,7 +360,6 @@ export function blankDraft(spec: ProviderSpec): ProviderDraft {
 }
 
 export function draftFromConnection(
-  spec: ProviderSpec,
   connection: ProviderConnection,
 ): ProviderDraft {
   return { label: connection.label, settings: connection.settings, secrets: {} }

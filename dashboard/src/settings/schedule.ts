@@ -175,6 +175,14 @@ export function intervalOptions(minSeconds: number, current: number): number[] {
   return [...new Set(options)].sort((left, right) => left - right)
 }
 
+export function clampDepthDays(raw: string): number {
+  const trimmed = raw.trim()
+  if (trimmed === '') return 3
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed)) return 3
+  return Math.min(36500, Math.max(1, Math.trunc(parsed)))
+}
+
 export function commitDepthDays(raw: string, current: number): number | null {
   const trimmed = raw.trim()
   const parsed = trimmed === '' ? 3 : Number(trimmed)
@@ -228,9 +236,11 @@ export function paramsSummary(
 export function scheduleText(job: Job, t: Translate, locale: Locale | string): string {
   if (job.scheduleKind === 'interval') {
     const minutes = Math.round((job.intervalSeconds ?? 3600) / 60)
-    return minutes < 60
-      ? t('set.sch.mode.minutes', { n: minutes })
-      : t('set.sch.mode.hours', { n: minutes / 60 })
+    if (minutes < 60) return t('set.sch.mode.minutes', { n: minutes })
+    const hours = minutes / 60
+    return t('set.sch.mode.hours', {
+      n: Number.isInteger(hours) ? hours : Number(hours.toFixed(1)),
+    })
   }
   if (job.scheduleKind === 'once') {
     return t('set.sch.mode.once', {
@@ -337,7 +347,11 @@ export function buildParams(type: JobType | undefined, draft: ParamDraft): Recor
       const text = typeof value === 'string' ? value.trim() : ''
       if (text === '') continue
       const parsed = Number(text)
-      if (Number.isFinite(parsed)) params[field.key] = Math.trunc(parsed)
+      if (Number.isFinite(parsed)) {
+        const intValue = Math.trunc(parsed)
+        params[field.key] =
+          field.key === 'depth_days' ? Math.min(36500, Math.max(1, intValue)) : intValue
+      }
       continue
     }
     if (field.kind === 'bool') {

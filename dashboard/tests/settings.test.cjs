@@ -83,6 +83,9 @@ test('api url helpers normalize and validate addresses', () => {
   assert.equal(settings.isValidApiUrl('http://localhost:8000'), true)
   assert.equal(settings.isValidApiUrl('api.example.com'), false)
   assert.equal(settings.isValidApiUrl('ftp://api.example.com'), false)
+  assert.equal(settings.isValidApiUrl('https://'), false)
+  assert.equal(settings.isValidApiUrl('//evil.example.com'), false)
+  assert.equal(settings.isValidApiUrl('/api bad'), false)
 })
 
 test('settings snapshot round-trips valid values', () => {

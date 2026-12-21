@@ -32,6 +32,11 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
       },
+      '/health': {
+        target: process.env.VITE_API_URL || 'https://bt-api.aska.internal',
+        changeOrigin: true,
+        secure: false,
+      },
     },
   },
   build: {

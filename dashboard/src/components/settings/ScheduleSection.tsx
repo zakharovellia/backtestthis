@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiErrorMessage } from '@/api/client'
 import { fetchProviderSettings } from '@/api/providers'
 import {
@@ -26,7 +26,7 @@ import {
   TIMEZONES,
   buildParams,
   canManageJob,
-  commitDepthDays,
+  clampDepthDays,
   draftFromJob,
   draftParams,
   intervalLabel,
@@ -38,7 +38,6 @@ import {
   runDetail,
   schedulePayload,
   scheduleText,
-  splitList,
   typeOf,
   weekdayLabel,
   type DayMode,
@@ -127,6 +126,7 @@ export function ScheduleSection() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [form, setForm] = useState<JobDraft | null>(null)
   const [busy, setBusy] = useState(false)
+  const confirmingRef = useRef(false)
   const [monitorOpen, setMonitorOpen] = useState<Record<string, boolean>>({})
   const [monitorVersion, setMonitorVersion] = useState<Record<string, number>>({})
 
@@ -275,20 +275,21 @@ export function ScheduleSection() {
   }
 
   const handleDelete = async (job: Job) => {
-    if (busy) return
-    const confirmed = await confirmDialog({
-      title: tr('set.sch.confirm.title'),
-      message: job.isSystem
-        ? tr('set.sch.confirm.systemMsg', { name: job.name })
-        : tr('set.sch.confirm.msg', { name: job.name }),
-      ok: tr('set.sch.confirm.ok'),
-      cancel: tr('set.sch.confirm.cancel'),
-      danger: true,
-      icon: 'trash',
-    })
-    if (!confirmed) return
+    if (busy || confirmingRef.current) return
+    confirmingRef.current = true
     setBusy(true)
     try {
+      const confirmed = await confirmDialog({
+        title: tr('set.sch.confirm.title'),
+        message: job.isSystem
+          ? tr('set.sch.confirm.systemMsg', { name: job.name })
+          : tr('set.sch.confirm.msg', { name: job.name }),
+        ok: tr('set.sch.confirm.ok'),
+        cancel: tr('set.sch.confirm.cancel'),
+        danger: true,
+        icon: 'trash',
+      })
+      if (!confirmed) return
       await deleteJob(job.id)
       setJobs((previous) => (previous ? previous.filter((item) => item.id !== job.id) : previous))
       setSystemJobs((previous) => previous.filter((item) => item.id !== job.id))
@@ -300,12 +301,17 @@ export function ScheduleSection() {
     } catch (error) {
       toast({ type: 'error', title: tr('set.sch.deleteFail'), sub: apiErrorMessage(error) })
     } finally {
+      confirmingRef.current = false
       setBusy(false)
     }
   }
 
   const submitForm = async () => {
     if (!form || busy) return
+    if (form.kind === 'cron' && form.dayMode === 'custom' && form.customDays.length === 0) {
+      toast({ type: 'error', title: tr('set.ex.fill'), sub: tr('set.sch.f.mode') })
+      return
+    }
     const type = typeOf(types, form.jobType)
     const schedule = schedulePayload(form)
     if (form.kind === 'once' && !schedule.run_at) {
@@ -401,16 +407,7 @@ export function ScheduleSection() {
       const mode = form.params.depth_mode === 'max' ? 'max' : 'days'
       const commitDays = (raw: string) => {
         if (!form) return
-        const currentDays = Number(form.params.depth_days)
-        const committed = commitDepthDays(
-          raw,
-          Number.isFinite(currentDays) && currentDays > 0 ? Math.trunc(currentDays) : 3,
-        )
-        if (committed === null) {
-          if (raw.trim() === '') patchParam('depth_days', '3')
-          return
-        }
-        patchParam('depth_days', String(committed))
+        patchParam('depth_days', String(clampDepthDays(raw)))
       }
       return (
         <div className="field" key={field.key}>
@@ -437,7 +434,10 @@ export function ScheduleSection() {
                   onChange={(event) => patchParam('depth_days', event.target.value)}
                   onBlur={(event) => commitDays(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') event.currentTarget.blur()
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      event.currentTarget.blur()
+                    }
                   }}
                 />
                 <span className="suffix">{tr('set.sch.depth.daysUnit')}</span>
@@ -487,7 +487,7 @@ export function ScheduleSection() {
             type="text"
             value={text}
             placeholder={tr('set.sch.f.paramList')}
-            onChange={(event) => patchParam(field.key, splitList(event.target.value))}
+            onChange={(event) => patchParam(field.key, event.target.value)}
           />
           {field.key === 'symbols' ? (
             <small className="g-note">{tr('set.sch.f.symbolsHint')}</small>

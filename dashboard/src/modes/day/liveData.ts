@@ -8,12 +8,20 @@ export type LiveFeedMode = 'off' | 'stream' | 'polling'
 
 export function mergeLiveBars(history: Quote[], live: Quote[]): Quote[] {
   if (!live.length) return history
-  const byDatetime = new Map<string, Quote>()
-  for (const bar of history) byDatetime.set(bar.datetime, bar)
-  for (const bar of live) byDatetime.set(bar.datetime, bar)
-  return [...byDatetime.values()].sort((left, right) =>
-    left.datetime.localeCompare(right.datetime),
-  )
+  const bySecond = new Map<number, Quote>()
+  for (const bar of history) {
+    const seconds = Math.floor(Date.parse(bar.datetime) / 1000)
+    if (!Number.isFinite(seconds)) continue
+    bySecond.set(seconds, bar)
+  }
+  for (const bar of live) {
+    const seconds = Math.floor(Date.parse(bar.datetime) / 1000)
+    if (!Number.isFinite(seconds)) continue
+    bySecond.set(seconds, bar)
+  }
+  return [...bySecond.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, bar]) => bar)
 }
 
 export function aggregateMinutes(bars: Quote[], bucketSeconds: number): Quote[] {

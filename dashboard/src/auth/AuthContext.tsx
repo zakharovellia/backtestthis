@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import axios from 'axios'
@@ -28,23 +29,39 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
+function consumeAuthQueryParam(): string | null {
+  const params = new URLSearchParams(window.location.search)
+  const value = params.get('auth')
+  if (value !== null) {
+    params.delete('auth')
+    const query = params.toString()
+    const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`
+    window.history.replaceState(window.history.state, '', nextUrl)
+  }
+  return value
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AuthState>('loading')
   const [user, setUser] = useState<AuthUser | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
 
   const refresh = useCallback(async () => {
+    const requestId = ++requestIdRef.current
     setState('loading')
     setError(null)
-    const authQuery = new URLSearchParams(window.location.search)
-    const denied = authQuery.get('auth') === 'denied'
-    const failed = authQuery.get('auth') === 'error'
+    const authParam = consumeAuthQueryParam()
+    const denied = authParam === 'denied'
+    const failed = authParam === 'error'
 
     try {
       const me = await fetchAuthMe()
+      if (requestId !== requestIdRef.current) return
       setUser(me)
       setState('authenticated')
     } catch (caught) {
+      if (requestId !== requestIdRef.current) return
       setUser(null)
       if (axios.isAxiosError(caught) && caught.response?.status === 403) {
         setState('denied')
@@ -61,6 +78,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void refresh()
+    return () => {
+      requestIdRef.current += 1
+    }
   }, [refresh])
 
   const login = useCallback((provider: AuthProviderId) => {
@@ -68,6 +88,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const logout = useCallback(async () => {
+    requestIdRef.current += 1
+    consumeAuthQueryParam()
     try {
       await logoutAuth()
     } catch {

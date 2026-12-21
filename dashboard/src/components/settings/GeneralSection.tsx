@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useI18n } from '@/i18n/I18nContext'
 import { localeNames, type Locale, type TranslationKey } from '@/i18n/translations'
 import { useSettings } from '@/settings/SettingsContext'
@@ -117,6 +117,8 @@ export function GeneralSection() {
   const [symbols, setSymbols] = useState<SymbolInfo[]>([])
   const [symbolsState, setSymbolsState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [apiDraft, setApiDraft] = useState(settings.apiUrl)
+  const [resetting, setResetting] = useState(false)
+  const resettingRef = useRef(false)
 
   useEffect(() => {
     document.documentElement.classList.toggle('no-motion', !motion)
@@ -155,30 +157,38 @@ export function GeneralSection() {
   }
 
   const resetLocalData = async () => {
-    const ok = await confirmDialog({
-      title: tr('set.gen.reset.title'),
-      message: tr('set.gen.reset.msg'),
-      ok: tr('set.gen.reset.ok'),
-      cancel: tr('set.gen.reset.cancel'),
-      danger: true,
-      icon: 'trash',
-    })
-    if (!ok) return
+    if (resettingRef.current) return
+    resettingRef.current = true
+    setResetting(true)
     try {
-      const keys: string[] = []
-      for (let index = 0; index < localStorage.length; index += 1) {
-        const key = localStorage.key(index)
-        if (
-          key &&
-          (key.startsWith('bt.') || key.startsWith('th.') || key.startsWith('thg.'))
-        )
-          keys.push(key)
+      const ok = await confirmDialog({
+        title: tr('set.gen.reset.title'),
+        message: tr('set.gen.reset.msg'),
+        ok: tr('set.gen.reset.ok'),
+        cancel: tr('set.gen.reset.cancel'),
+        danger: true,
+        icon: 'trash',
+      })
+      if (!ok) return
+      try {
+        const keys: string[] = []
+        for (let index = 0; index < localStorage.length; index += 1) {
+          const key = localStorage.key(index)
+          if (
+            key &&
+            (key.startsWith('bt.') || key.startsWith('th.') || key.startsWith('thg.'))
+          )
+            keys.push(key)
+        }
+        keys.forEach((key) => localStorage.removeItem(key))
+      } catch {
+        /* localStorage can be unavailable in private mode */
       }
-      keys.forEach((key) => localStorage.removeItem(key))
-    } catch {
-      /* localStorage can be unavailable in private mode */
+      window.location.reload()
+    } finally {
+      resettingRef.current = false
+      setResetting(false)
     }
-    window.location.reload()
   }
 
   const chartStyleOptions: { value: ChartStyle; label: string }[] = [
@@ -287,7 +297,12 @@ export function GeneralSection() {
             <b>{tr('set.gen.resetHint')}</b>
           </div>
           <div className="ctl">
-            <button type="button" className="btn is-danger" onClick={() => void resetLocalData()}>
+            <button
+              type="button"
+              className="btn is-danger"
+              disabled={resetting}
+              onClick={() => void resetLocalData()}
+            >
               {tr('set.gen.reset')}
             </button>
           </div>

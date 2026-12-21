@@ -16,7 +16,6 @@ import {
   LogOutIcon,
   MenuIcon,
   RefreshIcon,
-  SwitchIcon,
   UsersIcon,
 } from '@/components/Icons'
 import { useAuth } from '@/auth/AuthContext'
@@ -219,6 +218,7 @@ export function TopbarMenu({
       if (event.key !== 'Escape') return
       if (document.querySelector('.alert-sheet, [role="alertdialog"]')) return
       event.preventDefault()
+      event.stopPropagation()
       close()
       buttonRef.current?.focus({ preventScroll: true })
     }
@@ -358,7 +358,7 @@ export function TopbarMenu({
               </button>
             ) : null}
 
-            <div className="menu-sep" />
+            {admin ? <div className="menu-sep" /> : null}
 
             {admin ? (
               <button
@@ -451,8 +451,6 @@ export function TopbarMenu({
               </span>
             </button>
 
-            <div className="menu-sep" />
-
             <button
               type="button"
               className="menu-item"
@@ -480,8 +478,6 @@ export function TopbarMenu({
               <span>{t('menu.general')}</span>
               <span className="r" />
             </button>
-
-            <div className="menu-sep" />
 
             <button
               type="button"
@@ -531,10 +527,6 @@ export function TopbarMenu({
               </div>
 
               <div className="menu-user-actions">
-                <button type="button" className="btn sm" onClick={handleSignOut}>
-                  <SwitchIcon size={13} />
-                  {t('auth.switchAccount')}
-                </button>
                 <button type="button" className="btn sm" onClick={handleSignOut}>
                   <LogOutIcon size={13} />
                   {t('auth.signOut')}

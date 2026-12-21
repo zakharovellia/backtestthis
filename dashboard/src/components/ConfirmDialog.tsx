@@ -22,6 +22,8 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null)
+  const onCancelRef = useRef(onCancel)
+  onCancelRef.current = onCancel
 
   useEffect(() => {
     cancelRef.current?.focus({ preventScroll: true })
@@ -29,11 +31,12 @@ export function ConfirmDialog({
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
-      onCancel()
+      event.stopImmediatePropagation()
+      onCancelRef.current()
     }
     document.addEventListener('keydown', handleKeyDown, true)
     return () => document.removeEventListener('keydown', handleKeyDown, true)
-  }, [onCancel])
+  }, [])
 
   return (
     <div

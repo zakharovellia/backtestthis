@@ -39,7 +39,7 @@ test('addTemplate merges instruments without dropping the current set', () => {
   ])
   assert.deepEqual(selection.selectionSymbols(merged), ['BTCUSDT', 'ETHUSDT', 'HYPE'])
   assert.deepEqual(selection.selectionPayload(merged), [
-    { symbol: 'BTCUSDT' },
+    { symbol: 'BTCUSDT', exchange: 'BYBIT' },
     { symbol: 'ETHUSDT', exchange: 'BYBIT' },
     { symbol: 'HYPE', exchange: 'HYPERLIQUID' },
   ])
@@ -48,6 +48,39 @@ test('addTemplate merges instruments without dropping the current set', () => {
   assert.deepEqual(selection.selectionSymbols(selection.addTemplate(merged, [
     { symbol: 'ETHUSDT', exchange: 'BYBIT' },
   ])), ['BTCUSDT', 'ETHUSDT', 'HYPE'])
+})
+
+test('addTemplate preserves an existing non-empty exchange', () => {
+  const initial = selection.addInstrument(selection.selectionFromSymbols([]), {
+    symbol: 'BTCUSDT',
+    exchange: 'BINANCE',
+  })
+  const merged = selection.addTemplate(initial, [
+    { symbol: 'BTCUSDT', exchange: 'BYBIT' },
+  ])
+  assert.deepEqual(selection.selectionPayload(merged), [
+    { symbol: 'BTCUSDT', exchange: 'BINANCE' },
+  ])
+})
+
+test('addTemplate and toggleInstrument enforce the 20-instrument cap while allowing removal', () => {
+  const twenty = Array.from({ length: 20 }, (_, i) => `SYM${i + 1}`)
+  const full = selection.selectionFromSymbols(twenty)
+  assert.equal(full.size, 20)
+
+  const afterTemplate = selection.addTemplate(full, [
+    { symbol: 'SYM1', exchange: 'BYBIT' },
+    { symbol: 'SYM21', exchange: 'BYBIT' },
+  ])
+  assert.equal(afterTemplate.size, 20)
+  assert.equal(afterTemplate.get('SYM1').exchange, 'BYBIT')
+  assert.equal(afterTemplate.has('SYM21'), false)
+
+  const afterToggleAdd = selection.toggleInstrument(full, { symbol: 'SYM21', exchange: 'BYBIT' })
+  assert.equal(afterToggleAdd.size, 20)
+
+  const afterToggleRemove = selection.toggleInstrument(full, { symbol: 'SYM1', exchange: '' })
+  assert.equal(afterToggleRemove.size, 19)
 })
 
 test('toggleInstrument adds the template instrument and removes it back', () => {

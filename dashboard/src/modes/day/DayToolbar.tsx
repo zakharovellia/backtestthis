@@ -314,6 +314,9 @@ export function DayToolbar({
         ref={indicatorsRef}
         aria-haspopup="dialog"
         aria-expanded={popover === 'indicators'}
+        aria-label={
+          activeIndicators ? `${t('day.indicators')} (${activeIndicators})` : t('day.indicators')
+        }
         title={t('day.indicators.title')}
         onClick={() => toggle('indicators')}
       >

@@ -1,32 +1,14 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
-const Module = require('node:module')
 const test = require('node:test')
-const ts = require('typescript')
-
-function loadTs(relativePath) {
-  const filename = path.resolve(__dirname, relativePath)
-  const source = fs.readFileSync(filename, 'utf8')
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      esModuleInterop: true,
-    },
-  }).outputText
-  const loaded = new Module(filename, module)
-  loaded.filename = filename
-  loaded.paths = Module._nodeModulePaths(path.dirname(filename))
-  loaded._compile(compiled, filename)
-  return loaded.exports
-}
+const { createLoader } = require('./support/tsx.cjs')
 
 function readSource(relativePath) {
   return fs.readFileSync(path.resolve(__dirname, relativePath), 'utf8')
 }
 
-const batch = loadTs('../src/modes/backtest/batchResult.ts')
+const batch = createLoader().load('modes/backtest/batchResult.ts')
 
 function trade(overrides) {
   return {
@@ -595,4 +577,45 @@ test('the empty trade table says "loading" while results are still on the way', 
     empty,
     /summary\.pendingCount \|\| loadingResults \? t\('bt\.batch\.loading'\) : t\('bt\.state\.noTrades'\)/,
   )
+})
+
+test('aggregateEquity sorts unsorted curves and handles timezone offsets numerically', () => {
+  const entries = [
+    entry('SBER', {
+      equity: [
+        equityPoint('2026-01-02T00:00:00Z', 120),
+        equityPoint('2026-01-01T03:00:00+03:00', 100),
+      ],
+    }),
+  ]
+  const curve = batch.aggregateEquity(entries)
+  assert.equal(curve.length, 2)
+  assert.equal(curve[0].equity, 100)
+  assert.equal(curve[1].equity, 120)
+})
+
+test('sortBatchTrades compares timestamps numerically across timezone offsets', () => {
+  const trades = batch.batchTrades([
+    entry('SBER', {
+      runId: 'r1',
+      trades: [
+        trade({ ordinal: 1, entryTime: '2026-01-01T11:00:00+03:00' }), // 08:00Z
+        trade({ ordinal: 2, entryTime: '2026-01-01T09:00:00Z' }), // 09:00Z
+      ],
+    }),
+  ])
+  assert.deepEqual(
+    batch.sortBatchTrades(trades, 'entryTime', 'asc').map((item) => item.ordinal),
+    [1, 2],
+  )
+})
+
+test('drillWindows bounds hourly window on multi-year trades to prevent 422', () => {
+  const windows = batch.drillWindows('2020-01-01T10:00:00Z', '2026-01-01T10:00:00Z')
+  const hourlyBars =
+    Math.floor((Date.parse(windows.hourly.to) - Date.parse(windows.hourly.from)) / 3_600_000) + 1
+  assert.ok(hourlyBars <= 10000, `hourly window had ${hourlyBars} bars`)
+  const dailyBars =
+    Math.floor((Date.parse(windows.daily.to) - Date.parse(windows.daily.from)) / 86_400_000) + 1
+  assert.ok(dailyBars <= 10000, `daily window had ${dailyBars} bars`)
 })

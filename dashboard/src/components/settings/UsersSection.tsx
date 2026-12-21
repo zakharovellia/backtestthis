@@ -40,6 +40,13 @@ export function UsersSection() {
 
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: 'medium' })
 
+  const formatLastSeen = (iso: string | null | undefined): string => {
+    if (!iso) return ''
+    const date = new Date(iso)
+    if (Number.isNaN(date.getTime())) return ''
+    return ` · ${t('users.lastSeen', { date: dateFormat.format(date) })}`
+  }
+
   const change = async (view: UserView, role: AuthRole) => {
     if (busy || view.role === role) return
     setBusy(view.id)
@@ -115,11 +122,7 @@ export function UsersSection() {
                   <b>{view.name || view.login}</b>
                   <small>
                     {view.login} · {view.provider}
-                    {view.last_login_at
-                      ? ` · ${t('users.lastSeen', {
-                          date: dateFormat.format(new Date(view.last_login_at)),
-                        })}`
-                      : ''}
+                    {formatLastSeen(view.last_login_at)}
                     {self ? ` · ${t('users.you')}` : ''}
                   </small>
                 </div>
@@ -131,7 +134,7 @@ export function UsersSection() {
                         type="button"
                         className={role === view.role ? 'on' : undefined}
                         aria-pressed={role === view.role}
-                        disabled={self || busy === view.id}
+                        disabled={self || busy !== null}
                         title={self ? t('users.selfHint') : t(roleLabelKey(role))}
                         onClick={() => void change(view, role)}
                       >

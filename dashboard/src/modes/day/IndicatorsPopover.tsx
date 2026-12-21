@@ -54,10 +54,7 @@ function slotSeconds(slot: IndicatorTimeframe, minuteInterval: MinuteInterval): 
   return null
 }
 
-function chartIntervalLabel(
-  interval: ChartInterval,
-  minuteInterval: MinuteInterval,
-): string {
+function chartIntervalLabel(interval: ChartInterval): string {
   if (interval === '1D') return '1D'
   if (interval === '1h') return '1H'
   return minuteLabel(interval)
@@ -116,6 +113,7 @@ export interface IndicatorTfMenuProps {
   timeframe: IndicatorTimeframe
   minuteInterval: MinuteInterval
   status: IndicatorStatus | undefined
+  intradayOnly?: boolean
   visible: boolean
   chartInterval: ChartInterval
   onTimeframe: (timeframe: IndicatorTimeframe) => void
@@ -128,6 +126,7 @@ export function IndicatorTfMenu({
   timeframe,
   minuteInterval,
   status,
+  intradayOnly = false,
   visible,
   chartInterval,
   onTimeframe,
@@ -136,10 +135,10 @@ export function IndicatorTfMenu({
 }: IndicatorTfMenuProps): JSX.Element {
   const { t } = useI18n()
   const chartSeconds = CHART_INTERVAL_SECONDS[chartInterval]
-  const chartTfLabel = chartIntervalLabel(chartInterval, minuteInterval)
+  const chartTfLabel = chartIntervalLabel(chartInterval)
   const slotHint = (slot: IndicatorTimeframe): string => {
     if (slot === 'auto') return t('day.ind.tf.auto.hint' as TranslationKey)
-    if (slot === '1D' && status?.reason === 'intraday')
+    if (slot === '1D' && (intradayOnly || status?.reason === 'intraday'))
       return t('day.ind.tf.intraday' as TranslationKey)
     const seconds = slotSeconds(slot, minuteInterval)
     if (seconds === chartSeconds) return t('day.ind.tf.this' as TranslationKey)
@@ -273,13 +272,15 @@ export function IndicatorsPopover({
             note = (
               <div className="ind-tf-note warn">
                 {reasonText}
-                <button
-                  type="button"
-                  className="ind-note-act"
-                  onClick={() => onTimeframe(instance.instanceId, 'auto')}
-                >
-                  {t('day.ind.tf.reset' as TranslationKey)}
-                </button>
+                {slot !== 'auto' ? (
+                  <button
+                    type="button"
+                    className="ind-note-act"
+                    onClick={() => onTimeframe(instance.instanceId, 'auto')}
+                  >
+                    {t('day.ind.tf.reset' as TranslationKey)}
+                  </button>
+                ) : null}
               </div>
             )
           } else if (slot === '1D') {

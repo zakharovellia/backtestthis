@@ -10,7 +10,7 @@ import { apiErrorMessage } from '@/api/client'
 import { fetchSymbols, type SymbolInfo } from '@/api/symbols'
 import { CloseIcon, SearchIcon, TrashIcon } from '@/components/Icons'
 import { SymbolPicker } from '@/components/SymbolPicker'
-import { confirmDialog } from '@/components/ConfirmHost'
+import { confirmDialog, hasOpenOverlay } from '@/components/ConfirmHost'
 import { toast } from '@/components/ToastHost'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
@@ -56,6 +56,7 @@ export function InstrumentTemplatesModal({
 
   const nameRef = useRef<HTMLInputElement>(null)
   const restoreRef = useRef<HTMLElement | null>(null)
+  const confirmingRef = useRef(false)
 
   const isNew = selectedId === NEW_TEMPLATE
   const selected = templates.find((item) => item.id === selectedId) ?? null
@@ -85,15 +86,46 @@ export function InstrumentTemplatesModal({
   }, [])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      applyTemplate(null)
+      setLoadError(null)
+      return
+    }
+    let cancelled = false
     restoreRef.current = document.activeElement as HTMLElement | null
-    void reload().then((list) => {
-      if (list.length) applyTemplate(list[0])
-    })
+    setLoading(true)
+    setLoadError(null)
+    void fetchInstrumentTemplates()
+      .then((list) => {
+        if (cancelled) return
+        setTemplates(list)
+        applyTemplate(list[0] ?? null)
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setLoadError(apiErrorMessage(error))
+        applyTemplate(null)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
     fetchSymbols({ includeInactive: true })
-      .then(setSymbols)
-      .catch(() => setSymbols([]))
-  }, [open, reload, applyTemplate])
+      .then((list) => {
+        if (!cancelled) setSymbols(list)
+      })
+      .catch(() => {
+        if (!cancelled) setSymbols([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, applyTemplate])
+
+  useEffect(() => {
+    if (pickerOpen && instruments.length >= TEMPLATE_INSTRUMENTS_MAX) {
+      setPickerOpen(false)
+    }
+  }, [pickerOpen, instruments.length])
 
   useEffect(() => {
     if (!open) return
@@ -109,7 +141,12 @@ export function InstrumentTemplatesModal({
     if (!open) return
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
+      if (hasOpenOverlay() || document.querySelector('.confirm-backdrop, [role="alertdialog"]')) {
+        return
+      }
       if (pickerOpen) {
+        event.preventDefault()
+        event.stopPropagation()
         setPickerOpen(false)
         return
       }
@@ -157,17 +194,19 @@ export function InstrumentTemplatesModal({
 
   const remove = async () => {
     if (!selected || saving || readOnly) return
-    const ok = await confirmDialog({
-      title: tr('tpl.delete.title'),
-      message: tr('tpl.delete.msg', { name: selected.name }),
-      ok: tr('tpl.delete.ok'),
-      cancel: tr('tpl.delete.cancel'),
-      danger: true,
-      icon: 'trash',
-    })
-    if (!ok) return
+    if (confirmingRef.current) return
+    confirmingRef.current = true
     setSaving(true)
     try {
+      const ok = await confirmDialog({
+        title: tr('tpl.delete.title'),
+        message: tr('tpl.delete.msg', { name: selected.name }),
+        ok: tr('tpl.delete.ok'),
+        cancel: tr('tpl.delete.cancel'),
+        danger: true,
+        icon: 'trash',
+      })
+      if (!ok) return
       await deleteInstrumentTemplate(selected.id)
       const list = await reload()
       applyTemplate(list[0] ?? null)
@@ -176,6 +215,7 @@ export function InstrumentTemplatesModal({
     } catch (error) {
       toast({ title: apiErrorMessage(error), type: 'error' })
     } finally {
+      confirmingRef.current = false
       setSaving(false)
     }
   }
@@ -221,6 +261,7 @@ export function InstrumentTemplatesModal({
               <button
                 type="button"
                 className={`tpl-item${isNew ? ' is-cur' : ''}`}
+                disabled={saving}
                 onClick={() => applyTemplate(null)}
               >
                 <b>{tr('tpl.new')}</b>
@@ -231,6 +272,7 @@ export function InstrumentTemplatesModal({
                   key={template.id}
                   type="button"
                   className={`tpl-item${template.id === selectedId ? ' is-cur' : ''}`}
+                  disabled={saving}
                   onClick={() => applyTemplate(template)}
                 >
                   <b>
@@ -285,7 +327,7 @@ export function InstrumentTemplatesModal({
                     <button
                       type="button"
                       className="bt-link"
-                      disabled={instruments.length >= TEMPLATE_INSTRUMENTS_MAX}
+                      disabled={!pickerOpen && instruments.length >= TEMPLATE_INSTRUMENTS_MAX}
                       onClick={() => setPickerOpen((open) => !open)}
                     >
                       {tr('tpl.addInstrument')}

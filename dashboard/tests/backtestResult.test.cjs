@@ -470,3 +470,80 @@ test('parseMarkerKind and eventGroup support the runtime entry_market marker', (
   const counts = result.eventKindCounts(events.items)
   assert.equal(counts.entry, 1)
 })
+
+test('tradesToCsv neutralizes formula-leading strings while leaving negative numbers untouched', () => {
+  const trades = result.parseTrades([
+    {
+      id: 'a',
+      ordinal: 1,
+      symbol: '=BTC',
+      side: 'long',
+      qty: 1,
+      entry_time: '2026-01-02T00:00:00Z',
+      entry_price: 100,
+      entry_reason: '+cmd\r\nline2',
+      exit_time: '2026-01-03T00:00:00Z',
+      exit_price: 90,
+      exit_reason: '@note',
+      pnl_abs: -10,
+      pnl_pct: -10,
+      bars: 5,
+      mae_pct: -12,
+      mfe_pct: 1,
+    },
+  ])
+  const csv = result.tradesToCsv(trades)
+  assert.ok(csv.includes("'=BTC"))
+  assert.ok(csv.includes(`"'+cmd\r\nline2"`))
+  assert.ok(csv.includes("'@note"))
+  assert.ok(csv.includes(',-10,-10,5,-12,1'))
+})
+
+test('intervalForTimeframe accepts both short and API interval forms', () => {
+  assert.equal(result.intervalForTimeframe('M1'), '1min')
+  assert.equal(result.intervalForTimeframe('1min'), '1min')
+  assert.equal(result.intervalForTimeframe('M3'), '3min')
+  assert.equal(result.intervalForTimeframe('3MIN'), '3min')
+  assert.equal(result.intervalForTimeframe('M5'), '5min')
+  assert.equal(result.intervalForTimeframe('5min'), '5min')
+  assert.equal(result.intervalForTimeframe('M15'), '15min')
+  assert.equal(result.intervalForTimeframe('15MIN'), '15min')
+  assert.equal(result.intervalForTimeframe('M30'), '30min')
+  assert.equal(result.intervalForTimeframe('30min'), '30min')
+  assert.equal(result.intervalForTimeframe('H1'), '1h')
+  assert.equal(result.intervalForTimeframe('1h'), '1h')
+  assert.equal(result.intervalForTimeframe('H2'), '2h')
+  assert.equal(result.intervalForTimeframe('2H'), '2h')
+  assert.equal(result.intervalForTimeframe('H4'), '4h')
+  assert.equal(result.intervalForTimeframe('4h'), '4h')
+  assert.equal(result.intervalForTimeframe('D1'), '1D')
+  assert.equal(result.intervalForTimeframe('1D'), '1D')
+})
+
+test('periodRange clamps end-of-month dates cleanly', () => {
+  assert.deepEqual(result.periodRange('1m', '2026-03-31'), { from: '2026-02-28', to: '2026-03-31' })
+  assert.deepEqual(result.periodRange('1m', '2024-03-31'), { from: '2024-02-29', to: '2024-03-31' })
+  assert.deepEqual(result.periodRange('1m', '2026-05-31'), { from: '2026-04-30', to: '2026-05-31' })
+})
+
+test('segmentCoversTime and sortTrades compare timestamps numerically', () => {
+  const seg = result.parseBacktestResult(payload).waveSegments[0]
+  assert.equal(result.segmentCoversTime(seg, '2026-01-02T03:00:00+03:00'), true)
+  assert.equal(result.segmentCoversTime(seg, '2026-01-02T02:59:59+03:00'), false)
+  const trades = result.parseTrades([
+    { id: 'a', ordinal: 1, side: 'long', entry_time: '2026-01-02T04:00:00+03:00', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 1 },
+    { id: 'b', ordinal: 2, side: 'long', entry_time: '2026-01-02T02:00:00Z', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 0 },
+  ])
+  assert.deepEqual(
+    result.sortTrades(trades, 'entryTime', 'asc').map((item) => item.id),
+    ['a', 'b'],
+  )
+  assert.deepEqual(
+    result.filterTrades(trades, { side: 'all', result: 'win' }).map((item) => item.id),
+    ['a'],
+  )
+  assert.deepEqual(
+    result.filterTrades(trades, { side: 'all', result: 'loss' }).map((item) => item.id),
+    [],
+  )
+})

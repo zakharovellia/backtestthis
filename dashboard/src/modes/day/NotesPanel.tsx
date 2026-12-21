@@ -99,12 +99,19 @@ export function NotesPanel({
   const latest = useRef({ symbol, dateKey, author, onChanged, t })
   const lastSavedSignature = useRef('')
   const inFlight = useRef(false)
+  const pendingRetry = useRef(false)
   const draftToken = useRef(0)
   const starRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   useEffect(() => {
     latest.current = { symbol, dateKey, author, onChanged, t }
   })
+
+  useEffect(() => {
+    setAuthorFilter('')
+    setTagFilter('')
+    setShowAll(false)
+  }, [symbol])
 
   useEffect(() => {
     draftToken.current += 1
@@ -142,6 +149,14 @@ export function NotesPanel({
   const options = useMemo(() => tagOptions(notes, editor.tags), [notes, editor.tags])
   const authors = useMemo(() => noteAuthors(notes), [notes])
   const tags = useMemo(() => noteTags(notes), [notes])
+
+  useEffect(() => {
+    if (!loading && authorFilter && !authors.includes(authorFilter)) setAuthorFilter('')
+  }, [loading, authorFilter, authors])
+
+  useEffect(() => {
+    if (!loading && tagFilter && !tags.includes(tagFilter)) setTagFilter('')
+  }, [loading, tagFilter, tags])
   const filtered = useMemo(
     () => filterNotes(rated, { author: authorFilter, tag: tagFilter }),
     [rated, authorFilter, tagFilter],
@@ -156,10 +171,15 @@ export function NotesPanel({
   const persist = useCallback(async (draft: NoteDraft) => {
     const { symbol: activeSymbol, dateKey: activeDate, author: activeAuthor } = latest.current
     const text = draft.text.trim()
-    if (!text || inFlight.current) return
+    if (!text) return
+    if (inFlight.current) {
+      pendingRetry.current = true
+      return
+    }
     const signature = draftSignature({ ...draft, text })
     if (draft.id && signature === lastSavedSignature.current) return
     inFlight.current = true
+    pendingRetry.current = false
     const token = draftToken.current
     setSaving(true)
     setSaveError(null)
@@ -193,7 +213,10 @@ export function NotesPanel({
     } finally {
       inFlight.current = false
       setSaving(false)
-      if (saved) setSaveTick((value) => value + 1)
+      if (saved || pendingRetry.current) {
+        pendingRetry.current = false
+        setSaveTick((value) => value + 1)
+      }
     }
     // Latest props live in a ref so a parent re-render cannot restart the debounce timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -212,13 +235,14 @@ export function NotesPanel({
     setSaveError(null)
     try {
       await deleteSessionNote(id)
-      if (editor.id === id) {
+      setEditor((current) => {
+        if (current.id !== id) return current
         draftToken.current += 1
-        setEditor(EMPTY_EDITOR)
         lastSavedSignature.current = ''
-      }
+        return EMPTY_EDITOR
+      })
       forgetRating(id)
-      setConfirmId(null)
+      setConfirmId((current) => (current === id ? null : current))
       onChanged()
     } catch {
       setSaveError(t('day.notes.saveError'))

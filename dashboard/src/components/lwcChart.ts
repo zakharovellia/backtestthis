@@ -88,7 +88,7 @@ function chartTickLabel(
       date,
     );
   }
-  if (type === TickMarkType.DayOfMonth) {
+  if (type === TickMarkType.DayOfMonth || !display.intraday) {
     return dateFormatter(display, "tick-day", { day: "numeric" }).format(date);
   }
   if (type === TickMarkType.TimeWithSeconds) {
@@ -169,7 +169,7 @@ export function createThemedChart(
     },
     timeScale: {
       borderVisible: false,
-      timeVisible: true,
+      timeVisible: display?.intraday ?? true,
       secondsVisible: false,
       rightOffset: 2,
       ...(display

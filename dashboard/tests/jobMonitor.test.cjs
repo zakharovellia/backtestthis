@@ -270,6 +270,10 @@ test('polling stops once the run reaches a final status', async () => {
     assert.match(view.text(), /Success/)
     assert.match(view.text(), /loader=bybit/)
     const settled = polls.length
+    assert.ok(
+      view.backend.state.requests.some((item) => item.call === 'onChanged'),
+      'parent was not notified when the active run reached a terminal status',
+    )
     // A finished run must not keep a timer alive: no further requests.
     await view.wait(120)
     assert.equal(

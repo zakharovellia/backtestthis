@@ -6,8 +6,16 @@ import { apiClient, effectiveApiBaseUrl } from './client'
 export { apiErrorMessage as authErrorMessage } from './client'
 
 export async function fetchAuthMe(): Promise<AuthMeResponse> {
-  const { data } = await apiClient.get<AuthMeResponse>('/api/AuthMe')
-  return data
+  const { data } = await apiClient.get<unknown>('/api/AuthMe')
+  if (
+    typeof data !== 'object' ||
+    data === null ||
+    typeof (data as { login?: unknown }).login !== 'string' ||
+    !(data as { login: string }).login.trim()
+  ) {
+    throw new Error('Invalid auth response')
+  }
+  return data as AuthMeResponse
 }
 
 export async function logoutAuth(): Promise<void> {

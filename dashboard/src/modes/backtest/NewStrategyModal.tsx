@@ -43,22 +43,34 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   const [taskId, setTaskId] = useState<string | null>(null)
   const [generation, setGeneration] = useState<StrategyGeneration | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const [saving, setSaving] = useState(false)
   const pollRef = useRef(0)
   const onStartedRef = useRef(onStarted)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     onStartedRef.current = onStarted
   }, [onStarted])
 
   useEffect(() => {
-    if (!open) return
     pollRef.current += 1
     setPhase('form')
     setTaskId(null)
     setGeneration(null)
     setFormError(null)
+    setSubmitting(false)
     setSaving(false)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    dialogRef.current?.focus()
+    return () => {
+      previousFocus?.focus?.()
+    }
   }, [open])
 
   useEffect(() => {
@@ -74,7 +86,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   }, [open, onClose])
 
   useEffect(() => {
-    if (phase !== 'run' || !taskId) return
+    if (!open || phase !== 'run' || !taskId) return
     const token = pollRef.current
     let timer = 0
     const tick = async () => {
@@ -88,7 +100,12 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         }
         setGeneration(next)
         if (next.status === 'done') {
-          setPhase('done')
+          if (!next.draft) {
+            setFormError(next.error?.detail ?? t('ns.errorGeneric' as TranslationKey))
+            setPhase('error')
+          } else {
+            setPhase('done')
+          }
           onStartedRef.current?.()
           return
         }
@@ -114,7 +131,7 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
       window.clearTimeout(timer)
       pollRef.current += 1
     }
-  }, [phase, taskId, t])
+  }, [open, phase, taskId, t])
 
   if (!open) return null
 
@@ -122,8 +139,11 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
   const readyToSend = trimmed.length >= 10 && trimmed.length <= 8000
 
   const start = async () => {
-    if (!readyToSend || phase !== 'form') return
+    if (!readyToSend || phase !== 'form' || submitting) return
+    setSubmitting(true)
     setFormError(null)
+    pollRef.current += 1
+    const token = pollRef.current
     try {
       const result = await generateStrategy({
         prompt: trimmed,
@@ -131,18 +151,21 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         symbol: undefined,
         timeframe: undefined,
       })
+      if (pollRef.current !== token) return
       if (!result) {
         setFormError(t('ns.errorGeneric' as TranslationKey))
         setPhase('error')
         return
       }
-      pollRef.current += 1
       setTaskId(result.taskId)
       setPhase('run')
       onStartedRef.current?.()
     } catch (caught) {
+      if (pollRef.current !== token) return
       setFormError(apiErrorMessage(caught))
       setPhase('error')
+    } finally {
+      if (pollRef.current === token) setSubmitting(false)
     }
   }
 
@@ -165,6 +188,9 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
     const draft = generation?.draft
     if (!draft) return
     if (draft.strategyId) {
+      setPrompt('')
+      setName('')
+      setShare(false)
       onCreated(draft.strategyId)
       onClose()
       return
@@ -193,6 +219,9 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
         setFormError(t('ns.errorGeneric' as TranslationKey))
         return
       }
+      setPrompt('')
+      setName('')
+      setShare(false)
       onCreated(created.id)
       onClose()
     } catch (caught) {
@@ -206,7 +235,14 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
 
   return createPortal(
     <div className="bt-modal-backdrop ns-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="bt-modal ns-modal" role="dialog" aria-modal="true" aria-labelledby="ns-title">
+      <div
+        className="bt-modal ns-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ns-title"
+        ref={dialogRef}
+        tabIndex={-1}
+      >
         <header className="bt-modal-head ns-head">
           <span className="ns-ico" aria-hidden="true">
             <SparkIcon size={18} />
@@ -268,7 +304,12 @@ export function NewStrategyModal({ open, onClose, onCreated, onStarted }: NewStr
               <button type="button" className="btn" onClick={onClose}>
                 {t('ns.cancel' as TranslationKey)}
               </button>
-              <button type="button" className="btn primary" disabled={!readyToSend} onClick={() => void start()}>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!readyToSend || submitting}
+                onClick={() => void start()}
+              >
                 {t('ns.submit' as TranslationKey)}
               </button>
             </footer>

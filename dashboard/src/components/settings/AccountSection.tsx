@@ -78,23 +78,38 @@ export function AccountSection() {
   )
   const focusedLoss = useRef<string | null>(null)
   const previousRisks = useRef<Record<string, AccountRisk>>({})
+  const committedRef = useRef<Record<string, AccountRisk>>({})
 
   useEffect(() => {
     const next = Object.fromEntries(
       accountRiskSection(accounts).rows.map((row) => [row.account.id, row.risk]),
     )
+    const prev = previousRisks.current
     setLossText((current) =>
       reconcileLossText({
         text: current,
-        previous: previousRisks.current,
+        previous: prev,
         next,
         focused: focusedLoss.current,
       }),
     )
     previousRisks.current = next
+    committedRef.current = next
     setCommitted(next)
-    setPreview(next)
-  }, [accounts])
+    setPreview((current) => {
+      const merged: Record<string, AccountRisk> = {}
+      for (const [id, risk] of Object.entries(next)) {
+        const before = prev[id]
+        const unchanged = before !== undefined && sameAccountRisk(before, risk)
+        if ((writer.isPending(id) || unchanged) && current[id]) {
+          merged[id] = current[id]
+        } else {
+          merged[id] = risk
+        }
+      }
+      return merged
+    })
+  }, [accounts, writer])
 
   const riskFormatter = new Intl.NumberFormat(locale, {
     minimumFractionDigits: 1,
@@ -118,12 +133,14 @@ export function AccountSection() {
     setSaving((current) => markSaving(current, account.id, false))
     if (!outcome) return
     if (outcome.status === 'saved') {
+      committedRef.current = { ...committedRef.current, [account.id]: outcome.risk }
       setCommitted((current) => ({ ...current, [account.id]: outcome.risk }))
       setPreview((current) => ({ ...current, [account.id]: outcome.risk }))
       replaceAccount(outcome.account)
       toast({ type: 'success', title: t('set.acc.saved'), sub: account.label })
     } else {
-      setPreview((current) => ({ ...current, [account.id]: base }))
+      const fallback = committedRef.current[account.id] ?? accountRisk(account)
+      setPreview((current) => ({ ...current, [account.id]: fallback }))
       toast({ type: 'error', title: t('set.acc.saveFail'), sub: outcome.message })
     }
   }
@@ -279,6 +296,7 @@ export function AccountSection() {
                       }}
                       onBlur={(event) => {
                         focusedLoss.current = null
+                        if (writer.isPending(account.id)) return
                         commitLoss(account, event.target.value)
                         setLossText((current) => {
                           const next = { ...current }

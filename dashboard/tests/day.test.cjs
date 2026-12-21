@@ -412,3 +412,32 @@ test('a closed, not yet open or past day is not the current session', () => {
   assert.deepEqual(day.sessionsWithCurrent(['2026-11-13'], '2026-11-13'), ['2026-11-13'])
   assert.deepEqual(day.sessionsWithCurrent(['2026-11-13'], '2026-11-10'), ['2026-11-13'])
 })
+
+test('timeToLogical and logicalToTime guard non-finite inputs and non-positive steps', () => {
+  const times = [100, 160, 220]
+  assert.equal(day.timeToLogical(times, Number.NaN), null)
+  assert.equal(day.timeToLogical(times, Number.POSITIVE_INFINITY), null)
+  assert.equal(day.logicalToTime(times, Number.NaN), null)
+  assert.equal(day.logicalToTime(times, Number.NEGATIVE_INFINITY), null)
+  assert.equal(day.timeToLogical([100, 100], 50), null)
+  assert.equal(day.timeToLogical([100, 100], 150), null)
+  assert.equal(day.timeToLogical([100, 100], 100), 0)
+  assert.equal(day.logicalToTime([100, 100], -1), null)
+  assert.equal(day.logicalToTime([100, 100], 2), null)
+  assert.equal(day.logicalToTime([100, 100], 0), 100)
+})
+
+test('activeTradingDate falls back to SESSION_TIME_ZONE on invalid exchange_timezone', () => {
+  const now = new Date('2026-11-15T22:30:00Z')
+  assert.equal(
+    day.activeTradingDate(
+      tradingHours({
+        trading_start_utc: '2026-11-15T00:00:00Z',
+        trading_end_utc: '2026-11-16T00:00:00Z',
+        exchange_timezone: 'Invalid/Zone',
+      }),
+      now,
+    ),
+    '2026-11-16',
+  )
+})

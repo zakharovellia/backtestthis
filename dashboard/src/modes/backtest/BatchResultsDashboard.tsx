@@ -125,11 +125,12 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   const pendingCount = batchRuns.filter(
     (run) => run.status === 'pending' || run.status === 'running',
   ).length
+  const hasPending = pendingCount > 0
 
   useEffect(() => {
     if (!seed) return
     setLoaded((current) =>
-      current[seed.run.runId]
+      current[seed.run.runId]?.result
         ? current
         : { ...current, [seed.run.runId]: { result: seed, error: null } },
     )
@@ -171,12 +172,24 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   }, [doneRuns, loaded])
 
   useEffect(() => {
-    if (!pendingCount) return
-    const timer = window.setInterval(() => {
-      void refreshRuns()
-    }, REFRESH_MS)
-    return () => window.clearInterval(timer)
-  }, [pendingCount, refreshRuns])
+    if (!hasPending) return
+    let active = true
+    let timer = 0
+    const tick = async () => {
+      try {
+        await refreshRuns()
+      } finally {
+        if (active) {
+          timer = window.setTimeout(() => void tick(), REFRESH_MS)
+        }
+      }
+    }
+    timer = window.setTimeout(() => void tick(), REFRESH_MS)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [hasPending, refreshRuns])
 
   const equity = useMemo(() => aggregateEquity(entries), [entries])
   const summary = useMemo(() => batchSummary(entries, equity), [entries, equity])
@@ -313,8 +326,14 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
         <div className="bt-card-body bt-card-body-lg">
           {equity.length ? (
             <EquityChart equity={equity} />
-          ) : (
+          ) : pendingCount || loadingResults ? (
             <p className="bt-note">{t('bt.batch.loading')}</p>
+          ) : failed.length || summary.failedCount > 0 ? (
+            <p className="bt-note" role="alert">
+              {t('bt.error')}
+            </p>
+          ) : (
+            <p className="bt-note">{t('bt.state.noTrades')}</p>
           )}
         </div>
       </div>

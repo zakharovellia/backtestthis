@@ -28,7 +28,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     <K extends keyof DashboardSettings>(key: K, value: DashboardSettings[K]) => {
       const next = { ...getSettingsSnapshot(), [key]: value }
       setSettingsSnapshot(next)
-      setSettings(next)
+      setSettings(getSettingsSnapshot())
     },
     [],
   )

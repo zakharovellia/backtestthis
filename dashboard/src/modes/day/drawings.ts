@@ -53,7 +53,12 @@ export function createDrawingId(): string {
 function isDrawingPoint(value: unknown): value is DrawingPoint {
   if (typeof value !== 'object' || value === null) return false
   const point = value as Record<string, unknown>
-  return typeof point.time === 'string' && typeof point.price === 'number'
+  return (
+    typeof point.time === 'string' &&
+    Number.isFinite(Date.parse(point.time)) &&
+    typeof point.price === 'number' &&
+    Number.isFinite(point.price)
+  )
 }
 
 function normalizeDrawing(raw: unknown): Drawing | null {
@@ -61,7 +66,7 @@ function normalizeDrawing(raw: unknown): Drawing | null {
   const drawing = raw as Record<string, unknown>
   if (typeof drawing.id !== 'string') return null
   if (drawing.kind === 'level') {
-    if (typeof drawing.price !== 'number') return null
+    if (typeof drawing.price !== 'number' || !Number.isFinite(drawing.price)) return null
     return { id: drawing.id, kind: 'level', price: drawing.price }
   }
   if (drawing.kind === 'trend' || drawing.kind === 'zone') {

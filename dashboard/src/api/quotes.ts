@@ -37,16 +37,21 @@ export async function fetchQuotes(
   }
   if (exchange) params.exchange = exchange
   const { data } = await apiClient.get<FetchQuotesResponse>('/api/FetchQuotes', { params })
-  return data.quotes ?? []
+  return Array.isArray(data?.quotes) ? data.quotes : []
 }
 
 export async function fetchLastQuote(
   symbol: string,
   interval = '1min',
   includeForming = true,
+  exchange?: string,
 ): Promise<Quote | null> {
-  const { data } = await apiClient.get<LastQuoteResponse>('/api/GetLastQuote', {
-    params: { symbol, interval, include_forming: includeForming ? 'true' : 'false' },
-  })
-  return data.quote ?? null
+  const params: Record<string, string> = {
+    symbol,
+    interval,
+    include_forming: includeForming ? 'true' : 'false',
+  }
+  if (exchange) params.exchange = exchange
+  const { data } = await apiClient.get<LastQuoteResponse>('/api/GetLastQuote', { params })
+  return data?.quote ?? null
 }

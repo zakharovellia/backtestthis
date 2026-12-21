@@ -8,7 +8,7 @@ interface ErrorBoundaryProps {
 }
 
 interface ErrorBoundaryState {
-  error: Error | null
+  hasError: boolean
   resetKey: string | undefined
 }
 
@@ -27,18 +27,18 @@ function BlockError({ className, onRetry }: { className?: string; onRetry: () =>
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryProps) {
     super(props)
-    this.state = { error: null, resetKey: props.resetKey }
+    this.state = { hasError: false, resetKey: props.resetKey }
   }
 
-  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
-    return { error }
+  static getDerivedStateFromError(): Partial<ErrorBoundaryState> {
+    return { hasError: true }
   }
 
   static getDerivedStateFromProps(
     props: ErrorBoundaryProps,
     state: ErrorBoundaryState,
   ): Partial<ErrorBoundaryState> | null {
-    if (props.resetKey !== state.resetKey) return { error: null, resetKey: props.resetKey }
+    if (props.resetKey !== state.resetKey) return { hasError: false, resetKey: props.resetKey }
     return null
   }
 
@@ -47,11 +47,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   render(): ReactNode {
-    if (this.state.error) {
+    if (this.state.hasError) {
       return (
         <BlockError
           className={this.props.className}
-          onRetry={() => this.setState({ error: null })}
+          onRetry={() => this.setState({ hasError: false })}
         />
       )
     }

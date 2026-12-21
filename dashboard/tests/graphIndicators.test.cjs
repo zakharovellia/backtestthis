@@ -530,3 +530,45 @@ test('warmup window follows definition min_bars and numeric params', () => {
   assert.equal(graph.warmupFrom('2026-01-02T00:00:00Z', 300 * 60), '2026-01-01T19:00:00.000Z')
   assert.equal(graph.warmupFrom('2026-01-02T00:00:00Z', 0), '2026-01-02T00:00:00Z')
 })
+
+test('mergeSeries dedupes by epoch second and keeps colors stable across missing results', () => {
+  const ema = { ...rsi, code: 'ema', name: 'EMA', scale: 'price' }
+  const selections = [
+    { instanceId: 'ema', code: 'ema', params: {}, visible: true },
+    { instanceId: 'rsi', code: 'rsi', params: {}, visible: true },
+  ]
+  const rsiResult = {
+    instance_id: 'rsi',
+    code: 'rsi',
+    kind: 'system',
+    output_type: 'line',
+    scale: 'separate',
+    outputs: ['value'],
+    params: {},
+    points: [
+      { datetime: '2026-01-01T00:00:00Z', values: { value: 40 } },
+      { datetime: '2026-01-01T03:00:00+03:00', values: { value: 45 } },
+      { datetime: 'invalid', values: { value: 50 } },
+    ],
+  }
+  const full = graph.mergeSeries(
+    selections,
+    [ema, rsi],
+    [
+      {
+        ...rsiResult,
+        instance_id: 'ema',
+        code: 'ema',
+        scale: 'price',
+        points: [{ datetime: '2026-01-01T00:00:00Z', values: { value: 100 } }],
+      },
+      rsiResult,
+    ],
+  )
+  const partial = graph.mergeSeries(selections, [ema, rsi], [rsiResult])
+  assert.equal(partial.length, 1)
+  assert.equal(partial[0].lines[0].color, full[1].lines[0].color)
+  assert.deepEqual(partial[0].lines[0].points, [
+    { datetime: '2026-01-01T03:00:00+03:00', value: 45 },
+  ])
+})

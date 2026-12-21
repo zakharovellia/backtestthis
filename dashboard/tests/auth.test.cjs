@@ -42,6 +42,8 @@ test('safeRedirectPath rejects absolute and protocol-relative targets', () => {
   assert.equal(safeRedirectPath('//evil.example'), '/')
   assert.equal(safeRedirectPath('https://evil.example'), '/')
   assert.equal(safeRedirectPath('/dashboard\\evil'), '/')
+  assert.equal(safeRedirectPath('/\t/evil.example'), '/')
+  assert.equal(safeRedirectPath('/dashboard\nLocation: evil'), '/')
 })
 
 test('detectLocale uses saved choice, browser language and russian fallback', () => {
@@ -66,6 +68,8 @@ test('translate resolves keys and interpolates variables', () => {
     'Signed in as Ada.',
   )
   assert.equal(translate('ru', 'missing.key'), 'missing.key')
+  assert.equal(translate('ru', 'toString'), 'toString')
+  assert.equal(translate('en', 'constructor', { a: 1 }), 'constructor')
 })
 
 test('every locale contains every russian translation key', () => {

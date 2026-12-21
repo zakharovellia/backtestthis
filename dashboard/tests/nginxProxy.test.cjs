@@ -16,7 +16,7 @@ function locationBlock(match) {
 }
 
 test('health запрос дашборда идёт на /health', () => {
-  assert.match(clientSource, /apiClient\.get\('\/health'/)
+  assert.match(clientSource, /apiClient\.get(?:<[^>]+>)?\('\/health'/)
 })
 
 test('nginx проксирует /health на backend, а не отдаёт SPA', () => {
@@ -26,6 +26,6 @@ test('nginx проксирует /health на backend, а не отдаёт SPA'
 })
 
 test('SPA-роутинг и прокси /api/ остались на месте', () => {
-  assert.match(locationBlock('location /api/ {'), /proxy_pass http:\/\/backend:8080;/)
+  assert.match(locationBlock('location ^~ /api/ {'), /proxy_pass http:\/\/backend:8080;/)
   assert.match(locationBlock('location / {'), /try_files \$uri \$uri\.html \$uri\/ \/index\.html;/)
 })

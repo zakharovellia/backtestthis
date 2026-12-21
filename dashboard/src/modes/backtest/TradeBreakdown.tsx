@@ -1,4 +1,5 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useI18n } from '@/i18n/I18nContext'
 import type { BacktestTrade } from '@/api/backtest'
 import { formatBars, formatPercent, formatPrice, formatUtcTime } from './backtestFormat'
@@ -21,6 +22,16 @@ export function TradeBreakdown({
   onClose,
 }: TradeBreakdownProps) {
   const { t, locale } = useI18n()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    dialogRef.current?.focus()
+    return () => {
+      previousFocus?.focus?.()
+    }
+  }, [])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -28,8 +39,14 @@ export function TradeBreakdown({
         event.stopPropagation()
         onClose()
       }
-      if (event.key === 'ArrowLeft') onPrev()
-      if (event.key === 'ArrowRight') onNext()
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault()
+        onPrev()
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault()
+        onNext()
+      }
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
@@ -37,13 +54,19 @@ export function TradeBreakdown({
 
   const price = (value: number) => formatPrice(value, locale)
 
-  return (
-    <div className="bt-modal-backdrop" role="presentation" onClick={onClose}>
+  return createPortal(
+    <div
+      className="bt-modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
       <div
         className="bt-modal glass"
         role="dialog"
+        aria-modal="true"
         aria-label={t('bt.breakdown.title')}
-        onClick={(event) => event.stopPropagation()}
+        ref={dialogRef}
+        tabIndex={-1}
       >
         <header className="bt-modal-head">
           <button
@@ -133,6 +156,7 @@ export function TradeBreakdown({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

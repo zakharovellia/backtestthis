@@ -183,7 +183,16 @@ export function normalizeApiUrl(value: string): string {
 
 export function isValidApiUrl(value: string): boolean {
   const trimmed = value.trim()
-  return trimmed === '' || /^(https?:\/\/|\/)/.test(trimmed)
+  if (trimmed === '') return true
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//') && !/\s/.test(trimmed)
+  }
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname !== ''
+  } catch {
+    return false
+  }
 }
 
 export function normalizeSettings(raw: unknown): DashboardSettings {

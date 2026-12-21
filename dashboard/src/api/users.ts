@@ -13,8 +13,8 @@ export interface UserView {
 }
 
 export async function fetchUsers(): Promise<UserView[]> {
-  const { data } = await apiClient.get<{ users: UserView[] }>('/api/FetchUsers')
-  return data.users
+  const { data } = await apiClient.get<{ users?: unknown }>('/api/FetchUsers')
+  return Array.isArray(data?.users) ? (data.users as UserView[]) : []
 }
 
 export async function updateUserRole(userId: string, role: AuthRole): Promise<UserView> {

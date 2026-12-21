@@ -78,6 +78,7 @@ export function QuoteProvidersSection() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [checks, setChecks] = useState<Record<string, ProviderCheckRecord | null>>({})
   const [draftTokens, setDraftTokens] = useState<Record<string, string>>({})
+  const [testedDraftTokens, setTestedDraftTokens] = useState<Record<string, string>>({})
   const [tokenVisible, setTokenVisible] = useState<Record<string, boolean>>({})
   const [probing, setProbing] = useState<string | null>(null)
   const [savingToken, setSavingToken] = useState<string | null>(null)
@@ -148,11 +149,17 @@ export function QuoteProvidersSection() {
         provider: spec.code,
         label: connection?.label ?? spec.name,
         is_service: true,
-        settings: {},
+        settings: { ...(connection?.settings ?? {}) },
         secrets: { [TOKEN_FIELD]: draft },
       })
       replaceConnection(saved)
       setDraftTokens((prev) => ({ ...prev, [spec.code]: '' }))
+      setTestedDraftTokens((prev) => {
+        if (!(spec.code in prev)) return prev
+        const next = { ...prev }
+        delete next[spec.code]
+        return next
+      })
       setTokenVisible((prev) => ({ ...prev, [spec.code]: false }))
       toast({
         type: 'success',
@@ -169,8 +176,9 @@ export function QuoteProvidersSection() {
   const handleProbe = async (spec: ProviderSpec) => {
     if (probing !== null) return
     const draft = draftTokens[spec.code] ?? ''
+    const trimmedDraft = draft.trim()
     const { saved } = serviceTokenOf(spec.code)
-    if (spec.serviceConnectionRequired && !saved && draft.trim() === '') {
+    if (spec.serviceConnectionRequired && !saved && trimmedDraft === '') {
       toast({ type: 'error', title: t('set.pr.testFail'), sub: t('set.pr.probe.noToken') })
       return
     }
@@ -178,6 +186,12 @@ export function QuoteProvidersSection() {
     try {
       const result = await testProviderConnection(buildQuoteProbePayload(spec.code, draft))
       setChecks((prev) => ({ ...prev, [spec.code]: checkRecordFromTest(result) }))
+      setTestedDraftTokens((prev) => {
+        const next = { ...prev }
+        if (result.ok && trimmedDraft !== '') next[spec.code] = trimmedDraft
+        else delete next[spec.code]
+        return next
+      })
       const latency = result.latencyMs === null ? '' : ` · ${t('set.ex.ms', { ms: result.latencyMs })}`
       toast({
         type: result.ok ? 'success' : 'error',
@@ -185,6 +199,12 @@ export function QuoteProvidersSection() {
         sub: result.ok ? `${spec.name}${latency}` : `${spec.name} · ${result.error ?? ''}`,
       })
     } catch (error) {
+      setTestedDraftTokens((prev) => {
+        if (!(spec.code in prev)) return prev
+        const next = { ...prev }
+        delete next[spec.code]
+        return next
+      })
       setChecks((prev) => ({
         ...prev,
         [spec.code]: {
@@ -245,7 +265,10 @@ export function QuoteProvidersSection() {
         const channel = meta ? t(meta.channel, { count: countText ?? spec.instrumentsCount }) : spec.code
         const now = checkAgoText(check?.checkedAt ?? null, locale)
         const detail = check?.summary ?? (meta ? t(meta.okDetail) : '')
-        const draftChecked = draftToken.trim() !== '' && check?.ok === true
+        const draftChecked =
+          draftToken.trim() !== '' &&
+          check?.ok === true &&
+          testedDraftTokens[spec.code] === draftToken.trim()
 
         return (
           <section className="ex-sec prov-sec" id={`prov_${spec.code}`} key={spec.code}>
@@ -387,7 +410,7 @@ export function QuoteProvidersSection() {
                   <button
                     type="button"
                     className="btn prov-test-btn"
-                    disabled={testing}
+                    disabled={probing !== null}
                     aria-busy={testing}
                     onClick={() => void handleProbe(spec)}
                   >
