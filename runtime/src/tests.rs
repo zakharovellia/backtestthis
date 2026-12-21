@@ -709,6 +709,58 @@ fn annotate_live_tail_keeps_in_progress_session_open() {
 }
 
 #[test]
+fn legacy_meta_timeframe_keeps_old_strategy_bar_size() {
+    let legacy = r#"
+local M = {}
+M.meta = { timeframes = { "H1" }, warmup_bars = 5 }
+function M.init(ctx)
+    return { sma = ctx.indicator("sma", { period = 3 }) }
+end
+function M.on_bar(state, bar, ctx) end
+return M
+"#;
+    let resolver = ArtifactResolver::new(None, None, HashMap::new());
+    let program = Program::build_strategy(
+        resolver.clone(),
+        "1min",
+        legacy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    assert_eq!(program.base_tf, "H1");
+    assert_eq!(program.base_step_secs, 3600);
+    assert_eq!(program.manifest[0]["timeframe"], json!("H1"));
+
+    let current = r#"
+local M = {}
+M.meta = { warmup_bars = 5 }
+function M.init(ctx)
+    return { sma = ctx.indicator("sma", { period = 3 }) }
+end
+function M.on_bar(state, bar, ctx) end
+return M
+"#;
+    let program = Program::build_strategy(
+        resolver,
+        "1min",
+        current,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    assert_eq!(program.base_tf, "1min");
+    assert_eq!(program.base_step_secs, 60);
+    assert_eq!(program.manifest[0]["timeframe"], json!("1min"));
+}
+
+#[test]
 fn live_tick_update_reaches_on_bar_within_the_same_minute() {
     let strategy = r#"
 local M = {}

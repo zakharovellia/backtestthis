@@ -989,7 +989,8 @@ pub fn execute_backtest_blocking(
         60_000,
     )?;
     let warmup = program.warmup_bars;
-    let step = STRATEGY_BASE_STEP_SECS;
+    let step = program.base_step_secs;
+    let timeframe = program.base_tf.clone();
     let (symbol_id, _exchange) = handle.block_on(crate::db::resolve_symbol(
         pool,
         &req.symbol,
@@ -999,7 +1000,7 @@ pub fn execute_backtest_blocking(
     let bars = handle.block_on(load_quotes_with_warmup(
         pool,
         symbol_id,
-        STRATEGY_BASE_TIMEFRAME,
+        &timeframe,
         req.date_from,
         req.date_to,
         pre_bars,
@@ -1048,12 +1049,11 @@ pub fn run_smoke_blocking(
     resolver: ArtifactResolver,
     req: &SmokeRequest,
 ) -> Value {
-    let timeframe = STRATEGY_BASE_TIMEFRAME;
     let limit_bars = req.bars.unwrap_or(500).clamp(50, 5000);
     let run = || -> Result<Value, String> {
         let mut program = Program::build_strategy(
             resolver.clone(),
-            timeframe,
+            STRATEGY_BASE_TIMEFRAME,
             &req.source,
             req.params.clone(),
             req.indicator_params.clone(),
@@ -1062,7 +1062,8 @@ pub fn run_smoke_blocking(
             5000,
         )?;
         let warmup = program.warmup_bars;
-        let step = STRATEGY_BASE_STEP_SECS;
+        let step = program.base_step_secs;
+        let timeframe = program.base_tf.clone();
         let needed = warmup + limit_bars + 2;
         let symbol = req.symbol.clone().unwrap_or_else(|| "BTCUSDT".to_string());
         let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
@@ -1075,7 +1076,7 @@ pub fn run_smoke_blocking(
         let mut bars = handle.block_on(load_quotes(
             pool,
             symbol_id,
-            timeframe,
+            &timeframe,
             from,
             date_to + Duration::seconds(step),
         ))?;
@@ -1226,7 +1227,6 @@ pub fn evaluate_live_blocking(
     source: &str,
     req: &LiveRequest,
 ) -> Result<Value, String> {
-    let step = STRATEGY_BASE_STEP_SECS;
     let mut program = Program::build_strategy(
         resolver,
         STRATEGY_BASE_TIMEFRAME,
@@ -1238,6 +1238,8 @@ pub fn evaluate_live_blocking(
         15_000,
     )?;
     let warmup = program.warmup_bars;
+    let step = program.base_step_secs;
+    let timeframe = program.base_tf.clone();
     let replay_bars = warmup.saturating_add(STATEFUL_REPLAY_BARS).max(400);
     let now = req.now.unwrap_or_else(Utc::now);
     let tick_bar = match req.tick.as_ref() {
@@ -1261,31 +1263,55 @@ pub fn evaluate_live_blocking(
         req.exchange.as_deref(),
     ))?;
     let target_dt = DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now);
+    let target_end = target_start + step;
     let from = target_dt - warmup_calendar_lookback(replay_bars, step);
     let to = target_dt + Duration::seconds(step);
-    let mut bars = handle.block_on(load_quotes(
-        pool,
-        symbol_id,
-        STRATEGY_BASE_TIMEFRAME,
-        from,
-        to,
-    ))?;
-    if !redis_url.is_empty() {
-        let _ = handle.block_on(async {
-            append_live_redis_bars(redis_url, &req.symbol, &mut bars, STRATEGY_BASE_TIMEFRAME).await
-        });
+    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &timeframe, from, to))?;
+    if step == 60 {
+        if !redis_url.is_empty() {
+            let _ = handle.block_on(async {
+                append_live_redis_bars(redis_url, &req.symbol, &mut bars, "1min").await
+            });
+        }
+        bars.retain(|b| b.ts() < target_end);
+        if let Some(tick) = tick_bar.clone() {
+            let tick_start = bucket_ts(tick.ts(), step);
+            bars.retain(|b| bucket_ts(b.ts(), step) != tick_start);
+            bars.push(tick);
+        }
+    } else {
+        // Legacy sources keep their coarser base frame: rebuild the trailing
+        // buckets from 1-minute history (DB plus streamer Redis bars) and the
+        // live tick, so the forming higher-timeframe bar reacts to the tick.
+        let tail_start = target_start.saturating_sub(step * 2);
+        let tail_from = DateTime::<Utc>::from_timestamp(tail_start, 0).unwrap_or(target_dt);
+        let mut tail_1m = handle.block_on(load_quotes(
+            pool,
+            symbol_id,
+            STRATEGY_BASE_TIMEFRAME,
+            tail_from,
+            to,
+        ))?;
+        if !redis_url.is_empty() {
+            let _ = handle.block_on(async {
+                append_live_redis_bars(redis_url, &req.symbol, &mut tail_1m, "1min").await
+            });
+        }
+        if let Some(tick) = tick_bar.clone() {
+            let tick_start = bucket_ts(tick.ts(), 60);
+            tail_1m.retain(|b| b.ts() < tick_start);
+            tail_1m.push(tick);
+            tail_1m.sort_by_key(|b| b.datetime);
+        }
+        let tail_bars = aggregate_bars(&tail_1m, step);
+        bars.retain(|b| b.ts() < bucket_ts(tail_start, step));
+        bars.extend(tail_bars.into_iter().filter(|b| b.ts() < target_end));
     }
-    let target_end = target_start + step;
+    bars.sort_by_key(|b| b.datetime);
     bars.retain(|b| b.ts() < target_end);
     let max_keep = replay_bars.saturating_add(32);
     if bars.len() > max_keep {
         bars = bars.split_off(bars.len() - max_keep);
-    }
-    if let Some(tick) = tick_bar {
-        let tick_start = bucket_ts(tick.ts(), step);
-        bars.retain(|b| bucket_ts(b.ts(), step) != tick_start);
-        bars.push(tick);
-        bars.sort_by_key(|b| b.datetime);
     }
     if bars.is_empty() {
         return Err(format!("нет котировок для {}", req.symbol));
@@ -1306,6 +1332,10 @@ pub fn evaluate_live_blocking(
         seconds_to_session_end: 0,
         trading_date: String::new(),
     });
+    let tick_datetime = tick_bar.as_ref().map(|b| {
+        b.datetime
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
     Ok(serde_json::json!({
         "ok": true,
         "bar": {
@@ -1313,6 +1343,7 @@ pub fn evaluate_live_blocking(
             "open": last_bar.open, "high": last_bar.high, "low": last_bar.low,
             "close": last_bar.close, "volume": last_bar.volume,
         },
+        "tick_datetime": tick_datetime,
         "actions": actions,
         "warmup_bars": warmup,
         "indicators": program.manifest,

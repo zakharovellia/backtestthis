@@ -856,6 +856,33 @@ pub struct RootSpec {
     pub timeframe: Option<String>,
 }
 
+/// Legacy sources written before the M1-only platform declare their original
+/// bar timeframe in `M.meta.timeframes`. Honour the coarsest declared frame as
+/// the strategy's base bar size so old strategies keep the same windows, while
+/// new sources (no legacy metadata) run on M1. The UI and API no longer expose
+/// a strategy timeframe.
+fn legacy_meta_timeframe(meta: &Table, base_tf: &str) -> Option<String> {
+    let base_step = timeframe_step_secs(base_tf).ok()?;
+    let raw = meta.get::<LuaValue>("timeframes").ok()?;
+    let candidate = match raw {
+        LuaValue::String(s) => s.to_str().ok()?.to_string(),
+        LuaValue::Table(t) => t
+            .sequence_values::<LuaValue>()
+            .filter_map(|item| match item.ok()? {
+                LuaValue::String(s) => s.to_str().ok().map(|x| x.to_string()),
+                _ => None,
+            })
+            .find(|s| !s.trim().is_empty())?,
+        _ => return None,
+    };
+    let step = timeframe_step_secs(&candidate).ok()?;
+    if step > base_step {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 pub struct Program {
     pub lua: Lua,
     pub nodes: Vec<NodeRuntime>,
@@ -888,8 +915,38 @@ impl Program {
     ) -> Result<Self, String> {
         let deadline = Deadline::new(soft_ms, total_ms);
         let lua = sandboxed_lua(deadline.clone())?;
+        let func = load_text(&lua, "strategy", source)?;
+        let module: Table = func
+            .call(())
+            .map_err(|e| format!("ошибка выполнения стратегии: {e}"))?;
+        let on_bar: Function = module
+            .get("on_bar")
+            .map_err(|_| "у стратегии нет on_bar".to_string())?;
+        let init: Option<Function> = module.get("init").ok();
+        let mut strategy_declared = declared_warmup;
+        let mut effective_params = Map::new();
+        let mut effective_base_tf = base_tf.to_string();
+        if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
+            if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("warmup_bars") {
+                strategy_declared = strategy_declared.max(n.max(0) as usize);
+            }
+            if let Ok(params_val) = meta.get::<LuaValue>("params") {
+                effective_params = defaults_from_schema(&lua_to_json(params_val));
+            }
+            if let Some(tf) = legacy_meta_timeframe(&meta, base_tf) {
+                effective_base_tf = tf;
+            }
+        }
+        for (k, v) in params {
+            if !v.is_null() {
+                effective_params.insert(k, v);
+            }
+        }
+        if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("warmup_bars") {
+            strategy_declared = strategy_declared.max(n.max(0) as usize);
+        }
         let store = Rc::new(RefCell::new(DagStore::new()));
-        let base_step_secs = timeframe_step_secs(base_tf)?;
+        let base_step_secs = timeframe_step_secs(&effective_base_tf)?;
         let builder = Rc::new(RefCell::new(BuilderState {
             resolver,
             nodes: Vec::new(),
@@ -901,39 +958,13 @@ impl Program {
             dep_stack: Vec::new(),
             indicator_params,
         }));
-        let func = load_text(&lua, "strategy", source)?;
-        let module: Table = func
-            .call(())
-            .map_err(|e| format!("ошибка выполнения стратегии: {e}"))?;
-        let on_bar: Function = module
-            .get("on_bar")
-            .map_err(|_| "у стратегии нет on_bar".to_string())?;
-        let init: Option<Function> = module.get("init").ok();
-        let mut strategy_declared = declared_warmup;
-        let mut effective_params = Map::new();
-        if let Ok(LuaValue::Table(meta)) = module.get::<LuaValue>("meta") {
-            if let Ok(LuaValue::Integer(n)) = meta.get::<LuaValue>("warmup_bars") {
-                strategy_declared = strategy_declared.max(n.max(0) as usize);
-            }
-            if let Ok(params_val) = meta.get::<LuaValue>("params") {
-                effective_params = defaults_from_schema(&lua_to_json(params_val));
-            }
-        }
-        for (k, v) in params {
-            if !v.is_null() {
-                effective_params.insert(k, v);
-            }
-        }
-        if let Ok(LuaValue::Integer(n)) = module.get::<LuaValue>("warmup_bars") {
-            strategy_declared = strategy_declared.max(n.max(0) as usize);
-        }
         builder.borrow_mut().dep_stack.push(Vec::new());
         let ctx = make_setup_ctx(
             &lua,
             builder.clone(),
             store.clone(),
             effective_params.clone(),
-            base_tf.to_string(),
+            effective_base_tf.clone(),
         )
         .map_err(|e| e.to_string())?;
         let state_val: LuaValue = match init {
@@ -954,7 +985,7 @@ impl Program {
             store,
             builder,
             base_step_secs,
-            base_tf,
+            &effective_base_tf,
             effective_params,
             deadline,
             strategy_declared,

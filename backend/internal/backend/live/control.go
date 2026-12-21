@@ -1218,10 +1218,6 @@ func (s *ControlService) tickRuntime(
 			}
 		}
 		barTime := snapshot.Bar.Datetime.UTC().Format(time.RFC3339)
-		// The signal key stays keyed to the bar minute, not to every tick:
-		// a strategy that keeps emitting the same entry on each tick of the
-		// forming minute creates one pending signal, not one per second.
-		signalUnix := snapshot.Bar.Datetime.UTC().Unix()
 		payload := map[string]any{
 			"version_hash": versionHash,
 			"symbol":       inst.Symbol,
@@ -1252,25 +1248,40 @@ func (s *ControlService) tickRuntime(
 				Datetime string  `json:"datetime"`
 				Close    float64 `json:"close"`
 			} `json:"bar"`
-			Actions []json.RawMessage `json:"actions"`
+			TickDatetime string            `json:"tick_datetime"`
+			Actions      []json.RawMessage `json:"actions"`
 		}
 		if err := json.Unmarshal(raw, &resp); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
 			continue
 		}
-		// The runtime answers with the last bar of its replay. A bar older
-		// than the live tick means the tick never reached the strategy; do
-		// not fire actions under a stale bar and let the next tick retry.
+		// The runtime answers with the last bar of its replay. A legacy
+		// higher-timeframe strategy reports its bucket bar (e.g. the hour
+		// start), so it echoes the tick it actually evaluated; compare that
+		// echo when present and fall back to the bar time for older runtimes.
 		barUnix, err := barTimeUnix(resp.Bar.Datetime)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
 			continue
 		}
-		if barUnix < snapshot.Bar.Datetime.UTC().Unix() {
+		if resp.TickDatetime != "" {
+			tickUnix, err := barTimeUnix(resp.TickDatetime)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
+				continue
+			}
+			if tickUnix != snapshot.Bar.Datetime.UTC().Unix() {
+				continue
+			}
+		} else if barUnix < snapshot.Bar.Datetime.UTC().Unix() {
 			continue
 		}
+		// The signal key is keyed to the bar the runtime evaluated (the
+		// minute for M1 strategies, the hour for legacy H1 ones), so a
+		// strategy repeating the same action on every tick of one bar
+		// creates one pending signal, not one per tick.
 		for i, actionRaw := range resp.Actions {
-			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, signalUnix, i, actionRaw, resp.Bar.Close,
+			s.handleAction(ctx, runtimeID, name, mode, inst.Symbol, barUnix, i, actionRaw, resp.Bar.Close,
 				position, confirmTTL, telegramChatID)
 		}
 		cursors[inst.Symbol] = cursorForSnapshot(snapshot, fingerprint)

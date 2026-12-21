@@ -131,6 +131,44 @@ func TestTickRenewsWatch(t *testing.T) {
 	}
 }
 
+// TestTickAcceptsHigherTimeframeBucketFromRuntime proves a legacy strategy
+// evaluated on a coarser base bar is not mistaken for a stale M1 replay: the
+// runtime echoes the tick it processed even though the bar datetime is the
+// bucket start.
+func TestTickAcceptsHigherTimeframeBucketFromRuntime(t *testing.T) {
+	pool := controlPool(t)
+	rdb := controlRedis(t)
+	owner := quoteUser(t, pool, "higher-bucket-owner", "trader")
+	hash := "higher-bucket-hash"
+	insertVersion(t, pool, &owner.ID, hash)
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+	runtimeID := insertRuntime(t, pool, runtimeSpec{
+		userID:      &owner.ID,
+		versionHash: hash,
+		instruments: `[{"symbol":"SBER"}]`,
+	})
+	tick := now.Add(-time.Minute)
+	seedSnapshot(t, rdb, "SBER", openBar(tick, 100), now.Add(-10*time.Second), false)
+	runtimeClient, _ := newFakeRuntime(t, func(map[string]any) (int, string) {
+		return 200, `{"ok":true,"bar":{"datetime":"` + tick.Truncate(time.Hour).Format(time.RFC3339) +
+			`","close":100},"tick_datetime":"` + tick.Format(time.RFC3339) +
+			`","actions":[{"action":"enter","side":"long","stop_loss":95}]}`
+	})
+	svc := NewControl(ControlConfig{Pool: pool, Redis: rdb, Hot: market.NewHot(rdb), Runtime: runtimeClient, Tick: time.Second})
+	svc.now = fixedClock(now)
+	if err := svc.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	var signals int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM live_signals WHERE strategy_runtime_id=$1`, runtimeID).Scan(&signals); err != nil {
+		t.Fatalf("count signals: %v", err)
+	}
+	if signals != 1 {
+		t.Fatalf("higher-timeframe runtime answer produced %d signals, want 1", signals)
+	}
+}
+
 // TestTickSkipsStaleBar proves fix 2: when the runtime answers with an
 // already-processed bar (the exchange is closed), the coordinator neither
 // re-fires the actions under a fabricated bar time nor moves the cursor.
