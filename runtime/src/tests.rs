@@ -1109,3 +1109,190 @@ return M
     assert_eq!(segs[0]["status"], json!("touched"));
     assert_eq!(segs[0]["p1"]["price"].as_f64(), Some(100.0));
 }
+
+#[test]
+fn trading_helper_style_setup_and_signals_produce_wave_segments() {
+    // Mirrors trading_helper/backtest_engine/luau/krechetov_waves.luau:
+    // 1-arg init(params) + returning { short_setup, long_setup, signals } with numeric ts.
+    let custom_ind = r#"
+local M = {}
+M.meta = {
+    code = "krechetov_waves",
+    output_type = "segments",
+    scale = "price",
+    outputs = { "segments" },
+    params = { { name = "min_trend_pct", type = "float", default = 0.02 } },
+}
+function M.init(params)
+    return { n = 0, min_trend_pct = tonumber(params.min_trend_pct) or 0.02, p1_ts = nil }
+end
+function M.update(state, bar)
+    state.n = state.n + 1
+    if state.n == 1 then
+        state.p1_ts = bar.ts_epoch
+        return { signals = {} }
+    end
+    local p1 = { ts = state.p1_ts, price = 100.0 }
+    local n1 = { ts = state.p1_ts + 60, price = 95.0 }
+    local p2 = { ts = state.p1_ts + 120, price = 104.0 }
+    local n2 = { ts = state.p1_ts + 180, price = 97.0 }
+    if state.n < 5 then
+        return {
+            short_setup = {
+                armed = true,
+                p1 = p1, n1 = n1, p2 = p2, n2 = n2,
+                line_price = 106.0,
+                neck_price = 98.0,
+            },
+            signals = {},
+        }
+    elseif state.n == 5 then
+        return {
+            signals = {
+                {
+                    side = "short",
+                    entry_price = bar.close,
+                    wave = 108.0,
+                    neck = 98.5,
+                    p1 = p1, n1 = n1, p2 = p2, n2 = n2,
+                    armed_ts = state.p1_ts + 180,
+                    trigger_price = 107.5,
+                }
+            }
+        }
+    end
+    return { signals = {} }
+end
+return M
+"#;
+    let strategy = r#"
+local M = {}
+function M.init(ctx)
+    return { kw = ctx.indicator("krechetov_waves", { min_trend_pct = 0.01 }) }
+end
+function M.on_bar(state, bar, ctx)
+    local v = state.kw:at(0)
+    if type(v) == "table" and type(v.signals) == "table" and #v.signals > 0 then
+        local sig = v.signals[1]
+        ctx.enter_market({ side = sig.side, price = sig.entry_price, reason = "KRECHETOV" })
+    end
+end
+return M
+"#;
+    let mut drafts = HashMap::new();
+    drafts.insert("krechetov_waves".to_string(), custom_ind.to_string());
+    let resolver = ArtifactResolver::new(None, None, drafts);
+    let bars = synth_bars(8);
+    let req = crate::engine::BacktestRequest {
+        version_hash: "v1".into(),
+        symbol: "TEST".into(),
+        exchange: None,
+        date_from: bars[0].datetime,
+        date_to: bars.last().unwrap().datetime,
+        initial_capital: 100_000.0,
+        position_size_pct: 10.0,
+        commission_pct: 0.0,
+        slippage_pct: 0.0,
+        params: Map::new(),
+        indicator_params: Map::new(),
+    };
+    let mut program = Program::build_strategy(
+        resolver,
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
+    let segs = outcome.wave_segments.as_array().expect("wave_segments");
+    assert_eq!(segs.len(), 1, "expected 1 triggered krechetov segment");
+    assert_eq!(segs[0]["side"], json!("short"));
+    assert_eq!(segs[0]["status"], json!("triggered"));
+    assert_eq!(segs[0]["wave_end_price"].as_f64(), Some(108.0));
+    assert_eq!(segs[0]["neck_end_price"].as_f64(), Some(98.5));
+    assert!(
+        segs[0]["p1"]["time"].as_str().unwrap_or("").ends_with('Z'),
+        "p1.time must be normalized to RFC3339 UTC"
+    );
+    assert_eq!(outcome.trade_count, 1, "strategy should enter on signal");
+}
+
+#[test]
+fn live_state_export_and_restore_preserves_state_and_handles() {
+    let strategy = r#"
+local M = {}
+function M.init(ctx)
+    return {
+        sma = ctx.indicator("sma", { period = 2 }),
+        counter = 0,
+        note = "init",
+    }
+end
+function M.on_bar(state, bar, ctx)
+    state.counter = (state.counter or 0) + 1
+    local v = state.sma:at(0)
+    if v ~= nil and state.counter == 3 then
+        state.note = "fired"
+        ctx.enter_market({ side = "long", price = bar.close, reason = "STATEFUL" })
+    end
+end
+return M
+"#;
+    let bars = synth_bars(6);
+    // Tick 1: run bars 0..=3 (sma warmup=2 -> on_bar runs on idx 2 and 3 => counter reaches 2).
+    let mut p1 = Program::build_strategy(
+        ArtifactResolver::new(None, None, HashMap::new()),
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let actions1 =
+        crate::engine::run_live_bars_with_state(&mut p1, &bars[..4], None, None, None).unwrap();
+    assert!(actions1.is_empty());
+    let saved = p1.export_state();
+    assert_eq!(saved["counter"].as_i64(), Some(2));
+    assert!(
+        saved.get("sma").is_none(),
+        "UserData handle must not serialize"
+    );
+
+    // Tick 2: fresh VM restores saved_state and evaluates only new bar 4 -> counter == 3 -> fires!
+    let mut p2 = Program::build_strategy(
+        ArtifactResolver::new(None, None, HashMap::new()),
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let actions2 = crate::engine::run_live_bars_with_state(
+        &mut p2,
+        &bars[..5],
+        None,
+        Some(&saved),
+        Some(bars[3].ts()),
+    )
+    .unwrap();
+    assert_eq!(
+        actions2.len(),
+        1,
+        "restored counter=2 + new bar => fires at 3"
+    );
+    assert_eq!(actions2[0]["reason"], json!("STATEFUL"));
+    let saved2 = p2.export_state();
+    assert_eq!(saved2["counter"].as_i64(), Some(3));
+    assert_eq!(saved2["note"], json!("fired"));
+}

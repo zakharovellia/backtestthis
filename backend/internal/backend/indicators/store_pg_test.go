@@ -128,8 +128,8 @@ func TestStoreUpsertFetchDeleteCustomIndicator(t *testing.T) {
 
 	// Create custom segments indicator.
 	v1, err := store.UpsertForUser(ctx, owner, indicators.UpsertInput{
-		Code:       "krechetov_waves",
-		Name:       "Волны Кречетова",
+		Code:       "custom_waves_test",
+		Name:       "Тестовые волны",
 		Source:     "local M={} return M",
 		Scale:      "price",
 		OutputType: "segments",
@@ -138,26 +138,26 @@ func TestStoreUpsertFetchDeleteCustomIndicator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertForUser create: %v", err)
 	}
-	if v1.Code != "krechetov_waves" || v1.OutputType != "segments" || v1.VersionHash == "" {
+	if v1.Code != "custom_waves_test" || v1.OutputType != "segments" || v1.VersionHash == "" {
 		t.Fatalf("unexpected v1: %+v", v1)
 	}
 
 	// Stranger cannot overwrite or read private indicator.
 	if _, err := store.UpsertForUser(ctx, stranger, indicators.UpsertInput{
-		Code:   "krechetov_waves",
+		Code:   "custom_waves_test",
 		Source: "local M={x=1} return M",
 	}); !errors.Is(err, indicators.ErrForbidden) {
 		t.Fatalf("stranger Upsert err %v, want ErrForbidden", err)
 	}
-	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "krechetov_waves", ""); !errors.Is(err, indicators.ErrNotFound) {
+	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "custom_waves_test", ""); !errors.Is(err, indicators.ErrNotFound) {
 		t.Fatalf("stranger FetchVersion err %v, want ErrNotFound", err)
 	}
 
 	// Owner updates indicator -> new version hash.
 	pub := true
 	v2, err := store.UpsertForUser(ctx, owner, indicators.UpsertInput{
-		Code:       "krechetov_waves",
-		Name:       "Волны Кречетова v2",
+		Code:       "custom_waves_test",
+		Name:       "Тестовые волны v2",
 		Source:     "local M={v=2} return M",
 		Scale:      "price",
 		OutputType: "segments",
@@ -171,16 +171,16 @@ func TestStoreUpsertFetchDeleteCustomIndicator(t *testing.T) {
 	}
 
 	// Now stranger can read public version.
-	got, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "krechetov_waves", "")
+	got, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &stranger}, "custom_waves_test", "")
 	if err != nil || got.VersionHash != v2.VersionHash {
 		t.Fatalf("stranger FetchVersion public = %+v, %v", got, err)
 	}
 
 	// Owner deletes it.
-	if err := store.Delete(ctx, owner, "krechetov_waves"); err != nil {
+	if err := store.Delete(ctx, owner, "custom_waves_test"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &owner}, "krechetov_waves", ""); !errors.Is(err, indicators.ErrNotFound) {
+	if _, err := store.FetchVersion(ctx, auth.Actor{Kind: auth.KindSession, User: &owner}, "custom_waves_test", ""); !errors.Is(err, indicators.ErrNotFound) {
 		t.Fatalf("after Delete err %v, want ErrNotFound", err)
 	}
 }

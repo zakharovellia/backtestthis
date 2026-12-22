@@ -226,6 +226,81 @@ pub fn lua_to_json(value: LuaValue) -> Value {
     }
 }
 
+fn lua_to_json_state(value: LuaValue) -> Option<Value> {
+    match value {
+        LuaValue::Nil => None,
+        LuaValue::Boolean(b) => Some(Value::Bool(b)),
+        LuaValue::Integer(i) => Some(Value::Number(serde_json::Number::from(i as i64))),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n).map(Value::Number),
+        LuaValue::String(s) => Some(Value::String(
+            s.to_str().map(|x| x.to_string()).unwrap_or_default(),
+        )),
+        LuaValue::Table(table) => {
+            let mut entries: Vec<(LuaValue, Value)> = Vec::new();
+            for pair in table.pairs::<LuaValue, LuaValue>() {
+                if let Ok((k, v)) = pair {
+                    if let Some(jv) = lua_to_json_state(v) {
+                        entries.push((k, jv));
+                    }
+                }
+            }
+            let mut int_count = 0usize;
+            let mut max_int = 0i64;
+            let mut all_int = true;
+            for (k, _) in &entries {
+                match k {
+                    LuaValue::Integer(i) if *i >= 1 => {
+                        int_count += 1;
+                        if *i as i64 > max_int {
+                            max_int = *i as i64;
+                        }
+                    }
+                    LuaValue::Number(n) if n.fract() == 0.0 && *n >= 1.0 => {
+                        int_count += 1;
+                        if (*n as i64) > max_int {
+                            max_int = *n as i64;
+                        }
+                    }
+                    _ => {
+                        all_int = false;
+                        break;
+                    }
+                }
+            }
+            if all_int && !entries.is_empty() && int_count as i64 == max_int {
+                let mut arr = vec![Value::Null; max_int as usize];
+                for (k, v) in entries {
+                    let idx = match k {
+                        LuaValue::Integer(i) => i as usize - 1,
+                        LuaValue::Number(n) => n as usize - 1,
+                        _ => continue,
+                    };
+                    if idx < arr.len() {
+                        arr[idx] = v;
+                    }
+                }
+                Some(Value::Array(arr))
+            } else {
+                let mut map = Map::new();
+                for (k, v) in entries {
+                    let key = match &k {
+                        LuaValue::String(s) => {
+                            s.to_str().map(|x| x.to_string()).unwrap_or_default()
+                        }
+                        LuaValue::Integer(i) => i.to_string(),
+                        LuaValue::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    map.insert(key, v);
+                }
+                Some(Value::Object(map))
+            }
+        }
+        LuaValue::UserData(_) | LuaValue::Function(_) => None,
+        _ => None,
+    }
+}
+
 fn canonicalize(v: &Value) -> Value {
     match v {
         Value::Object(m) => {
@@ -359,6 +434,14 @@ fn make_setup_ctx(
     base_tf: String,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
+    // Also expose parameter values directly on ctx so custom indicators written
+    // with either `function M.init(ctx, params)` or `function M.init(params)`
+    // (like trading_helper's krechetov_waves.luau) both read params cleanly.
+    for (k, v) in &params {
+        if k != "param" && k != "indicator" && !v.is_null() {
+            ctx.set(k.as_str(), json_to_lua(lua, v)?)?;
+        }
+    }
     let params_param = params.clone();
     let param = lua.create_function(move |lua, name: String| match params_param.get(&name) {
         Some(v) => json_to_lua(lua, v),
@@ -604,7 +687,7 @@ fn make_trade_ctx(
         push_action(&be_actions, Value::Object(action));
         Ok(())
     })?;
-    let stop_actions = actions;
+    let stop_actions = actions.clone();
     let move_stop = lua.create_function(move |_lua, opts: Option<Table>| -> LuaResult<()> {
         let map = opts
             .map(|t| table_to_map(LuaValue::Table(t)))
@@ -619,6 +702,19 @@ fn make_trade_ctx(
         push_action(&stop_actions, Value::Object(action));
         Ok(())
     })?;
+    let wave_actions = actions;
+    let emit_wave = lua.create_function(move |_lua, seg: Option<Table>| -> LuaResult<()> {
+        let map = seg
+            .map(|t| table_to_map(LuaValue::Table(t)))
+            .unwrap_or(Value::Null);
+        if map.is_object() {
+            push_action(
+                &wave_actions,
+                serde_json::json!({"action": "emit_wave", "segment": map}),
+            );
+        }
+        Ok(())
+    })?;
     ctx.set("enter", ctx_method(lua, &ctx, enter_fn)?)?;
     ctx.set("enter_market", ctx_method(lua, &ctx, enter_market)?)?;
     ctx.set("order_stop", ctx_method(lua, &ctx, order_stop)?)?;
@@ -628,6 +724,7 @@ fn make_trade_ctx(
     ctx.set("cancel_orders", ctx_method(lua, &ctx, cancel_orders)?)?;
     ctx.set("move_sl_be", ctx_method(lua, &ctx, move_sl_be)?)?;
     ctx.set("move_stop", ctx_method(lua, &ctx, move_stop)?)?;
+    ctx.set("emit_wave", ctx_method(lua, &ctx, emit_wave)?)?;
     Ok(ctx)
 }
 
@@ -1276,6 +1373,49 @@ impl Program {
             .get(idx)
             .map(|n| n.output_keys.clone())
             .unwrap_or_default()
+    }
+
+    /// Exports the strategy's Lua state table as JSON (skipping indicator
+    /// handles / functions) so live evaluations can persist and restore state
+    /// across ticks and restarts, matching trading_helper's StateManager.
+    pub fn export_state(&self) -> Value {
+        let Some(key) = &self.state_key else {
+            return Value::Null;
+        };
+        let Ok(state) = self.lua.registry_value::<LuaValue>(key) else {
+            return Value::Null;
+        };
+        lua_to_json_state(state).unwrap_or(Value::Null)
+    }
+
+    /// Restores previously persisted JSON fields into the freshly initialized
+    /// strategy Lua state table while keeping any UserData indicator handles
+    /// or Lua functions created by `M.init(ctx)` intact.
+    pub fn restore_state(&mut self, saved: &Value) -> Result<(), String> {
+        let Value::Object(saved_map) = saved else {
+            return Ok(());
+        };
+        let Some(key) = &self.state_key else {
+            return Ok(());
+        };
+        let state = self
+            .lua
+            .registry_value::<LuaValue>(key)
+            .map_err(|e| format!("state registry: {e}"))?;
+        let LuaValue::Table(table) = state else {
+            return Ok(());
+        };
+        for (k, v) in saved_map {
+            let existing = table.get::<LuaValue>(k.as_str()).unwrap_or(LuaValue::Nil);
+            if matches!(existing, LuaValue::UserData(_) | LuaValue::Function(_)) {
+                continue;
+            }
+            let lua_val = json_to_lua(&self.lua, v).map_err(|e| e.to_string())?;
+            table
+                .set(k.as_str(), lua_val)
+                .map_err(|e| format!("restore_state {k}: {e}"))?;
+        }
+        Ok(())
     }
 }
 

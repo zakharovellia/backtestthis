@@ -791,6 +791,460 @@ CREATE TABLE IF NOT EXISTS backtestthis.live_orders (
 CREATE INDEX IF NOT EXISTS live_orders_runtime_created_idx
     ON backtestthis.live_orders (strategy_runtime_id, created_at DESC);
 
+-- Сохранённое состояние live-стратегии по инструменту (как StateManager в trading_helper):
+-- первичное кэширование в Redis + резервное хранение в PostgreSQL.
+CREATE TABLE IF NOT EXISTS backtestthis.strategy_state (
+    strategy_runtime_id uuid NOT NULL REFERENCES backtestthis.strategy_runtime (id) ON DELETE CASCADE,
+    symbol text NOT NULL,
+    version_hash text NOT NULL DEFAULT '',
+    state_data jsonb NOT NULL DEFAULT '{}',
+    last_bar_ts timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (strategy_runtime_id, symbol)
+);
+
+-- Базовый кастомный индикатор «Волны Кречетова» (точный порт trading_helper/krechetov_waves.py).
+-- Создаётся один раз (ON CONFLICT DO NOTHING), пользовательские версии не перезаписываются.
+DO $$
+DECLARE
+    v_ind_id uuid;
+    v_hash text := 'krechetov_waves_v1_trading_helper_port';
+    v_src text := $LUA$
+local M = {}
+
+M.meta = {
+    code = "krechetov_waves",
+    name = "Волны Кречетова",
+    description = "Паттерн волн Кречетова (p1-n1-p2-n2): зигзаг, линия входа p1-p2 и линия шеи p1-n2.",
+    scale = "price",
+    output_type = "segments",
+    outputs = { "segments" },
+    min_bars = 60,
+    params = {
+        { name = "window", type = "int", default = 3, min = 1, max = 20 },
+        { name = "trend_lookback_bars", type = "int", default = 60, min = 10, max = 500 },
+        { name = "min_trend_pct", type = "float", default = 0.02, min = 0.0, max = 1.0 },
+        { name = "wave2_ratio", type = "float", default = 1.0, min = 0.1, max = 5.0 },
+        { name = "max_wait_bars", type = "int", default = 150, min = 5, max = 1000 },
+        { name = "entry_trigger", type = "enum", default = "touch", enum = { "touch", "break" } },
+    },
+}
+
+local function trend_ok(state)
+    if #state.trend < state.trend_lookback_bars then
+        return false
+    end
+    local max_high = -math.huge
+    local min_low = math.huge
+    for i = 1, #state.trend do
+        local candle = state.trend[i]
+        if candle.high > max_high then max_high = candle.high end
+        if candle.low < min_low then min_low = candle.low end
+    end
+    if min_low <= 0 then
+        return false
+    end
+    return (max_high - min_low) / min_low >= state.min_trend_pct
+end
+
+local function line_value_at(p1, p2, ts)
+    local dt = p2.ts - p1.ts
+    if dt <= 0 then
+        return nil
+    end
+    local slope = (p2.price - p1.price) / dt
+    return p1.price + slope * (ts - p1.ts)
+end
+
+local function reset_short(state)
+    state.short_p1 = nil
+    state.short_n1 = nil
+    state.short_p2 = nil
+    state.short_n2 = nil
+    state.short_armed = false
+    state.short_armed_bars = 0
+    state.short_armed_ts = nil
+end
+
+local function reset_long(state)
+    state.long_p1 = nil
+    state.long_n1 = nil
+    state.long_p2 = nil
+    state.long_n2 = nil
+    state.long_armed = false
+    state.long_armed_bars = 0
+    state.long_armed_ts = nil
+end
+
+local function update_short_setup(state, bar)
+    if state.swing_high_confirmed then
+        local point = state.last_swing_high
+        if state.short_armed then
+            reset_short(state)
+            if trend_ok(state) then state.short_p1 = point end
+        elseif state.short_p1 == nil then
+            if trend_ok(state) then state.short_p1 = point end
+        elseif state.short_n1 == nil then
+            if point.price > state.short_p1.price then state.short_p1 = point end
+        elseif state.short_p2 == nil then
+            if point.price > state.short_p1.price then
+                state.short_p2 = point
+            elseif point.price < state.short_p1.price then
+                if trend_ok(state) then state.short_p1 = point else state.short_p1 = nil end
+                state.short_n1 = nil
+            end
+        else
+            if point.price > state.short_p2.price then
+                state.short_p2 = point
+            elseif point.price < state.short_p2.price then
+                reset_short(state)
+                if trend_ok(state) then state.short_p1 = point end
+            end
+        end
+    end
+    if state.swing_low_confirmed then
+        local point = state.last_swing_low
+        if state.short_armed then
+            -- keep armed setup until invalidated or triggered
+        elseif state.short_p2 ~= nil then
+            if point.price > state.short_n1.price then
+                state.short_n2 = point
+                state.short_armed = true
+                state.short_armed_bars = 0
+                state.short_armed_ts = bar.ts_epoch
+            else
+                reset_short(state)
+            end
+        elseif state.short_n1 ~= nil then
+            state.short_n1 = point
+        elseif state.short_p1 ~= nil then
+            state.short_n1 = point
+        end
+    end
+end
+
+local function update_long_setup(state, bar)
+    if state.swing_low_confirmed then
+        local point = state.last_swing_low
+        if state.long_armed then
+            reset_long(state)
+            if trend_ok(state) then state.long_p1 = point end
+        elseif state.long_p1 == nil then
+            if trend_ok(state) then state.long_p1 = point end
+        elseif state.long_n1 == nil then
+            if point.price < state.long_p1.price then state.long_p1 = point end
+        elseif state.long_p2 == nil then
+            if point.price < state.long_p1.price then
+                state.long_p2 = point
+            elseif point.price > state.long_p1.price then
+                if trend_ok(state) then state.long_p1 = point else state.long_p1 = nil end
+                state.long_n1 = nil
+            end
+        else
+            if point.price < state.long_p2.price then
+                state.long_p2 = point
+            elseif point.price > state.long_p2.price then
+                reset_long(state)
+                if trend_ok(state) then state.long_p1 = point end
+            end
+        end
+    end
+    if state.swing_high_confirmed then
+        local point = state.last_swing_high
+        if state.long_armed then
+            -- keep armed setup until invalidated or triggered
+        elseif state.long_p2 ~= nil then
+            if point.price < state.long_n1.price then
+                state.long_n2 = point
+                state.long_armed = true
+                state.long_armed_bars = 0
+                state.long_armed_ts = bar.ts_epoch
+            else
+                reset_long(state)
+            end
+        elseif state.long_n1 ~= nil then
+            state.long_n1 = point
+        elseif state.long_p1 ~= nil then
+            state.long_n1 = point
+        end
+    end
+end
+
+local function evaluate_short_trigger(state, bar)
+    local pending = state.short_trigger
+    if pending == nil then return nil end
+    pending.bars = pending.bars + 1
+    if pending.bars > state.max_wait_bars then
+        state.short_trigger = nil
+        return nil
+    end
+    local line = line_value_at(pending.p1, pending.p2, bar.ts_epoch)
+    local neck = line_value_at(pending.p1, pending.n2, bar.ts_epoch)
+    if line == nil or neck == nil or bar.low < neck then
+        state.short_trigger = nil
+        return nil
+    end
+    if bar.low > pending.trigger then return nil end
+    state.short_trigger = nil
+    return {
+        side = "short",
+        entry_price = math.min(pending.trigger, bar.open),
+        wave = line, neck = neck,
+        p1 = { ts = pending.p1.ts, price = pending.p1.price },
+        n1 = { ts = pending.n1.ts, price = pending.n1.price },
+        p2 = { ts = pending.p2.ts, price = pending.p2.price },
+        n2 = { ts = pending.n2.ts, price = pending.n2.price },
+        armed_ts = pending.armed_ts,
+        trigger_price = pending.trigger,
+        trigger_ts = pending.touch_ts,
+    }
+end
+
+local function evaluate_long_trigger(state, bar)
+    local pending = state.long_trigger
+    if pending == nil then return nil end
+    pending.bars = pending.bars + 1
+    if pending.bars > state.max_wait_bars then
+        state.long_trigger = nil
+        return nil
+    end
+    local line = line_value_at(pending.p1, pending.p2, bar.ts_epoch)
+    local neck = line_value_at(pending.p1, pending.n2, bar.ts_epoch)
+    if line == nil or neck == nil or bar.high > neck then
+        state.long_trigger = nil
+        return nil
+    end
+    if bar.high < pending.trigger then return nil end
+    state.long_trigger = nil
+    return {
+        side = "long",
+        entry_price = math.max(pending.trigger, bar.open),
+        wave = line, neck = neck,
+        p1 = { ts = pending.p1.ts, price = pending.p1.price },
+        n1 = { ts = pending.n1.ts, price = pending.n1.price },
+        p2 = { ts = pending.p2.ts, price = pending.p2.price },
+        n2 = { ts = pending.n2.ts, price = pending.n2.price },
+        armed_ts = pending.armed_ts,
+        trigger_price = pending.trigger,
+        trigger_ts = pending.touch_ts,
+    }
+end
+
+local function evaluate_short_touch(state, bar)
+    if not state.short_armed then return nil end
+    state.short_armed_bars = state.short_armed_bars + 1
+    if state.short_p1 == nil or state.short_p2 == nil or state.short_n1 == nil or state.short_n2 == nil then
+        reset_short(state); return nil
+    end
+    local line = line_value_at(state.short_p1, state.short_p2, bar.ts_epoch)
+    local neck = line_value_at(state.short_p1, state.short_n2, bar.ts_epoch)
+    if line == nil or neck == nil or state.short_armed_bars > state.max_wait_bars or bar.low < neck or bar.low > line then
+        reset_short(state); return nil
+    end
+    if bar.high < line then return nil end
+    local push1 = state.short_p2.price - state.short_n1.price
+    local push2 = bar.high - state.short_n2.price
+    if push1 <= 0 or push2 > push1 * state.wave2_ratio then
+        reset_short(state); return nil
+    end
+    if state.entry_trigger == "break" then
+        state.short_trigger = {
+            trigger = bar.low, touch_ts = bar.ts_epoch, bars = 0,
+            p1 = state.short_p1, n1 = state.short_n1, p2 = state.short_p2, n2 = state.short_n2,
+            armed_ts = state.short_armed_ts,
+        }
+        reset_short(state)
+        return nil
+    end
+    local signal = {
+        side = "short", entry_price = bar.close, wave = line, neck = neck,
+        p1 = { ts = state.short_p1.ts, price = state.short_p1.price },
+        n1 = { ts = state.short_n1.ts, price = state.short_n1.price },
+        p2 = { ts = state.short_p2.ts, price = state.short_p2.price },
+        n2 = { ts = state.short_n2.ts, price = state.short_n2.price },
+        armed_ts = state.short_armed_ts, trigger_price = line, trigger_ts = bar.ts_epoch,
+    }
+    reset_short(state)
+    return signal
+end
+
+local function evaluate_long_touch(state, bar)
+    if not state.long_armed then return nil end
+    state.long_armed_bars = state.long_armed_bars + 1
+    if state.long_p1 == nil or state.long_p2 == nil or state.long_n1 == nil or state.long_n2 == nil then
+        reset_long(state); return nil
+    end
+    local line = line_value_at(state.long_p1, state.long_p2, bar.ts_epoch)
+    local neck = line_value_at(state.long_p1, state.long_n2, bar.ts_epoch)
+    if line == nil or neck == nil or state.long_armed_bars > state.max_wait_bars or bar.high > neck or bar.high < line then
+        reset_long(state); return nil
+    end
+    if bar.low > line then return nil end
+    local push1 = state.long_n1.price - state.long_p2.price
+    local push2 = state.long_n2.price - bar.low
+    if push1 <= 0 or push2 > push1 * state.wave2_ratio then
+        reset_long(state); return nil
+    end
+    if state.entry_trigger == "break" then
+        state.long_trigger = {
+            trigger = bar.high, touch_ts = bar.ts_epoch, bars = 0,
+            p1 = state.long_p1, n1 = state.long_n1, p2 = state.long_p2, n2 = state.long_n2,
+            armed_ts = state.long_armed_ts,
+        }
+        reset_long(state)
+        return nil
+    end
+    local signal = {
+        side = "long", entry_price = bar.close, wave = line, neck = neck,
+        p1 = { ts = state.long_p1.ts, price = state.long_p1.price },
+        n1 = { ts = state.long_n1.ts, price = state.long_n1.price },
+        p2 = { ts = state.long_p2.ts, price = state.long_p2.price },
+        n2 = { ts = state.long_n2.ts, price = state.long_n2.price },
+        armed_ts = state.long_armed_ts, trigger_price = line, trigger_ts = bar.ts_epoch,
+    }
+    reset_long(state)
+    return signal
+end
+
+local function point(p)
+    if p == nil then return nil end
+    return { ts = p.ts, price = p.price }
+end
+
+local function setup_table(state, side, line, neck)
+    if side == "short" then
+        if not state.short_armed then return nil end
+        return {
+            armed = true, armed_bars = state.short_armed_bars,
+            p1 = point(state.short_p1), n1 = point(state.short_n1),
+            p2 = point(state.short_p2), n2 = point(state.short_n2),
+            line_price = line, neck_price = neck,
+        }
+    end
+    if not state.long_armed then return nil end
+    return {
+        armed = true, armed_bars = state.long_armed_bars,
+        p1 = point(state.long_p1), n1 = point(state.long_n1),
+        p2 = point(state.long_p2), n2 = point(state.long_n2),
+        line_price = line, neck_price = neck,
+    }
+end
+
+function M.init(ctx, params)
+    local p = type(params) == "table" and params or ctx or {}
+    return {
+        window = math.floor(tonumber(p.window) or 3),
+        trend_lookback_bars = math.floor(tonumber(p.trend_lookback_bars) or 60),
+        min_trend_pct = tonumber(p.min_trend_pct) or 0.02,
+        wave2_ratio = tonumber(p.wave2_ratio) or 1.0,
+        max_wait_bars = math.floor(tonumber(p.max_wait_bars) or 150),
+        entry_trigger = string.lower(tostring(p.entry_trigger or "touch")),
+        trend = {}, swing_buffer = {},
+        last_swing_high = nil, last_swing_low = nil,
+        swing_high_confirmed = false, swing_low_confirmed = false,
+        short_p1 = nil, short_n1 = nil, short_p2 = nil, short_n2 = nil,
+        short_armed = false, short_armed_bars = 0, short_armed_ts = nil,
+        long_p1 = nil, long_n1 = nil, long_p2 = nil, long_n2 = nil,
+        long_armed = false, long_armed_bars = 0, long_armed_ts = nil,
+        short_trigger = nil, long_trigger = nil,
+    }
+end
+
+function M.update(state, bar)
+    state.swing_high_confirmed = false
+    state.swing_low_confirmed = false
+    state.trend[#state.trend + 1] = bar
+    while #state.trend > state.trend_lookback_bars do table.remove(state.trend, 1) end
+    state.swing_buffer[#state.swing_buffer + 1] = bar
+    local swing_size = 2 * state.window + 1
+    while #state.swing_buffer > swing_size do table.remove(state.swing_buffer, 1) end
+    if #state.swing_buffer == swing_size then
+        local mid = state.swing_buffer[state.window + 1]
+        local lowest, highest = math.huge, -math.huge
+        for i = 1, #state.swing_buffer do
+            local c = state.swing_buffer[i]
+            if c.low < lowest then lowest = c.low end
+            if c.high > highest then highest = c.high end
+        end
+        if mid.low == lowest then
+            state.last_swing_low = { ts = mid.ts_epoch, price = mid.low }
+            state.swing_low_confirmed = true
+        end
+        if mid.high == highest then
+            state.last_swing_high = { ts = mid.ts_epoch, price = mid.high }
+            state.swing_high_confirmed = true
+        end
+    end
+    update_short_setup(state, bar)
+    update_long_setup(state, bar)
+    local signals = {}
+    local s1 = evaluate_short_trigger(state, bar); if s1 ~= nil then signals[#signals + 1] = s1 end
+    local s2 = evaluate_long_trigger(state, bar); if s2 ~= nil then signals[#signals + 1] = s2 end
+    local s3 = evaluate_short_touch(state, bar); if s3 ~= nil then signals[#signals + 1] = s3 end
+    local s4 = evaluate_long_touch(state, bar); if s4 ~= nil then signals[#signals + 1] = s4 end
+    local short_line, short_neck = nil, nil
+    if state.short_armed then
+        short_line = line_value_at(state.short_p1, state.short_p2, bar.ts_epoch)
+        short_neck = line_value_at(state.short_p1, state.short_n2, bar.ts_epoch)
+    end
+    local long_line, long_neck = nil, nil
+    if state.long_armed then
+        long_line = line_value_at(state.long_p1, state.long_p2, bar.ts_epoch)
+        long_neck = line_value_at(state.long_p1, state.long_n2, bar.ts_epoch)
+    end
+    return {
+        swing_high = state.last_swing_high,
+        swing_low = state.last_swing_low,
+        short_setup = setup_table(state, "short", short_line, short_neck),
+        long_setup = setup_table(state, "long", long_line, long_neck),
+        short_trigger = state.short_trigger,
+        long_trigger = state.long_trigger,
+        signals = signals,
+    }
+end
+
+return M
+$LUA$;
+BEGIN
+    INSERT INTO backtestthis.indicators (code, name, description, is_public)
+    VALUES (
+        'krechetov_waves',
+        'Волны Кречетова',
+        'Паттерн волн Кречетова (p1-n1-p2-n2): зигзаг, линия входа p1-p2 и линия шеи p1-n2.',
+        true
+    )
+    ON CONFLICT (code) DO NOTHING;
+
+    SELECT id INTO v_ind_id FROM backtestthis.indicators WHERE code = 'krechetov_waves';
+    IF v_ind_id IS NOT NULL THEN
+        INSERT INTO backtestthis.indicator_versions
+            (version_hash, indicator_id, source, language, scale, output_type, outputs, params_schema, min_bars)
+        VALUES (
+            v_hash,
+            v_ind_id,
+            v_src,
+            'luau',
+            'price',
+            'segments',
+            '[{"key":"segments","name":"Волны Кречетова"}]'::jsonb,
+            '[
+                {"name":"window","type":"int","default":3,"min":1,"max":20},
+                {"name":"trend_lookback_bars","type":"int","default":60,"min":10,"max":500},
+                {"name":"min_trend_pct","type":"float","default":0.02,"min":0.0,"max":1.0},
+                {"name":"wave2_ratio","type":"float","default":1.0,"min":0.1,"max":5.0},
+                {"name":"max_wait_bars","type":"int","default":150,"min":5,"max":1000},
+                {"name":"entry_trigger","type":"enum","default":"touch","enum":["touch","break"]}
+            ]'::jsonb,
+            60
+        )
+        ON CONFLICT (version_hash) DO NOTHING;
+
+        UPDATE backtestthis.indicators
+        SET active_version_hash = v_hash
+        WHERE id = v_ind_id AND active_version_hash IS NULL;
+    END IF;
+END $$;
+
 -- Листинг инструментов Bybit идёт через публичный REST market API, а
 -- fetchInstruments разрешает адрес из provider_endpoints по каналу trading.
 -- Без этой строки синхронизация каталога падала с ErrNotConfigured.

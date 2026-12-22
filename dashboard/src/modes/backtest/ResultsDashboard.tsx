@@ -19,7 +19,6 @@ import type {
 import { instrumentCapabilities } from '@/api/symbolCatalog'
 import { ChartIcon } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
-import { useSettings } from '@/settings/SettingsContext'
 import {
   clampSeriesFrom,
   mergeSeries,
@@ -31,7 +30,10 @@ import { EquityChart, MonthlyHeatmap, PnlHistogram, WaveChart } from './Backtest
 import { ActionLogPanel } from './ActionLogPanel'
 import { formatBars, formatNumber, formatPercent, formatPrice, formatRatio, formatUtcTime } from './backtestFormat'
 import {
+  buildBacktestSignals,
   filterTrades,
+  parseWaveSegments,
+  selectBacktestStrategyIndicators,
   sortTrades,
   type QuoteWindowNotice,
 } from './backtestResult'
@@ -131,13 +133,13 @@ export function ResultsDashboard({
   symbolActive,
 }: ResultsDashboardProps) {
   const { t, locale } = useI18n()
-  const { settings } = useSettings()
   const capabilities = instrumentCapabilities(symbolActive)
   const run = result.run
   const [definitions, setDefinitions] = useState<IndicatorDefinition[]>([])
   const [strategyInds, setStrategyInds] = useState<StrategyIndicator[]>([])
   const [graphSeries, setGraphSeries] = useState<GraphSeriesRender[]>([])
   const [graphError, setGraphError] = useState('')
+  const [tableView, setTableView] = useState<'trades' | 'signals'>('trades')
   const [filter, setFilter] = useState<TradeFilterState>({ side: 'all', result: 'all' })
   const [sortKey, setSortKey] = useState<TradeSortKey>('ordinal')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
@@ -146,6 +148,21 @@ export function ResultsDashboard({
     () => sortTrades(filterTrades(result.trades, filter), sortKey, sortDir),
     [result.trades, filter, sortKey, sortDir],
   )
+  const tradeByOrdinal = useMemo(
+    () => new Map(result.trades.map((trade) => [trade.ordinal, trade])),
+    [result.trades],
+  )
+  const signals = useMemo(
+    () => buildBacktestSignals(result.trades, result.markers, run.symbol),
+    [result.trades, result.markers, run.symbol],
+  )
+  const effectiveWaveSegments = useMemo(() => {
+    if (result.waveSegments.length) return result.waveSegments
+    const fromSeries = graphSeries.flatMap((render) =>
+      render.segments.length ? parseWaveSegments(render.segments) : [],
+    )
+    return fromSeries
+  }, [result.waveSegments, graphSeries])
 
   useEffect(() => {
     let cancelled = false
@@ -178,26 +195,12 @@ export function ResultsDashboard({
   }, [run.versionHash])
 
   useEffect(() => {
-    const known = new Set(definitions.map((definition) => definition.code))
-    const userVisible = settings.graphIndicators.filter(
-      (entry) => entry.visible && known.has(entry.code),
+    // Backtest chart shows ONLY this strategy's own indicators (never Day-mode global indicators).
+    const selections = selectBacktestStrategyIndicators(
+      strategyInds,
+      indicatorOverrides ?? {},
+      definitions,
     )
-    const userCodes = new Set(userVisible.map((entry) => entry.code))
-    const overrides = indicatorOverrides ?? {}
-    const stratSelections = strategyInds
-      .map((ind) => {
-        const code = ind.indicator || ind.name
-        if (!code || !known.has(code) || userCodes.has(code)) return null
-        return {
-          instanceId: `strat:${ind.alias || code}`,
-          code,
-          params: { ...ind.params, ...(overrides[ind.alias] ?? overrides[code] ?? {}) },
-          visible: true,
-          timeframe: 'auto' as const,
-        }
-      })
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
-    const selections = [...stratSelections, ...userVisible]
     const requests = selectionRequests(selections)
     if (!quotes.length || !requests.length || !definitions.length) {
       setGraphSeries([])
@@ -209,28 +212,37 @@ export function ResultsDashboard({
         .filter((definition) => definition.kind === 'system')
         .map((definition) => definition.code),
     )
-    const base = {
-      symbol: run.symbol,
-      exchange: run.exchange || undefined,
-      interval: '1min',
-      date_from: clampSeriesFrom(quotes[0].datetime, quotes[quotes.length - 1].datetime),
-      date_to: quotes[quotes.length - 1].datetime,
-    }
+    const tfByInstance = new Map(
+      selections.map((s) => [s.instanceId, s.timeframe === '1D' ? '1D' : s.timeframe === '1h' ? '1h' : '1min']),
+    )
+    const from = clampSeriesFrom(quotes[0].datetime, quotes[quotes.length - 1].datetime)
+    const to = quotes[quotes.length - 1].datetime
     const results: IndicatorSeriesResult[] = []
     let error = ''
     let cancelled = false
     const load = async () => {
-      const systemRequests = requests.filter((entry) => systemCodes.has(entry.code))
-      const userRequests = requests.filter((entry) => !systemCodes.has(entry.code))
-      const [systemOutcome, userOutcome] = await Promise.allSettled([
-        systemRequests.length
-          ? fetchIndicatorSeries({ ...base, indicators: systemRequests })
-          : Promise.resolve(null),
-        userRequests.length
-          ? fetchIndicatorSeries({ ...base, indicators: userRequests })
-          : Promise.resolve(null),
-      ])
-      for (const outcome of [systemOutcome, userOutcome]) {
+      const grouped = new Map<string, typeof requests>()
+      for (const req of requests) {
+        const iv = tfByInstance.get(req.instance_id) ?? '1min'
+        const bucket = `${systemCodes.has(req.code) ? 'sys' : 'usr'}:${iv}`
+        const list = grouped.get(bucket) ?? []
+        list.push(req)
+        grouped.set(bucket, list)
+      }
+      const outcomes = await Promise.allSettled(
+        [...grouped.entries()].map(([bucket, items]) => {
+          const interval = bucket.split(':')[1] || '1min'
+          return fetchIndicatorSeries({
+            symbol: run.symbol,
+            exchange: run.exchange || undefined,
+            interval,
+            date_from: from,
+            date_to: to,
+            indicators: items,
+          })
+        }),
+      )
+      for (const outcome of outcomes) {
         if (outcome.status === 'fulfilled') {
           if (outcome.value) results.push(...outcome.value.indicators)
         } else {
@@ -249,7 +261,6 @@ export function ResultsDashboard({
     quotes,
     definitions,
     strategyInds,
-    settings.graphIndicators,
     run.symbol,
     run.exchange,
     indicatorOverrides,
@@ -434,7 +445,7 @@ export function ResultsDashboard({
             {graphError ? <div className="bt-note">{graphError}</div> : null}
             <WaveChart
               quotes={quotes}
-              segments={result.waveSegments}
+              segments={effectiveWaveSegments}
               markers={result.markers}
               trades={result.trades}
               graphSeries={graphSeries}
@@ -484,29 +495,113 @@ export function ResultsDashboard({
 
       <div className="glass bt-card">
         <div className="bt-card-head">
-          <span className="bt-card-title">{t('bt.trades.title')}</span>
-          <span className="bt-card-sub">
-            {t('bt.trades.count', { shown: visibleTrades.length, total: result.trades.length })}
-          </span>
-          <div className="grow" />
-          <div className="segmented" role="group" aria-label={t('bt.trades.title')}>
-            {TRADE_FILTERS.map((item) => {
-              const active = isTradeFilterActive(item.id)
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={active ? 'is-active' : undefined}
-                  aria-pressed={active}
-                  onClick={() => applyTradeFilter(item.id)}
-                >
-                  {t(item.labelKey)}
-                </button>
-              )
-            })}
+          <div className="segmented" role="tablist" aria-label={t('bt.trades.title')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tableView === 'trades'}
+              className={tableView === 'trades' ? 'is-active' : undefined}
+              onClick={() => setTableView('trades')}
+            >
+              {t('bt.trades.title')} ({result.trades.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tableView === 'signals'}
+              className={tableView === 'signals' ? 'is-active' : undefined}
+              onClick={() => setTableView('signals')}
+            >
+              Сигналы ({signals.length})
+            </button>
           </div>
+          <div className="grow" />
+          {tableView === 'trades' ? (
+            <div className="segmented" role="group" aria-label={t('bt.trades.title')}>
+              {TRADE_FILTERS.map((item) => {
+                const active = isTradeFilterActive(item.id)
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={active ? 'is-active' : undefined}
+                    aria-pressed={active}
+                    onClick={() => applyTradeFilter(item.id)}
+                  >
+                    {t(item.labelKey)}
+                  </button>
+                )
+              })}
+            </div>
+          ) : null}
         </div>
-        {visibleTrades.length ? (
+        {tableView === 'signals' ? (
+          signals.length ? (
+            <div className="bt-table-wrap">
+              <table className="bt-table" data-testid="signals-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Время</th>
+                    <th>Инструмент</th>
+                    <th>Сигнал</th>
+                    <th>Цена</th>
+                    <th>SL</th>
+                    <th>TP</th>
+                    <th>Причина</th>
+                    <th>PnL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {signals.map((sig) => {
+                    const linkedTrade =
+                      sig.tradeOrdinal !== null ? tradeByOrdinal.get(sig.tradeOrdinal) : undefined
+                    return (
+                      <tr
+                        key={`${sig.ordinal}:${sig.time}:${sig.action}`}
+                        onClick={() => linkedTrade && onOpenTrade(linkedTrade)}
+                      >
+                        <td className="tnum">{sig.ordinal}</td>
+                        <td className="tnum">{formatUtcTime(sig.time, locale)}</td>
+                        <td>{sig.symbol}</td>
+                        <td>
+                          <span
+                            className={`bt-side ${
+                              sig.action === 'BUY' || sig.action === 'TP'
+                                ? 'long'
+                                : sig.action === 'SELL' || sig.action === 'SL'
+                                  ? 'short'
+                                  : sig.side
+                            }`}
+                          >
+                            {sig.action}
+                          </span>
+                        </td>
+                        <td className="tnum">{formatPrice(sig.price, locale)}</td>
+                        <td className="tnum">
+                          {sig.stopLoss !== null ? formatPrice(sig.stopLoss, locale) : '—'}
+                        </td>
+                        <td className="tnum">
+                          {sig.takeProfit !== null ? formatPrice(sig.takeProfit, locale) : '—'}
+                        </td>
+                        <td>{sig.reason}</td>
+                        <td
+                          className={`tnum ${
+                            sig.pnlPct === null ? '' : sig.pnlPct >= 0 ? 'pos' : 'neg'
+                          }`}
+                        >
+                          {sig.pnlPct !== null ? formatPercent(sig.pnlPct, locale) : '—'}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="bt-note bt-log-empty">{t('bt.state.noTrades')}</p>
+          )
+        ) : visibleTrades.length ? (
           <div className="bt-table-wrap">
             <table className="bt-table">
               <thead>

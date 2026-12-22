@@ -525,3 +525,87 @@ test('segmentCoversTime and sortTrades compare timestamps numerically', () => {
     [],
   )
 })
+
+test('parseWaveSegments accepts numeric Unix timestamps as well as ISO strings', () => {
+  const segs = result.parseWaveSegments([
+    {
+      ordinal: 1,
+      side: 'short',
+      status: 'triggered',
+      armed_at: 1700000000,
+      ended_at: 1700003600,
+      p1: { ts: 1699990000, price: 100 },
+      n1: { ts: 1699993600, price: 95 },
+      p2: { ts: 1699997200, price: 104 },
+      n2: { ts: 1700000000, price: 98 },
+      wave_end_price: 107,
+      neck_end_price: 99,
+    },
+  ])
+  assert.equal(segs.length, 1)
+  assert.ok(segs[0].p1.time.endsWith('Z'))
+  assert.ok(segs[0].endedAt.endsWith('Z'))
+  assert.equal(segs[0].waveEndPrice, 107)
+})
+
+test('selectBacktestStrategyIndicators omits helper primitives when custom segment indicator exists', () => {
+  const defs = [
+    { code: 'krechetov_waves', kind: 'user', output_type: 'segments' },
+    { code: 'swings', kind: 'system', output_type: 'composite' },
+    { code: 'donchian', kind: 'system', output_type: 'band' },
+    { code: 'sma', kind: 'system', output_type: 'line' },
+  ]
+  const strategyInds = [
+    { alias: 'kw', indicator: 'krechetov_waves', name: 'krechetov_waves', params: { window: 3 } },
+    { alias: 'sw', indicator: 'swings', name: 'swings', params: { window: 3 } },
+    { alias: 'dc', indicator: 'donchian', name: 'donchian', params: { period: 60 } },
+  ]
+  const selected = result.selectBacktestStrategyIndicators(strategyInds, {}, defs)
+  assert.deepEqual(
+    selected.map((item) => item.code),
+    ['krechetov_waves'],
+  )
+  assert.equal(selected[0].timeframe, '1h')
+})
+
+test('buildBacktestSignals builds a flat chronological signals table with SL/TP and PnL', () => {
+  const trades = result.parseTrades([
+    {
+      id: 't1',
+      ordinal: 1,
+      symbol: 'SBER',
+      side: 'short',
+      qty: 10,
+      entry_time: '2026-03-10T10:00:00Z',
+      entry_price: 300,
+      entry_reason: 'KRECHETOV_TOUCH_SELL',
+      exit_time: '2026-03-10T12:00:00Z',
+      exit_price: 290,
+      exit_reason: 'TAKE_PROFIT',
+      pnl_abs: 100,
+      pnl_pct: 3.33,
+      bars: 120,
+    },
+  ])
+  const markers = result.parseMarkers([
+    {
+      ordinal: 1,
+      time: '2026-03-10T10:00:00Z',
+      kind: 'entry_touch',
+      side: 'short',
+      trade_ordinal: 1,
+      price: 300,
+      stop_loss: 304,
+      take_profit: 290,
+      qty: 10,
+      message: 'KRECHETOV_TOUCH_SELL',
+    },
+  ])
+  const signals = result.buildBacktestSignals(trades, markers, 'SBER')
+  assert.equal(signals.length, 2)
+  assert.equal(signals[0].action, 'SELL')
+  assert.equal(signals[0].stopLoss, 304)
+  assert.equal(signals[0].takeProfit, 290)
+  assert.equal(signals[1].action, 'TP')
+  assert.equal(signals[1].pnlPct, 3.33)
+})

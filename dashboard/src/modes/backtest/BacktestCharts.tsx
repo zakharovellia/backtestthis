@@ -518,19 +518,50 @@ function WaveChartInner({
         )
         .slice(-MAX_WAVE_OVERLAYS);
       const waveColor = cssVar("--blue", "#0a84ff");
+      const shortWaveColor = cssVar("--orange", "#ff9f0a");
       const neckColor = cssVar("--teal", "#64d2ff");
-      const triggerColor = cssVar("--orange", "#ff9f0a");
-      const zigColor = cssVar("--label-3", "rgba(235,235,245,0.4)");
+      const triggerColor = cssVar("--yellow", "#ffd60a");
+      const zigColor = cssVar("--label-3", "rgba(235,235,245,0.5)");
+      const minQuoteTime = quotes.length ? toTimestamp(quotes[0].datetime) : -Infinity;
+      const maxQuoteTime = quotes.length
+        ? toTimestamp(quotes[quotes.length - 1].datetime)
+        : Infinity;
+      const clipPoints = (points: WavePoint[]): Array<{ time: Time; value: number }> => {
+        const raw = toSeriesPoints(points);
+        if (raw.length < 2) return [];
+        const out: Array<{ time: Time; value: number }> = [];
+        for (let i = 0; i + 1 < raw.length; i += 1) {
+          let t0 = timeKey(raw[i].time);
+          let v0 = raw[i].value;
+          let t1 = timeKey(raw[i + 1].time);
+          let v1 = raw[i + 1].value;
+          if (t1 < minQuoteTime || t0 > maxQuoteTime) continue;
+          if (t1 > t0) {
+            if (t0 < minQuoteTime) {
+              v0 = v0 + ((v1 - v0) * (minQuoteTime - t0)) / (t1 - t0);
+              t0 = minQuoteTime;
+            }
+            if (t1 > maxQuoteTime) {
+              v1 = v0 + ((v1 - v0) * (maxQuoteTime - t0)) / (t1 - t0);
+              t1 = maxQuoteTime;
+            }
+          }
+          out.push({ time: Math.round(t0) as Time, value: v0 });
+          out.push({ time: Math.round(t1) as Time, value: v1 });
+        }
+        return monotonic(out);
+      };
       const addLine = (
         points: WavePoint[],
         color: string,
         lineStyle: LineStyle,
+        lineWidth: 1 | 2 = 2,
       ) => {
-        const data = toSeriesPoints(points);
+        const data = clipPoints(points);
         if (data.length < 2) return;
         const line = chart.addSeries(LineSeries, {
           color,
-          lineWidth: 1,
+          lineWidth,
           lineStyle,
           priceLineVisible: false,
           lastValueVisible: false,
@@ -541,10 +572,11 @@ function WaveChartInner({
       };
       for (const segment of visible) {
         const lines = waveLines(segment);
-        addLine(lines.zigzag, zigColor, LineStyle.Solid);
-        addLine(lines.wave, waveColor, LineStyle.Dashed);
-        addLine(lines.neck, neckColor, LineStyle.Dotted);
-        addLine(lines.trigger, triggerColor, LineStyle.Dotted);
+        const entryColor = segment.side === "short" ? shortWaveColor : waveColor;
+        addLine(lines.zigzag, zigColor, LineStyle.Solid, 1);
+        addLine(lines.wave, entryColor, LineStyle.Dashed, 2);
+        addLine(lines.neck, neckColor, LineStyle.Dotted, 2);
+        addLine(lines.trigger, triggerColor, LineStyle.Dotted, 1);
       }
     }
     return () => {
@@ -552,7 +584,7 @@ function WaveChartInner({
         for (const line of series) chart.removeSeries(line);
       }
     };
-  }, [chart, chartRef, segments, layers.waves, layers.onlyEntered]);
+  }, [chart, chartRef, quotes, segments, layers.waves, layers.onlyEntered]);
 
   useEffect(() => {
     if (!chart || !candleRef.current) return;

@@ -452,12 +452,19 @@ fn route_on_bar_actions(
     out: Vec<Value>,
     immediate_actions: &mut Vec<Value>,
     working_orders: &mut Vec<Value>,
+    bar_ts: i64,
+    tracker: &mut SegmentTracker,
 ) {
     let mut next_working: Vec<Value> = Vec::new();
     let mut replace_working = false;
     for action in out {
         let kind = sval(&action, "action", "");
         match kind.as_str() {
+            "emit_wave" => {
+                if let Some(seg) = action.get("segment") {
+                    tracker.observe(bar_ts, seg);
+                }
+            }
             "cancel_orders" => {
                 replace_working = true;
                 next_working.clear();
@@ -507,8 +514,10 @@ pub fn run_backtest_bars(
     let mut working_orders: Vec<Value> = Vec::new();
     let mut trades: Vec<TradeRow> = Vec::new();
     let mut events: Vec<EventRow> = Vec::new();
-    let mut wave_segments: Vec<Value> = Vec::new();
-    let mut wave_ordinals: HashMap<i64, usize> = HashMap::new();
+    let mut node_trackers: Vec<SegmentTracker> = (0..program.node_count())
+        .map(|_| SegmentTracker::new())
+        .collect();
+    let mut strategy_tracker = SegmentTracker::new();
     let mut trade_ordinal = 0i32;
     let mut equity_points: Vec<Value> = Vec::new();
     let mut peak_equity = req.initial_capital;
@@ -683,11 +692,9 @@ pub fn run_backtest_bars(
         // 3. Update indicators.
         program.deadline.reset_bar();
         program.update_indicators(bar)?;
-        if in_window && wave_segments.len() < 2000 {
-            for node_idx in 0..program.node_count() {
-                let raw = program.node_last_value(node_idx);
-                collect_segments(&mut wave_segments, &mut wave_ordinals, &raw);
-            }
+        for (node_idx, tracker) in node_trackers.iter_mut().enumerate() {
+            let raw = program.node_last_value(node_idx);
+            tracker.observe(bar.ts(), &raw);
         }
 
         // 4. Strategy on_bar:
@@ -709,7 +716,13 @@ pub fn run_backtest_bars(
                 });
                 program.deadline.reset_bar();
                 let out = program.call_on_bar(bar, pos_json)?;
-                route_on_bar_actions(out, &mut immediate_actions, &mut working_orders);
+                route_on_bar_actions(
+                    out,
+                    &mut immediate_actions,
+                    &mut working_orders,
+                    bar.ts(),
+                    &mut strategy_tracker,
+                );
                 traded_bars += 1;
                 if position.is_some() {
                     exposure_bars += 1;
@@ -957,6 +970,28 @@ pub fn run_backtest_bars(
         })
         .collect();
 
+    let last_bar_ts = bars
+        .last()
+        .map(|b| b.ts())
+        .unwrap_or(req.date_to.timestamp());
+    let from_ts = req.date_from.timestamp();
+    let to_ts = req.date_to.timestamp();
+    let mut wave_segments: Vec<Value> = Vec::new();
+    for tracker in node_trackers {
+        wave_segments.extend(tracker.finish(last_bar_ts, from_ts, to_ts, 2000));
+    }
+    wave_segments.extend(strategy_tracker.finish(last_bar_ts, from_ts, to_ts, 2000));
+    if wave_segments.len() > 2000 {
+        wave_segments = wave_segments.split_off(wave_segments.len() - 2000);
+    }
+    for (idx, seg) in wave_segments.iter_mut().enumerate() {
+        if let Value::Object(m) = seg {
+            if !m.contains_key("ordinal") {
+                m.insert("ordinal".to_string(), serde_json::json!(idx as i64 + 1));
+            }
+        }
+    }
+
     on_progress(total_bars, total_bars, "done")?;
 
     Ok(BacktestOutcome {
@@ -1200,6 +1235,13 @@ pub struct LiveRequest {
     /// `live:open:{symbol}` from Redis.
     #[serde(default, alias = "bar")]
     pub tick: Option<LiveTick>,
+    /// Persisted strategy state from previous live evaluations (matches
+    /// trading_helper's StateManager).
+    #[serde(default)]
+    pub saved_state: Option<Value>,
+    /// Last bar timestamp already processed into `saved_state`.
+    #[serde(default)]
+    pub last_bar_ts: Option<DateTime<Utc>>,
 }
 
 pub fn run_live_bars(
@@ -1207,22 +1249,48 @@ pub fn run_live_bars(
     bars: &[Bar],
     position: Option<Value>,
 ) -> Result<Vec<Value>, String> {
+    run_live_bars_with_state(program, bars, position, None, None)
+}
+
+pub fn run_live_bars_with_state(
+    program: &mut Program,
+    bars: &[Bar],
+    position: Option<Value>,
+    saved_state: Option<&Value>,
+    last_bar_ts: Option<i64>,
+) -> Result<Vec<Value>, String> {
     if bars.is_empty() {
         return Ok(Vec::new());
     }
     let warmup = program.warmup_bars;
     program.prepare_htf(bars);
+    let mut restored = false;
+    if let Some(saved) = saved_state {
+        if saved.is_object() {
+            program.restore_state(saved)?;
+            restored = true;
+        }
+    }
     let last_idx = bars.len() - 1;
     let mut actions = Vec::new();
     for (idx, bar) in bars.iter().enumerate() {
         program.deadline.reset_bar();
         program.update_indicators(bar)?;
         let is_last = idx == last_idx;
+        if restored {
+            let is_new = last_bar_ts.map(|t| bar.ts() > t).unwrap_or(false);
+            if !is_last && !is_new {
+                continue;
+            }
+        }
         if idx >= warmup || is_last {
             let pos_arg = if is_last { position.clone() } else { None };
             let out = program.call_on_bar(bar, pos_arg)?;
             if is_last {
-                actions = out;
+                actions = out
+                    .into_iter()
+                    .filter(|a| sval(a, "action", "") != "emit_wave")
+                    .collect();
             }
         }
     }
@@ -1328,7 +1396,14 @@ pub fn evaluate_live_blocking(
     }
     annotate_bars(&mut bars, step);
     annotate_live_tail(&mut bars, step);
-    let actions = run_live_bars(&mut program, &bars, req.position.clone())?;
+    let actions = run_live_bars_with_state(
+        &mut program,
+        &bars,
+        req.position.clone(),
+        req.saved_state.as_ref(),
+        req.last_bar_ts.map(|t| t.timestamp()),
+    )?;
+    let exported_state = program.export_state();
     let last_bar = bars.last().cloned().unwrap_or_else(|| Bar {
         datetime: target_dt,
         open: 0.0,
@@ -1355,6 +1430,7 @@ pub fn evaluate_live_blocking(
         },
         "tick_datetime": tick_datetime,
         "actions": actions,
+        "state": exported_state,
         "warmup_bars": warmup,
         "indicators": program.manifest,
         "resolved_deps": program.resolved_deps,
@@ -1448,8 +1524,8 @@ pub fn compute_series_blocking(
     program.prepare_htf(&bars);
     let root_indices = program.roots.clone();
     let mut points: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
-    let mut segments: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
-    let mut segment_ordinals: Vec<HashMap<i64, usize>> = vec![HashMap::new(); root_indices.len()];
+    let mut trackers: Vec<SegmentTracker> =
+        root_indices.iter().map(|_| SegmentTracker::new()).collect();
     let out_keys: Vec<Vec<String>> = root_indices
         .iter()
         .map(|idx| program.node_output_keys(*idx))
@@ -1457,15 +1533,15 @@ pub fn compute_series_blocking(
     for bar in &bars {
         program.deadline.reset_bar();
         program.update_indicators(bar)?;
-        if bar.datetime < req.date_from || bar.datetime > req.date_to {
-            continue;
-        }
-        let dt = bar
-            .datetime
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         for (ri, node_idx) in root_indices.iter().enumerate() {
             let raw = program.node_last_value(*node_idx);
-            collect_segments(&mut segments[ri], &mut segment_ordinals[ri], &raw);
+            trackers[ri].observe(bar.ts(), &raw);
+            if bar.datetime < req.date_from || bar.datetime > req.date_to {
+                continue;
+            }
+            let dt = bar
+                .datetime
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let mut values = Map::new();
             let keys = &out_keys[ri];
             if let Value::Object(m) = &raw {
@@ -1479,6 +1555,16 @@ pub fn compute_series_blocking(
             points[ri].push(serde_json::json!({"datetime": dt, "values": Value::Object(values)}));
         }
     }
+    let last_bar_ts = bars
+        .last()
+        .map(|b| b.ts())
+        .unwrap_or(req.date_to.timestamp());
+    let from_ts = req.date_from.timestamp();
+    let to_ts = req.date_to.timestamp();
+    let segments: Vec<Vec<Value>> = trackers
+        .into_iter()
+        .map(|t| t.finish(last_bar_ts, from_ts, to_ts, 1000))
+        .collect();
     let indicators: Vec<Value> = metadata
         .iter()
         .enumerate()
@@ -1528,44 +1614,346 @@ pub fn compute_series_blocking(
     Ok(response)
 }
 
-fn collect_segments(out: &mut Vec<Value>, by_ordinal: &mut HashMap<i64, usize>, raw: &Value) {
-    if let Value::Object(m) = raw {
-        if let Some(Value::Array(arr)) = m.get("segments") {
-            for seg in arr {
-                push_segment(out, by_ordinal, seg);
-            }
-        } else if m.contains_key("p1")
-            && m.contains_key("n1")
-            && m.contains_key("p2")
-            && m.contains_key("n2")
-        {
-            push_segment(out, by_ordinal, raw);
+#[derive(Clone, Debug)]
+struct SegPoint {
+    ts: i64,
+    price: f64,
+}
+
+#[derive(Clone, Debug)]
+struct OpenSegment {
+    side: String,
+    armed_at: i64,
+    p1: SegPoint,
+    n1: SegPoint,
+    p2: SegPoint,
+    n2: SegPoint,
+    wave_end_price: f64,
+    neck_end_price: f64,
+}
+
+/// Tracks wave segments across bar updates for both explicit `segments` arrays
+/// AND `trading_helper`-style `{ short_setup, long_setup, signals }` tables.
+pub(crate) struct SegmentTracker {
+    open: std::collections::BTreeMap<String, OpenSegment>,
+    segments: Vec<Value>,
+    by_ordinal: HashMap<i64, usize>,
+    next_ordinal: i64,
+}
+
+impl SegmentTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            open: std::collections::BTreeMap::new(),
+            segments: Vec::new(),
+            by_ordinal: HashMap::new(),
+            next_ordinal: 1,
         }
-    } else if let Value::Array(arr) = raw {
-        for seg in arr {
-            if let Value::Object(m) = seg {
-                if m.contains_key("p1") && m.contains_key("n1") {
-                    push_segment(out, by_ordinal, seg);
+    }
+
+    pub(crate) fn observe(&mut self, bar_ts: i64, raw: &Value) {
+        if let Value::Object(m) = raw {
+            if let Some(Value::Array(arr)) = m.get("segments") {
+                for seg in arr {
+                    self.push_normalized(seg, bar_ts);
+                }
+            } else if m.contains_key("p1")
+                && m.contains_key("n1")
+                && m.contains_key("p2")
+                && m.contains_key("n2")
+            {
+                self.push_normalized(raw, bar_ts);
+            }
+            self.observe_trading_helper_setups(bar_ts, m);
+        } else if let Value::Array(arr) = raw {
+            for seg in arr {
+                if let Value::Object(m) = seg {
+                    if m.contains_key("p1") && m.contains_key("n1") {
+                        self.push_normalized(seg, bar_ts);
+                    }
                 }
             }
         }
     }
-}
 
-fn push_segment(out: &mut Vec<Value>, by_ordinal: &mut HashMap<i64, usize>, seg: &Value) {
-    if !seg.is_object() {
-        return;
-    }
-    if let Some(ord) = seg.get("ordinal").and_then(|v| v.as_i64()) {
-        if let Some(&idx) = by_ordinal.get(&ord) {
-            out[idx] = seg.clone();
+    fn observe_trading_helper_setups(&mut self, bar_ts: i64, map: &Map<String, Value>) {
+        let has_setup_keys = map.contains_key("short_setup")
+            || map.contains_key("long_setup")
+            || map.contains_key("signals");
+        if !has_setup_keys {
             return;
         }
-        let idx = out.len();
-        by_ordinal.insert(ord, idx);
-        out.push(seg.clone());
-    } else if out.last() != Some(seg) {
-        out.push(seg.clone());
+        if let Some(Value::Array(signals)) = map.get("signals") {
+            for signal in signals {
+                let Some(sig) = signal.as_object() else {
+                    continue;
+                };
+                let side = sig
+                    .get("side")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let (Some(p1), Some(n1), Some(p2), Some(n2)) = (
+                    read_seg_point(sig.get("p1")),
+                    read_seg_point(sig.get("n1")),
+                    read_seg_point(sig.get("p2")),
+                    read_seg_point(sig.get("n2")),
+                ) else {
+                    continue;
+                };
+                let armed_at = sig
+                    .get("armed_ts")
+                    .and_then(parse_ts_value)
+                    .or_else(|| self.open.get(&side).map(|s| s.armed_at))
+                    .unwrap_or(p1.ts);
+                let wave = sig
+                    .get("wave")
+                    .and_then(Value::as_f64)
+                    .or_else(|| self.open.get(&side).map(|s| s.wave_end_price))
+                    .unwrap_or(p2.price);
+                let neck = sig
+                    .get("neck")
+                    .and_then(Value::as_f64)
+                    .or_else(|| self.open.get(&side).map(|s| s.neck_end_price))
+                    .unwrap_or(n2.price);
+                let trigger = sig.get("trigger_price").and_then(Value::as_f64);
+                let seg = OpenSegment {
+                    side: side.clone(),
+                    armed_at,
+                    p1,
+                    n1,
+                    p2,
+                    n2,
+                    wave_end_price: wave,
+                    neck_end_price: neck,
+                };
+                self.open.remove(&side);
+                self.finalize_open(seg, "triggered", bar_ts, trigger);
+            }
+        }
+        for (key, side) in [("short_setup", "short"), ("long_setup", "long")] {
+            let setup = map.get(key).and_then(Value::as_object);
+            match setup {
+                Some(setup) => {
+                    let (Some(p1), Some(n1), Some(p2), Some(n2)) = (
+                        read_seg_point(setup.get("p1")),
+                        read_seg_point(setup.get("n1")),
+                        read_seg_point(setup.get("p2")),
+                        read_seg_point(setup.get("n2")),
+                    ) else {
+                        continue;
+                    };
+                    let line = setup
+                        .get("line_price")
+                        .or_else(|| setup.get("wave_price"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(p2.price);
+                    let neck = setup
+                        .get("neck_price")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(n2.price);
+                    match self.open.get_mut(side) {
+                        Some(cur) if cur.p1.ts == p1.ts && cur.p2.ts == p2.ts => {
+                            cur.wave_end_price = line;
+                            cur.neck_end_price = neck;
+                        }
+                        Some(_) => {
+                            if let Some(prev) = self.open.remove(side) {
+                                self.finalize_open(prev, "expired", bar_ts, None);
+                            }
+                            self.open.insert(
+                                side.to_string(),
+                                OpenSegment {
+                                    side: side.to_string(),
+                                    armed_at: bar_ts,
+                                    p1,
+                                    n1,
+                                    p2,
+                                    n2,
+                                    wave_end_price: line,
+                                    neck_end_price: neck,
+                                },
+                            );
+                        }
+                        None => {
+                            self.open.insert(
+                                side.to_string(),
+                                OpenSegment {
+                                    side: side.to_string(),
+                                    armed_at: bar_ts,
+                                    p1,
+                                    n1,
+                                    p2,
+                                    n2,
+                                    wave_end_price: line,
+                                    neck_end_price: neck,
+                                },
+                            );
+                        }
+                    }
+                }
+                None => {
+                    if let Some(prev) = self.open.remove(side) {
+                        self.finalize_open(prev, "expired", bar_ts, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finalize_open(
+        &mut self,
+        seg: OpenSegment,
+        status: &str,
+        ended_at: i64,
+        trigger_price: Option<f64>,
+    ) {
+        let ord = self.next_ordinal;
+        self.next_ordinal += 1;
+        let record = serde_json::json!({
+            "ordinal": ord,
+            "side": seg.side,
+            "status": status,
+            "armed_at": ts_to_iso(seg.armed_at),
+            "ended_at": ts_to_iso(ended_at),
+            "p1": {"time": ts_to_iso(seg.p1.ts), "price": seg.p1.price},
+            "n1": {"time": ts_to_iso(seg.n1.ts), "price": seg.n1.price},
+            "p2": {"time": ts_to_iso(seg.p2.ts), "price": seg.p2.price},
+            "n2": {"time": ts_to_iso(seg.n2.ts), "price": seg.n2.price},
+            "wave_end_price": seg.wave_end_price,
+            "neck_end_price": seg.neck_end_price,
+            "trigger_price": trigger_price,
+        });
+        let idx = self.segments.len();
+        self.by_ordinal.insert(ord, idx);
+        self.segments.push(record);
+    }
+
+    fn push_normalized(&mut self, seg: &Value, bar_ts: i64) {
+        let Some(m) = seg.as_object() else {
+            return;
+        };
+        let mut norm = m.clone();
+        for key in ["p1", "n1", "p2", "n2"] {
+            if let Some(pt) = read_seg_point(m.get(key)) {
+                norm.insert(
+                    key.to_string(),
+                    serde_json::json!({"time": ts_to_iso(pt.ts), "price": pt.price}),
+                );
+            }
+        }
+        if let Some(ts) = m
+            .get("armed_at")
+            .or_else(|| m.get("armed_ts"))
+            .and_then(parse_ts_value)
+        {
+            norm.insert("armed_at".to_string(), Value::String(ts_to_iso(ts)));
+        }
+        if let Some(ts) = m
+            .get("ended_at")
+            .or_else(|| m.get("ended_ts"))
+            .and_then(parse_ts_value)
+        {
+            norm.insert("ended_at".to_string(), Value::String(ts_to_iso(ts)));
+        } else if !norm.contains_key("ended_at") {
+            norm.insert("ended_at".to_string(), Value::String(ts_to_iso(bar_ts)));
+        }
+        let val = Value::Object(norm);
+        if let Some(ord) = val.get("ordinal").and_then(|v| v.as_i64()) {
+            if ord >= self.next_ordinal {
+                self.next_ordinal = ord + 1;
+            }
+            if let Some(&idx) = self.by_ordinal.get(&ord) {
+                self.segments[idx] = val;
+                return;
+            }
+            let idx = self.segments.len();
+            self.by_ordinal.insert(ord, idx);
+            self.segments.push(val);
+        } else if self.segments.last() != Some(&val) {
+            self.segments.push(val);
+        }
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        last_ts: i64,
+        from_ts: i64,
+        to_ts: i64,
+        max_segments: usize,
+    ) -> Vec<Value> {
+        let remaining: Vec<OpenSegment> = std::mem::take(&mut self.open).into_values().collect();
+        for seg in remaining {
+            self.finalize_open(seg, "armed", last_ts, None);
+        }
+        let mut filtered: Vec<Value> = self
+            .segments
+            .into_iter()
+            .filter(|seg| segment_overlaps(seg, from_ts, to_ts))
+            .collect();
+        if filtered.len() > max_segments {
+            filtered = filtered.split_off(filtered.len() - max_segments);
+        }
+        filtered
+    }
+}
+
+fn ts_to_iso(ts: i64) -> String {
+    DateTime::<Utc>::from_timestamp(ts, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
+fn parse_ts_value(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => {
+            let v = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            // Normalize milliseconds to seconds when needed.
+            Some(if v > 10_000_000_000 { v / 1000 } else { v })
+        }
+        Value::String(s) => DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.timestamp())
+            .or_else(|| s.trim().parse::<i64>().ok()),
+        _ => None,
+    }
+}
+
+fn read_seg_point(val: Option<&Value>) -> Option<SegPoint> {
+    let obj = val?.as_object()?;
+    let ts = obj
+        .get("ts")
+        .or_else(|| obj.get("ts_epoch"))
+        .or_else(|| obj.get("time"))
+        .and_then(parse_ts_value)?;
+    let price = obj.get("price").and_then(Value::as_f64)?;
+    if !price.is_finite() {
+        return None;
+    }
+    Some(SegPoint { ts, price })
+}
+
+fn segment_overlaps(seg: &Value, from_ts: i64, to_ts: i64) -> bool {
+    let Some(m) = seg.as_object() else {
+        return false;
+    };
+    let start = m
+        .get("p1")
+        .and_then(|v| v.get("time"))
+        .and_then(parse_ts_value)
+        .or_else(|| m.get("armed_at").and_then(parse_ts_value));
+    let end = m
+        .get("ended_at")
+        .and_then(parse_ts_value)
+        .or_else(|| {
+            m.get("n2")
+                .and_then(|v| v.get("time"))
+                .and_then(parse_ts_value)
+        })
+        .or(start);
+    match (start, end) {
+        (Some(s), Some(e)) => e >= from_ts && s <= to_ts,
+        _ => true,
     }
 }
 

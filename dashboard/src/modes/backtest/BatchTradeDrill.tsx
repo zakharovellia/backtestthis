@@ -45,6 +45,7 @@ import {
 import { useSettings } from '@/settings/SettingsContext'
 import type { GraphIndicatorSetting, IndicatorTimeframe } from '@/settings/settings'
 import { formatPercent, formatPrice, formatUtcTime } from './backtestFormat'
+import { selectBacktestStrategyIndicators } from './backtestResult'
 import { DRILL_INTERVALS, drillWindows, type BatchTrade, type TimeWindow } from './batchResult'
 import '@/modes/day/day.css'
 
@@ -107,28 +108,6 @@ function exitTag(reason: string): string {
   return 'EXIT'
 }
 
-function strategySelections(
-  indicators: StrategyIndicator[],
-  overrides: Record<string, Record<string, unknown>>,
-  definitions: IndicatorDefinition[],
-): GraphIndicatorSetting[] {
-  const known = new Set(definitions.map((item) => item.code))
-  const out: GraphIndicatorSetting[] = []
-  for (const ind of indicators) {
-    const code = ind.indicator || ind.name
-    if (!code || !known.has(code)) continue
-    const extra = overrides[ind.alias] ?? overrides[code] ?? {}
-    out.push({
-      instanceId: `strat:${ind.alias || code}`,
-      code,
-      params: { ...ind.params, ...extra },
-      visible: true,
-      timeframe: 'auto',
-    })
-  }
-  return out
-}
-
 export function BatchTradeDrill({
   trade,
   versionHash,
@@ -149,6 +128,8 @@ export function BatchTradeDrill({
   const [definitionsState, setDefinitionsState] = useState<DefinitionsState>('loading')
   const [definitionsError, setDefinitionsError] = useState('')
   const [strategyInds, setStrategyInds] = useState<StrategyIndicator[]>([])
+  // Local drill-down extra overlays (never inherits global Day-mode indicators!).
+  const [extraIndicators, setExtraIndicators] = useState<GraphIndicatorSetting[]>([])
   const [paneSeries, setPaneSeries] = useState<Record<PaneKey, GraphSeriesRender[]>>(NO_SERIES)
   const [seriesLoading, setSeriesLoading] = useState(false)
   const [popoverOpen, setPopoverOpen] = useState(false)
@@ -232,15 +213,15 @@ export function BatchTradeDrill({
   }, [windows, trade.symbol, trade.exchange])
 
   const combinedSelections = useMemo<GraphIndicatorSetting[]>(() => {
-    const userVisible = settings.graphIndicators.filter((entry) => entry.visible)
-    const userCodes = new Set(userVisible.map((entry) => entry.code))
-    const stratList = strategySelections(
+    const extraVisible = extraIndicators.filter((entry) => entry.visible)
+    const extraCodes = new Set(extraVisible.map((entry) => entry.code))
+    const stratList = selectBacktestStrategyIndicators(
       strategyInds,
       indicatorOverrides ?? {},
       definitions,
-    ).filter((entry) => !userCodes.has(entry.code))
-    return [...stratList, ...userVisible]
-  }, [settings.graphIndicators, strategyInds, indicatorOverrides, definitions])
+    ).filter((entry) => !extraCodes.has(entry.code))
+    return [...stratList, ...extraVisible]
+  }, [extraIndicators, strategyInds, indicatorOverrides, definitions])
 
   useEffect(() => {
     if (!definitions.length || !combinedSelections.length) {
@@ -331,7 +312,18 @@ export function BatchTradeDrill({
   const renderedByPane = useMemo(() => {
     const build = (interval: ChartInterval, bars: Quote[]) => {
       const list = selectChartRenders(combinedSelections, seriesInputs, bars, interval, '1min')
-      return waveOverlay ? [...list, waveOverlay] : list
+      if (!waveOverlay) return list
+      const alreadyHasSegments = list.some((item) => item.segments.length > 0)
+      if (alreadyHasSegments) return list
+      if (interval === '1D') {
+        const dailySegments = waveOverlay.segments.filter((seg) => {
+          const p1 = typeof seg.p1?.time === 'string' ? Date.parse(seg.p1.time) : NaN
+          const end = typeof seg.ended_at === 'string' ? Date.parse(seg.ended_at) : NaN
+          return Number.isFinite(p1) && Number.isFinite(end) && end - p1 >= 2 * 86400 * 1000
+        })
+        return dailySegments.length ? [...list, { ...waveOverlay, segments: dailySegments }] : list
+      }
+      return [...list, waveOverlay]
     }
     return {
       daily: build('1D', quotes.daily),
@@ -343,50 +335,35 @@ export function BatchTradeDrill({
   const statuses = useMemo(
     () =>
       indicatorStatuses(
-        settings.graphIndicators.filter((entry) => entry.visible),
+        extraIndicators.filter((entry) => entry.visible),
         definitions,
         [...renderedByPane.daily, ...renderedByPane.hourly, ...renderedByPane.minute],
         quotes.daily.length,
         '1min',
       ),
-    [settings.graphIndicators, definitions, renderedByPane, quotes.daily.length],
+    [extraIndicators, definitions, renderedByPane, quotes.daily.length],
   )
 
-  const onAddIndicator = useCallback(
-    (definition: IndicatorDefinition) => {
-      update('graphIndicators', addIndicator(settings.graphIndicators, definition))
-    },
-    [update, settings.graphIndicators],
-  )
-  const onRemoveIndicator = useCallback(
-    (instanceId: string) => {
-      update('graphIndicators', removeIndicator(settings.graphIndicators, instanceId))
-    },
-    [update, settings.graphIndicators],
-  )
+  const onAddIndicator = useCallback((definition: IndicatorDefinition) => {
+    setExtraIndicators((current) => addIndicator(current, definition))
+  }, [])
+  const onRemoveIndicator = useCallback((instanceId: string) => {
+    setExtraIndicators((current) => removeIndicator(current, instanceId))
+  }, [])
   const onIndicatorParam = useCallback(
     (definition: IndicatorDefinition, instanceId: string, name: string, value: unknown) => {
-      update(
-        'graphIndicators',
-        setIndicatorParam(settings.graphIndicators, definition, instanceId, name, value),
-      )
+      setExtraIndicators((current) => setIndicatorParam(current, definition, instanceId, name, value))
     },
-    [update, settings.graphIndicators],
+    [],
   )
-  const onIndicatorVisible = useCallback(
-    (instanceId: string, visible: boolean) => {
-      update('graphIndicators', setIndicatorVisible(settings.graphIndicators, instanceId, visible))
-    },
-    [update, settings.graphIndicators],
-  )
+  const onIndicatorVisible = useCallback((instanceId: string, visible: boolean) => {
+    setExtraIndicators((current) => setIndicatorVisible(current, instanceId, visible))
+  }, [])
   const onIndicatorTimeframe = useCallback(
     (instanceId: string, timeframe: IndicatorTimeframe) => {
-      update(
-        'graphIndicators',
-        setIndicatorTimeframe(settings.graphIndicators, instanceId, timeframe),
-      )
+      setExtraIndicators((current) => setIndicatorTimeframe(current, instanceId, timeframe))
     },
-    [update, settings.graphIndicators],
+    [],
   )
 
   const precision = useMemo(
@@ -531,7 +508,7 @@ export function BatchTradeDrill({
                 definitions={definitions}
                 state={definitionsState}
                 error={definitionsError}
-                selections={settings.graphIndicators}
+                selections={extraIndicators}
                 onAdd={onAddIndicator}
                 onRemove={onRemoveIndicator}
                 onParam={onIndicatorParam}

@@ -262,9 +262,32 @@ export function parseEventKind(value: unknown): BacktestEventKind {
     : 'setup_armed'
 }
 
+function parseIsoOrEpoch(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return ''
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      if (Number.isFinite(n)) {
+        const ms = n > 1e11 ? n : n * 1000
+        return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      }
+    }
+    return trimmed
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const ms = value > 1e11 ? value : value * 1000
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  }
+  return ''
+}
+
 function parseWavePoint(value: unknown): WavePoint {
   const raw = isRecord(value) ? value : {}
-  return { time: text(raw.time), price: numberOr(raw.price, 0) }
+  return {
+    time: parseIsoOrEpoch(raw.time ?? raw.ts ?? raw.ts_epoch),
+    price: numberOr(raw.price, 0),
+  }
 }
 
 function parseRunSummary(raw: unknown): BacktestRunSummary {
@@ -397,8 +420,8 @@ export function parseWaveSegments(raw: unknown): WaveSegment[] {
       ordinal: numberValue(item.ordinal) ?? segments.length + 1,
       side: parseSide(item.side),
       status: text(item.status) || 'armed',
-      armedAt: text(item.armed_at),
-      endedAt: text(item.ended_at),
+      armedAt: parseIsoOrEpoch(item.armed_at ?? item.armed_ts),
+      endedAt: parseIsoOrEpoch(item.ended_at ?? item.ended_ts),
       p1: parseWavePoint(item.p1),
       n1: parseWavePoint(item.n1),
       p2: parseWavePoint(item.p2),
@@ -890,4 +913,178 @@ export function resultIsCurrent(
   activeRunId: string | null,
 ): boolean {
   return token === currentToken && loadedRunId === activeRunId
+}
+
+export interface BacktestSignalRow {
+  ordinal: number
+  time: string
+  symbol: string
+  side: BacktestSide
+  action: 'BUY' | 'SELL' | 'TP' | 'SL' | 'EXIT' | 'BE'
+  price: number
+  stopLoss: number | null
+  takeProfit: number | null
+  qty: number | null
+  reason: string
+  pnlPct: number | null
+  tradeOrdinal: number | null
+}
+
+/// Builds a clean, flat Python-style signals table (entry + exit + BE rows)
+/// from trades and markers, sorted chronologically.
+export function buildBacktestSignals(
+  trades: BacktestTrade[],
+  markers: BacktestMarker[],
+  fallbackSymbol: string,
+): BacktestSignalRow[] {
+  const rows: BacktestSignalRow[] = []
+  const entryMarkersByTrade = new Map<number, BacktestMarker>()
+  for (const m of markers) {
+    if (m.tradeOrdinal !== null && m.kind.startsWith('entry_')) {
+      entryMarkersByTrade.set(m.tradeOrdinal, m)
+    }
+  }
+  for (const trade of trades) {
+    const symbol = trade.symbol || fallbackSymbol
+    const entryMarker = entryMarkersByTrade.get(trade.ordinal)
+    rows.push({
+      ordinal: 0,
+      time: trade.entryTime,
+      symbol,
+      side: trade.side,
+      action: trade.side === 'long' ? 'BUY' : 'SELL',
+      price: trade.entryPrice,
+      stopLoss: entryMarker?.stopLoss ?? null,
+      takeProfit: entryMarker?.takeProfit ?? null,
+      qty: trade.qty,
+      reason: trade.entryReason || (trade.side === 'long' ? 'ENTRY_LONG' : 'ENTRY_SHORT'),
+      pnlPct: null,
+      tradeOrdinal: trade.ordinal,
+    })
+    const upper = (trade.exitReason || '').toUpperCase()
+    const exitAction: BacktestSignalRow['action'] =
+      upper.includes('TAKE_PROFIT') || upper === 'TP'
+        ? 'TP'
+        : upper.includes('STOP_LOSS') || upper === 'SL'
+          ? 'SL'
+          : 'EXIT'
+    rows.push({
+      ordinal: 0,
+      time: trade.exitTime,
+      symbol,
+      side: trade.side,
+      action: exitAction,
+      price: trade.exitPrice,
+      stopLoss: null,
+      takeProfit: null,
+      qty: trade.qty,
+      reason: trade.exitReason || 'EXIT',
+      pnlPct: trade.pnlPct,
+      tradeOrdinal: trade.ordinal,
+    })
+  }
+  for (const m of markers) {
+    if (m.kind === 'move_sl_be') {
+      rows.push({
+        ordinal: 0,
+        time: m.time,
+        symbol: fallbackSymbol,
+        side: m.side,
+        action: 'BE',
+        price: m.price,
+        stopLoss: m.stopLoss,
+        takeProfit: m.takeProfit,
+        qty: m.qty,
+        reason: m.message || 'BREAKEVEN',
+        pnlPct: null,
+        tradeOrdinal: m.tradeOrdinal,
+      })
+    }
+  }
+  rows.sort((a, b) => compareTimestamps(a.time, b.time))
+  return rows.map((row, idx) => ({ ...row, ordinal: idx + 1 }))
+}
+
+const INTERNAL_HELPER_INDICATORS = new Set(['swings', 'donchian'])
+
+export interface StrategyIndicatorChoice {
+  alias: string
+  indicator: string
+  name: string
+  params: Record<string, unknown>
+}
+
+export interface StrategyIndicatorDefLike {
+  code: string
+  kind: 'system' | 'user'
+  output_type: string
+}
+
+function normalizeIndicatorTf(raw: unknown): 'auto' | '1D' | '1h' | 'third' {
+  if (typeof raw !== 'string') return 'auto'
+  const lower = raw.trim().toLowerCase()
+  if (lower === '1d' || lower === 'd1' || lower === 'd') return '1D'
+  if (lower === '1h' || lower === 'h1' || lower === '60min') return '1h'
+  if (lower === '1min' || lower === 'm1' || lower === '5min' || lower === 'm5' || lower === '15min' || lower === 'm15') {
+    return 'third'
+  }
+  return 'auto'
+}
+
+/// Selects ONLY the strategy's relevant chart indicators for backtest views:
+/// - Never includes global Day-mode indicators.
+/// - When the strategy uses a custom (`user`) or `segments` indicator (e.g.
+///   `krechetov_waves`), omits raw helper primitives (`swings`, `donchian`)
+///   so charts stay clean and focused on the pattern lines.
+export function selectBacktestStrategyIndicators(
+  strategyInds: StrategyIndicatorChoice[],
+  overrides: Record<string, Record<string, unknown>>,
+  definitions: StrategyIndicatorDefLike[],
+): Array<{
+  instanceId: string
+  code: string
+  params: Record<string, unknown>
+  visible: boolean
+  timeframe: 'auto' | '1D' | '1h' | 'third'
+}> {
+  const byCode = new Map(definitions.map((d) => [d.code, d]))
+  const hasCustomOrSegments = strategyInds.some((ind) => {
+    const def = byCode.get(ind.indicator || ind.name)
+    return def && (def.kind === 'user' || def.output_type === 'segments')
+  })
+  const out: Array<{
+    instanceId: string
+    code: string
+    params: Record<string, unknown>
+    visible: boolean
+    timeframe: 'auto' | '1D' | '1h' | 'third'
+  }> = []
+  const seen = new Set<string>()
+  for (const ind of strategyInds) {
+    const code = ind.indicator || ind.name
+    if (!code || !byCode.has(code)) continue
+    if (hasCustomOrSegments && INTERNAL_HELPER_INDICATORS.has(code)) continue
+    const extra = overrides[ind.alias] ?? overrides[code] ?? {}
+    const mergedParams = { ...ind.params, ...extra }
+    const dedupeKey = `${code}:${JSON.stringify(mergedParams)}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    const def = byCode.get(code)!
+    const explicitTf = normalizeIndicatorTf(mergedParams.timeframe)
+    // Segment indicators like krechetov_waves default to H1 unless explicitly overridden.
+    const timeframe =
+      explicitTf !== 'auto'
+        ? explicitTf
+        : def.output_type === 'segments'
+          ? '1h'
+          : 'auto'
+    out.push({
+      instanceId: `strat:${ind.alias || code}`,
+      code,
+      params: mergedParams,
+      visible: true,
+      timeframe,
+    })
+  }
+  return out
 }

@@ -1218,6 +1218,7 @@ func (s *ControlService) tickRuntime(
 			}
 		}
 		barTime := snapshot.Bar.Datetime.UTC().Format(time.RFC3339)
+		savedState, lastStateBar := s.loadStrategyState(ctx, runtimeID, inst.Symbol, versionHash)
 		payload := map[string]any{
 			"version_hash": versionHash,
 			"symbol":       inst.Symbol,
@@ -1235,6 +1236,12 @@ func (s *ControlService) tickRuntime(
 				"closed":   snapshot.Closed,
 			},
 		}
+		if len(savedState) > 0 && string(savedState) != "null" {
+			payload["saved_state"] = savedState
+			if lastStateBar != nil {
+				payload["last_bar_ts"] = lastStateBar.UTC().Format(time.RFC3339)
+			}
+		}
 		if len(indicatorParamsMap) > 0 {
 			payload["indicator_params"] = indicatorParamsMap
 		}
@@ -1250,6 +1257,7 @@ func (s *ControlService) tickRuntime(
 			} `json:"bar"`
 			TickDatetime string            `json:"tick_datetime"`
 			Actions      []json.RawMessage `json:"actions"`
+			State        json.RawMessage   `json:"state"`
 		}
 		if err := json.Unmarshal(raw, &resp); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", inst.Symbol, err))
@@ -1276,6 +1284,11 @@ func (s *ControlService) tickRuntime(
 		} else if barUnix < snapshot.Bar.Datetime.UTC().Unix() {
 			continue
 		}
+		// Persist strategy state (Redis + PostgreSQL, matching trading_helper StateManager)
+		// once the evaluated bar closes, so intra-bar ticks don't double-count bars.
+		if snapshot.Closed && len(resp.State) > 0 && string(resp.State) != "null" {
+			s.saveStrategyState(ctx, runtimeID, inst.Symbol, versionHash, resp.State, time.Unix(barUnix, 0).UTC())
+		}
 		// The signal key is keyed to the bar the runtime evaluated (the
 		// minute for M1 strategies, the hour for legacy H1 ones), so a
 		// strategy repeating the same action on every tick of one bar
@@ -1296,6 +1309,74 @@ func (s *ControlService) tickRuntime(
 	_ = userID
 	_ = accountID
 	return errors.Join(errs...)
+}
+
+const strategyStateTTL = 30 * 24 * time.Hour
+
+type storedStrategyState struct {
+	VersionHash string          `json:"version_hash"`
+	StateData   json.RawMessage `json:"state_data"`
+	LastBarTS   *time.Time      `json:"last_bar_ts,omitempty"`
+}
+
+func strategyStateRedisKey(runtimeID uuid.UUID, symbol string) string {
+	return "backtestthis:strategy_state:" + runtimeID.String() + ":" + symbol
+}
+
+func (s *ControlService) loadStrategyState(
+	ctx context.Context, runtimeID uuid.UUID, symbol, versionHash string,
+) (json.RawMessage, *time.Time) {
+	if s.redis != nil {
+		if raw, err := s.redis.Get(ctx, strategyStateRedisKey(runtimeID, symbol)).Bytes(); err == nil && len(raw) > 0 {
+			var entry storedStrategyState
+			if json.Unmarshal(raw, &entry) == nil && entry.VersionHash == versionHash && len(entry.StateData) > 0 {
+				return entry.StateData, entry.LastBarTS
+			}
+		}
+	}
+	if s.pool == nil {
+		return nil, nil
+	}
+	var dbHash string
+	var stateData json.RawMessage
+	var lastBar *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT version_hash, state_data, last_bar_ts
+		FROM backtestthis.strategy_state
+		WHERE strategy_runtime_id = $1 AND symbol = $2`, runtimeID, symbol).
+		Scan(&dbHash, &stateData, &lastBar)
+	if err != nil || dbHash != versionHash || len(stateData) == 0 || string(stateData) == "null" {
+		return nil, nil
+	}
+	return stateData, lastBar
+}
+
+func (s *ControlService) saveStrategyState(
+	ctx context.Context, runtimeID uuid.UUID, symbol, versionHash string,
+	stateData json.RawMessage, lastBar time.Time,
+) {
+	if s.redis != nil {
+		entry := storedStrategyState{
+			VersionHash: versionHash,
+			StateData:   stateData,
+			LastBarTS:   &lastBar,
+		}
+		if b, err := json.Marshal(entry); err == nil {
+			_ = s.redis.Set(ctx, strategyStateRedisKey(runtimeID, symbol), b, strategyStateTTL).Err()
+		}
+	}
+	if s.pool != nil {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO backtestthis.strategy_state
+				(strategy_runtime_id, symbol, version_hash, state_data, last_bar_ts, updated_at)
+			VALUES ($1, $2, $3, $4, $5, now())
+			ON CONFLICT (strategy_runtime_id, symbol) DO UPDATE
+			SET version_hash = EXCLUDED.version_hash,
+			    state_data = EXCLUDED.state_data,
+			    last_bar_ts = EXCLUDED.last_bar_ts,
+			    updated_at = now()`,
+			runtimeID, symbol, versionHash, stateData, lastBar)
+	}
 }
 
 // barTimeUnix parses the runtime's bar datetime. An empty or broken datetime

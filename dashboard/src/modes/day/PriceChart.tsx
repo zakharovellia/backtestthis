@@ -273,6 +273,7 @@ export function PriceChart(props: PriceChartProps) {
   const appliedViewRef = useRef("");
   const barsRef = useRef<Quote[]>([]);
   const timesRef = useRef<number[]>([]);
+  const visibleWavePricesRef = useRef<number[]>([]);
   const graphMapsRef = useRef(new Map<string, Map<number, number>>());
   const hoverRef = useRef<{ x: number; y: number } | null>(null);
   const hoverIndexRef = useRef<number | null>(null);
@@ -311,9 +312,17 @@ export function PriceChart(props: PriceChartProps) {
     return first !== null && second !== null ? Math.abs(second - first) : 6;
   };
 
-  const xOfLogical = (logical: number): number | null =>
-    chartRef.current?.timeScale().logicalToCoordinate(logical as Logical) ??
-    null;
+  const xOfLogical = (logical: number): number | null => {
+    const timeScale = chartRef.current?.timeScale();
+    if (!timeScale || !Number.isFinite(logical)) return null;
+    const lo = Math.floor(logical);
+    const hi = Math.ceil(logical);
+    const xLo = timeScale.logicalToCoordinate(lo as Logical);
+    if (lo === hi || xLo === null) return xLo;
+    const xHi = timeScale.logicalToCoordinate(hi as Logical);
+    if (xHi === null) return xLo;
+    return xLo + (xHi - xLo) * (logical - lo);
+  };
 
   const xOfTime = (iso: string): number | null => {
     const logical = timeToLogical(timesRef.current, toTimestamp(iso));
@@ -517,6 +526,111 @@ export function PriceChart(props: PriceChartProps) {
     const hover = hoverRef.current;
     const hotId =
       state.tool === "eraser" && hover ? hitTest(hover.x, hover.y) : null;
+
+    // Crisp 2D Canvas rendering for Krechetov / wave segments:
+    // Draws exact diagonal lines (p1-p2 entry line, p1-n2 neck line, zigzag p1-n1-p2-n2,
+    // trigger line, and pivot labels) without distorting LightweightCharts's time axis.
+    const drawWaveCanvasLine = (
+      points: WavePoint[],
+      color: string,
+      lineWidth: number,
+      dash: number[],
+      drawDots: boolean,
+      labels?: string[],
+    ) => {
+      if (points.length < 2) return;
+      const minBarTime = times[0];
+      const maxBarTime = times[times.length - 1];
+      const raw: Array<{ t: number; p: number; label?: string }> = [];
+      for (let i = 0; i < points.length; i += 1) {
+        const t = toTimestamp(points[i].time);
+        const p = points[i].price;
+        if (!Number.isFinite(t) || !Number.isFinite(p)) continue;
+        raw.push({ t, p, label: labels?.[i] });
+      }
+      if (raw.length < 2) return;
+      fgContext.save();
+      fgContext.strokeStyle = color;
+      fgContext.lineWidth = lineWidth;
+      fgContext.setLineDash(dash);
+      for (let i = 0; i + 1 < raw.length; i += 1) {
+        let t0 = raw[i].t;
+        let p0 = raw[i].p;
+        let t1 = raw[i + 1].t;
+        let p1 = raw[i + 1].p;
+        if (t1 < minBarTime || t0 > maxBarTime) continue;
+        if (t1 > t0) {
+          if (t0 < minBarTime) {
+            p0 = p0 + ((p1 - p0) * (minBarTime - t0)) / (t1 - t0);
+            t0 = minBarTime;
+          }
+          if (t1 > maxBarTime) {
+            p1 = p0 + ((p1 - p0) * (maxBarTime - t0)) / (t1 - t0);
+            t1 = maxBarTime;
+          }
+        }
+        const l0 = timeToLogical(times, t0);
+        const l1 = timeToLogical(times, t1);
+        const x0 = l0 !== null ? xOfLogical(l0) : null;
+        const x1 = l1 !== null ? xOfLogical(l1) : null;
+        const y0 = series.priceToCoordinate(p0);
+        const y1 = series.priceToCoordinate(p1);
+        if (x0 === null || x1 === null || y0 === null || y1 === null) continue;
+        fgContext.beginPath();
+        fgContext.moveTo(x0, y0);
+        fgContext.lineTo(x1, y1);
+        fgContext.stroke();
+      }
+      fgContext.setLineDash([]);
+      if (drawDots) {
+        fgContext.fillStyle = color;
+        fgContext.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        for (const pt of raw) {
+          if (pt.t < minBarTime || pt.t > maxBarTime) continue;
+          const logical = timeToLogical(times, pt.t);
+          const x = logical !== null ? xOfLogical(logical) : null;
+          const y = series.priceToCoordinate(pt.p);
+          if (x === null || y === null) continue;
+          fgContext.beginPath();
+          fgContext.arc(x, y, 3.2, 0, Math.PI * 2);
+          fgContext.fill();
+          if (pt.label) {
+            fgContext.fillStyle = "#ffffff";
+            fgContext.fillText(pt.label, x + 5, y - 5);
+            fgContext.fillStyle = color;
+          }
+        }
+      }
+      fgContext.restore();
+    };
+
+    for (const render of state.graphSeries) {
+      if (!render.segments.length) continue;
+      for (const segment of parseWaveSegments(render.segments).slice(-60)) {
+        const lines = waveLines(segment);
+        const isShort = segment.side === "short";
+        const waveColor = isShort ? "#ff9f0a" : "#0a84ff";
+        const neckColor = "#32d2ff";
+        const zigColor = "rgba(180, 192, 212, 0.75)";
+        // Zigzag p1 → n1 → p2 → n2 with pivot markers & labels.
+        const zigLabels = [
+          segment.p1,
+          segment.n1,
+          segment.p2,
+          segment.n2,
+        ].map((_, i) => (["p1", "n1", "p2", "n2"][i]));
+        drawWaveCanvasLine(lines.zigzag, zigColor, 1.4, [], true, zigLabels);
+        // Entry line p1 → p2 → ended_at (bold dashed).
+        drawWaveCanvasLine(lines.wave, waveColor, 2.2, [6, 4], false);
+        // Neck / beak target line p1 → n2 → ended_at (bold dotted).
+        drawWaveCanvasLine(lines.neck, neckColor, 2.0, [3, 3], false);
+        // Trigger level (if break mode).
+        if (lines.trigger.length >= 2) {
+          drawWaveCanvasLine(lines.trigger, "#ffd60a", 1.5, [2, 3], false);
+        }
+      }
+    }
+
     for (const drawing of state.drawings) {
       if (drawing.kind === "level") continue;
       drawSegment(fgContext, drawing, false, drawing.id === hotId);
@@ -822,93 +936,50 @@ export function PriceChart(props: PriceChartProps) {
         graphHistogramRefs.current.delete(id);
       }
     }
-    // Оверлей волн пользовательских сегментных индикаторов — на ценовой панели.
-    // Для младших ТФ (например H1-волна поверх M1) обрезаем линии по окну свечей
-    // с линейной интерполяцией границ, чтобы не растягивать ось времени влево.
-    const wantedWaves = new Set<string>();
-    const minBarTime = timesRef.current.length ? timesRef.current[0] : -Infinity;
-    const maxBarTime = timesRef.current.length
-      ? timesRef.current[timesRef.current.length - 1]
-      : Infinity;
-    const clipPolyline = (
-      raw: Array<{ time: number; value: number }>,
-    ): Array<{ time: UTCTimestamp; value: number }> => {
-      if (raw.length < 2) return [];
-      const clipped = new Map<number, number>();
-      for (let i = 0; i + 1 < raw.length; i += 1) {
-        let t0 = raw[i].time;
-        let v0 = raw[i].value;
-        let t1 = raw[i + 1].time;
-        let v1 = raw[i + 1].value;
-        if (t1 <= t0) continue;
-        if (t1 < minBarTime || t0 > maxBarTime) continue;
-        if (t0 < minBarTime) {
-          v0 = v0 + ((v1 - v0) * (minBarTime - t0)) / (t1 - t0);
-          t0 = minBarTime;
-        }
-        if (t1 > maxBarTime) {
-          v1 = v0 + ((v1 - v0) * (maxBarTime - t0)) / (t1 - t0);
-          t1 = maxBarTime;
-        }
-        if (t1 <= t0) continue;
-        clipped.set(Math.round(t0), v0);
-        clipped.set(Math.round(t1), v1);
-      }
-      return [...clipped.entries()]
-        .sort(([left], [right]) => left - right)
-        .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
-    };
-    for (const render of state.graphSeries) {
-      if (!render.segments.length) continue;
-      for (const segment of parseWaveSegments(render.segments).slice(-40)) {
-        const lines = waveLines(segment);
-        const entries: Array<[string, WavePoint[], string, LineStyle]> = [
-          ["zigzag", lines.zigzag, CHART_COLORS.gray, LineStyle.Solid],
-          ["wave", lines.wave, CHART_COLORS.blue, LineStyle.Dashed],
-          ["neck", lines.neck, CHART_COLORS.teal, LineStyle.Dotted],
-          ["trigger", lines.trigger, CHART_COLORS.orange, LineStyle.Dotted],
-        ];
-        for (const [kind, points, color, lineStyle] of entries) {
-          const waveByTime = new Map<number, number>();
-          for (const point of points) {
-            const time = toTimestamp(point.time);
-            if (!Number.isFinite(time) || !Number.isFinite(point.price)) continue;
-            waveByTime.set(time, point.price);
+    // Wave segments are rendered directly on the 2D foreground canvas (`draw()`),
+    // so clean up any legacy wave LineSeries if present, and record visible wave
+    // prices so the price scale autoscale keeps both entry and neck lines in view.
+    for (const [id, target] of waveLineRefs.current) {
+      chart.removeSeries(target);
+      waveLineRefs.current.delete(id);
+    }
+    const wavePrices: number[] = [];
+    if (timesRef.current.length) {
+      const minBarTime = timesRef.current[0];
+      const maxBarTime = timesRef.current[timesRef.current.length - 1];
+      for (const render of state.graphSeries) {
+        if (!render.segments.length) continue;
+        for (const segment of parseWaveSegments(render.segments).slice(-60)) {
+          const lines = waveLines(segment);
+          for (const poly of [lines.wave, lines.neck]) {
+            for (let i = 0; i + 1 < poly.length; i += 1) {
+              let t0 = Number(toTimestamp(poly[i].time));
+              let p0 = poly[i].price;
+              let t1 = Number(toTimestamp(poly[i + 1].time));
+              let p1 = poly[i + 1].price;
+              if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(p0) || !Number.isFinite(p1)) {
+                continue;
+              }
+              if (t1 < minBarTime || t0 > maxBarTime) continue;
+              if (t1 > t0) {
+                if (t0 < minBarTime) {
+                  p0 = p0 + ((p1 - p0) * (minBarTime - t0)) / (t1 - t0);
+                  t0 = minBarTime;
+                }
+                if (t1 > maxBarTime) {
+                  p1 = p0 + ((p1 - p0) * (maxBarTime - t0)) / (t1 - t0);
+                  t1 = maxBarTime;
+                }
+              }
+              wavePrices.push(p0, p1);
+            }
           }
-          const ordered = [...waveByTime.entries()]
-            .sort(([left], [right]) => left - right)
-            .map(([time, value]) => ({ time, value }));
-          const waveData = clipPolyline(ordered);
-          if (waveData.length < 2) continue;
-          const id = `${render.instanceId}:seg:${segment.ordinal}:${kind}`;
-          wantedWaves.add(id);
-          let target = waveLineRefs.current.get(id);
-          if (!target) {
-            target = chart.addSeries(
-              LineSeries,
-              {
-                color,
-                lineWidth: 1,
-                lineStyle,
-                priceLineVisible: false,
-                lastValueVisible: false,
-                crosshairMarkerVisible: false,
-              },
-              0,
-            );
-            waveLineRefs.current.set(id, target);
-          } else {
-            target.applyOptions({ color, lineStyle });
-          }
-          target.setData(waveData);
         }
       }
     }
-    for (const [id, target] of waveLineRefs.current) {
-      if (!wantedWaves.has(id)) {
-        chart.removeSeries(target);
-        waveLineRefs.current.delete(id);
-      }
+    visibleWavePricesRef.current = wavePrices;
+    if (wavePrices.length) {
+      series.priceScale().applyOptions({ autoScale: true });
     }
     const oscillatorCount = [...paneByInstance.values()].filter(
       (index) => index > 0,
@@ -1157,6 +1228,21 @@ export function PriceChart(props: PriceChartProps) {
       settings.chartStyle,
       settings.candlePalette,
     );
+    priceRef.current.applyOptions({
+      autoscaleInfoProvider: (baseImpl: () => { priceRange: { minValue: number; maxValue: number } } | null) => {
+        const base = baseImpl();
+        if (!base || !base.priceRange) return base;
+        let { minValue, maxValue } = base.priceRange;
+        const span = Math.max(maxValue - minValue, Math.abs(maxValue) * 0.01);
+        for (const price of visibleWavePricesRef.current) {
+          if (price >= minValue - span * 1.5 && price <= maxValue + span * 1.5) {
+            if (price < minValue) minValue = price;
+            if (price > maxValue) maxValue = price;
+          }
+        }
+        return { ...base, priceRange: { minValue, maxValue } };
+      },
+    });
     priceRef.current
       .priceScale()
       .applyOptions({ scaleMargins: { top: 0.14, bottom: 0.18 } });
@@ -1306,10 +1392,17 @@ export function PriceChart(props: PriceChartProps) {
   const showState =
     status === "error" || (!quotes.length && status !== "ready");
 
+  const totalWaveSegments = props.graphSeries.reduce(
+    (sum, item) => sum + item.segments.length,
+    0,
+  );
+
   return (
     <section
       className={`pane glass pane-${pane}${expanded ? " is-max" : ""}`}
       data-pane={pane}
+      data-wave-segments={totalWaveSegments}
+      data-indicator-codes={props.graphSeries.map((item) => item.code).join(",")}
     >
       <header
         className="pane-head"
