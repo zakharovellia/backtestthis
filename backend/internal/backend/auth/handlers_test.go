@@ -218,8 +218,16 @@ func TestHealthOK(t *testing.T) {
 	handler := newTestServer(newFakeStore(), newFakeState(), newTestOAuth(t, http.StatusOK))
 	rec := doRequest(t, handler, http.MethodGet, "/health")
 	assertStatus(t, rec, http.StatusOK)
-	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"healthy"}` {
-		t.Errorf("body %q", got)
+	var body struct {
+		Status    string `json:"status"`
+		Version   string `json:"version"`
+		StartedAt string `json:"started_at"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode health: %v (%s)", err, rec.Body.String())
+	}
+	if body.Status != "healthy" || body.Version == "" || body.StartedAt == "" {
+		t.Errorf("unexpected health payload: %+v", body)
 	}
 }
 

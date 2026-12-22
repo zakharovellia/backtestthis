@@ -1079,6 +1079,51 @@ a {
   }
 }
 
+.dashboard-topbar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.app-version-tag {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--label-3, rgba(235, 235, 245, 0.45));
+  opacity: 0.62;
+  white-space: nowrap;
+  user-select: text;
+  transition: opacity 0.16s ease, color 0.16s ease;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.app-version-tag:hover {
+  opacity: 0.95;
+  color: var(--label-2, rgba(235, 235, 245, 0.8));
+}
+
+.app-version-tag.is-stale {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  opacity: 0.9;
+  color: var(--blue, #0a84ff);
+  background: rgba(10, 132, 255, 0.12);
+}
+
+.app-version-tag.is-stale .dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .dashboard-topbar-actions {
   justify-self: end;
   display: flex;
@@ -1198,7 +1243,8 @@ a {
     padding: 0 14px;
   }
 
-  .dashboard-topbar .brand-text {
+  .dashboard-topbar .brand-text,
+  .dashboard-topbar .app-version-tag {
     display: none;
   }
 
@@ -1225,12 +1271,58 @@ a {
     padding: 8px 12px 10px;
   }
 
-  .dashboard-topbar > .brand {
+  .dashboard-topbar > .brand,
+  .dashboard-topbar > .dashboard-topbar-brand {
     grid-column: 1;
     grid-row: 1;
   }
 
-  .dashboard-topbar-actions {
+  .dashboard-topbar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.app-version-tag {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--label-3, rgba(235, 235, 245, 0.45));
+  opacity: 0.62;
+  white-space: nowrap;
+  user-select: text;
+  transition: opacity 0.16s ease, color 0.16s ease;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.app-version-tag:hover {
+  opacity: 0.95;
+  color: var(--label-2, rgba(235, 235, 245, 0.8));
+}
+
+.app-version-tag.is-stale {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  opacity: 0.9;
+  color: var(--blue, #0a84ff);
+  background: rgba(10, 132, 255, 0.12);
+}
+
+.app-version-tag.is-stale .dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.dashboard-topbar-actions {
     grid-column: 2;
     grid-row: 1;
     min-width: 0;

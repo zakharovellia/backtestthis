@@ -25,7 +25,8 @@ test('nginx проксирует /health на backend, а не отдаёт SPA'
   assert.doesNotMatch(health, /try_files/)
 })
 
-test('SPA-роутинг и прокси /api/ остались на месте', () => {
+test('SPA-роутинг, /version.json и прокси /api/ остались на месте', () => {
+  assert.match(locationBlock('location = /version.json {'), /Cache-Control "no-store"/)
   assert.match(locationBlock('location ^~ /api/ {'), /proxy_pass http:\/\/backend:8080;/)
   assert.match(locationBlock('location / {'), /try_files \$uri \$uri\.html \$uri\/ \/index\.html;/)
 })

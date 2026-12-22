@@ -94,6 +94,11 @@ func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte,
 	return data, nil
 }
 
+// Health fetches runtime-api's /health payload (including its build version).
+func (c *Client) Health(ctx context.Context) (json.RawMessage, error) {
+	return c.Get(ctx, "/health")
+}
+
 // Post calls a POST endpoint and returns the raw response body.
 func (c *Client) Post(ctx context.Context, path string, body any) (json.RawMessage, error) {
 	data, err := c.do(ctx, http.MethodPost, path, body)

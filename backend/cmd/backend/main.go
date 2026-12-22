@@ -186,6 +186,7 @@ func run() error {
 		Indicators: indicatorsHandlers, Strategies: strategiesHandlers,
 		Backtests:   backtestsHandlers,
 		LiveControl: &live.ControlHandlers{Svc: liveControl},
+		Runtime:     runtimeClient,
 	}))
 
 	serveErr := make(chan error, 1)

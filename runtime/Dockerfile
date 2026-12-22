@@ -7,6 +7,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY runtime/ ./runtime/
 WORKDIR /src/runtime
+ARG APP_VERSION=dev
+ARG APP_COMMIT=
+ARG APP_BUILT_AT=
+ENV APP_VERSION=$APP_VERSION APP_COMMIT=$APP_COMMIT APP_BUILT_AT=$APP_BUILT_AT
 RUN cargo build --release --bin runtime
 
 FROM debian:bookworm-slim

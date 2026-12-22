@@ -71,7 +71,21 @@ async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
             status: StatusCode::SERVICE_UNAVAILABLE,
             detail: format!("postgres: {e}"),
         })?;
-    Ok(Json(json!({"status": "healthy"})))
+    static STARTED_AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let started_at = STARTED_AT
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let version = option_env!("APP_VERSION")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dev");
+    let commit = option_env!("APP_COMMIT").unwrap_or("");
+    let built_at = option_env!("APP_BUILT_AT").unwrap_or("");
+    Ok(Json(json!({
+        "status": "healthy",
+        "version": version,
+        "commit": commit,
+        "built_at": built_at,
+        "started_at": started_at,
+    })))
 }
 
 async fn catalog(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {

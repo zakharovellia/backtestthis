@@ -282,6 +282,19 @@ async function main() {
       const strategyId = '22222222-2222-4222-8222-222222222222'
       const versionHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
+      await page.route('**/health', async (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'healthy',
+            version: 'release-20261222-1115-abc1234',
+            commit: 'abc1234',
+            runtime: { status: 'healthy', version: 'release-20261222-1115-abc1234' },
+          }),
+        }),
+      )
+
       await page.route('**/api/**', async (route) => {
         const req = route.request()
         const url = new URL(req.url())

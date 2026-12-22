@@ -2,7 +2,10 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
@@ -12,10 +15,12 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/notes"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/providers"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/runtimeclient"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/scheduler"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/strategies"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/templates"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
+	"github.com/zakharovellia/backtestthis/backend/internal/buildinfo"
 )
 
 // Deps carries every module service the route table dispatches to.
@@ -32,6 +37,40 @@ type Deps struct {
 	Strategies  *strategies.Handlers
 	Backtests   *backtests.Handlers
 	LiveControl *live.ControlHandlers
+	Runtime     *runtimeclient.Client
+}
+
+func healthHandler(runtime *runtimeclient.Client) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info := buildinfo.Snapshot()
+		payload := map[string]any{
+			"status":     "healthy",
+			"version":    info.Version,
+			"started_at": info.StartedAt,
+		}
+		if info.Commit != "" {
+			payload["commit"] = info.Commit
+		}
+		if info.BuiltAt != "" {
+			payload["built_at"] = info.BuiltAt
+		}
+		if runtime != nil {
+			probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if raw, err := runtime.Health(probeCtx); err == nil {
+				var rt map[string]any
+				if json.Unmarshal(raw, &rt) == nil {
+					payload["runtime"] = rt
+				}
+			} else {
+				payload["runtime"] = map[string]any{
+					"status": "unavailable",
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		web.WriteJSON(w, http.StatusOK, payload)
+	}
 }
 
 // New builds the backend HTTP handler from the module services.
@@ -45,7 +84,7 @@ func New(deps Deps) http.Handler {
 	a := &account.Handlers{Svc: deps.Account}
 	l := &live.Handlers{Svc: deps.Live}
 	routes := []web.Route{
-		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: h.Health},
+		web.Route{Method: http.MethodGet, Pattern: "/health", Handler: healthHandler(deps.Runtime)},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthCallback", Handler: h.Callback},
 		web.Route{Method: http.MethodGet, Pattern: "/api/AuthMe", Handler: auth.Authenticate(deps.Auth, h.Me)},

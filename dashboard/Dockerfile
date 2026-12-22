@@ -1,7 +1,9 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 ARG APP_VERSION=unknown
-ENV APP_VERSION=$APP_VERSION
+ARG APP_COMMIT=
+ARG APP_BUILT_AT=
+ENV APP_VERSION=$APP_VERSION APP_COMMIT=$APP_COMMIT APP_BUILT_AT=$APP_BUILT_AT
 COPY dashboard/package.json dashboard/package-lock.json ./
 RUN npm ci
 COPY dashboard/ .

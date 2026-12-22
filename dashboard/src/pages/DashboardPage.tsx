@@ -4,6 +4,7 @@ import { Brand } from '@/components/Brand'
 import { CandlesIcon, FlaskIcon, LiveIcon } from '@/components/Icons'
 import { ConfirmHost } from '@/components/ConfirmHost'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
+import { VersionBadge } from '@/components/HeaderStatus'
 import { ToastHost } from '@/components/ToastHost'
 import { TopbarMenu } from '@/components/TopbarMenu'
 import { AboutModal } from '@/components/settings/AboutModal'
@@ -154,7 +155,10 @@ export function DashboardPage() {
     >
       <div className="auth-ambient" aria-hidden="true" />
       <header className="dashboard-topbar">
-        <Brand size={34} />
+        <div className="dashboard-topbar-brand">
+          <Brand size={34} />
+          <VersionBadge />
+        </div>
         <div
           ref={modeSwitchRef}
           className="mode-switch"

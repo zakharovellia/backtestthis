@@ -28,3 +28,28 @@ TAG=<прежний тег> docker compose up -d --remove-orphans
 
 - Поскольку CI идёт только на релизном теге, локальные проверки обязательны до пуша в `main`: `gofmt`, `go vet` и `go test ./...` в затронутых Go-модулях, `bash backend/scripts/test-pg.sh` при изменениях БД или загрузчиков, `npm run build` и `npm test` в `dashboard/`.
 - Подробности: `deploy/README.md`; контракт фоновых заданий: `backend/docs/maintenance-contract.md`.
+
+## Проверка доставки релиза на прод
+
+При сборке по тегу `.github/workflows/deploy.yml` зашивает `APP_VERSION` (релизный тег), `APP_COMMIT` и `APP_BUILT_AT` в образы `backend`, `runtime` и `dashboard`. Проверить, какая версия реально крутится на проде, можно без SSH и без авторизации:
+
+1. **Backend + Runtime** (`Cache-Control: no-store`):
+   ```bash
+   curl -s https://backtestthis.app/health
+   ```
+   Ответ содержит `version`, `commit`, `built_at`, `started_at` бэкенда и вложенный объект `runtime` с `status`, `version`, `commit`, `built_at`, `started_at` расчётного runtime. Релиз доехал полностью, когда и `version`, и `runtime.version` совпадают с запушенным тегом `release-...`.
+
+2. **Dashboard (фронтенд)** (`Cache-Control: no-store`):
+   ```bash
+   curl -s https://backtestthis.app/version.json
+   ```
+   Возвращает `{"version":"release-...","commit":"...","built_at":"..."}`. В самом интерфейсе текущая версия деликатно выведена прямо в шапке рядом с логотипом (а также в меню в правом верхнем углу → строка статуса API; при наведении — `UI`, `API` и `Runtime`); если вкладка открыта на старом релизе, метка подсвечивается и по клику обновляет UI.
+
+3. **Уведомления о деплое в Telegram**:
+   `deploy/release-sync.sh` отправляет сообщение в Telegram при успешном деплое и при ошибке/откате, если в `/opt/backtestthis/.env` заданы `TELEGRAM_BOT_TOKEN` и `DEPLOY_TELEGRAM_CHAT_ID`.
+
+4. **Статус сборки образов в GitHub Actions** (если на проде ещё старый тег):
+   ```bash
+   curl -s 'https://api.github.com/repos/zakharovellia/backtestthis/actions/runs?per_page=5'
+   ```
+   После `conclusion: "success"` у `Build images` таймер `backtestthis-release-sync.timer` подтягивает новый тег на сервер в течение ~1–2 минут.

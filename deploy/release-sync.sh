@@ -17,6 +17,38 @@ log() {
   echo "[backtestthis-release-sync] $*"
 }
 
+read_env_var() {
+  local file="$1" key="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v k="$key" '
+    $0 ~ "^[[:space:]]*" k "=" {
+      sub(/^[^=]*=/, "", $0)
+      gsub(/\r$/, "", $0)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+      if ((substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") ||
+          (substr($0, 1, 1) == "\x27" && substr($0, length($0), 1) == "\x27")) {
+        $0 = substr($0, 2, length($0) - 2)
+      }
+      val = $0
+    }
+    END { print val }
+  ' "$file"
+}
+
+notify_telegram() {
+  local text="$1"
+  local env_file="$BACKTESTTHIS_DIR/.env"
+  local token chat_id
+  token=$(read_env_var "$env_file" "TELEGRAM_BOT_TOKEN")
+  chat_id=$(read_env_var "$env_file" "DEPLOY_TELEGRAM_CHAT_ID")
+  [ -n "$token" ] && [ -n "$chat_id" ] || return 0
+  curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+    --data-urlencode "chat_id=${chat_id}" \
+    --data-urlencode "text=${text}" \
+    --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1 \
+    || log "telegram deploy notification failed"
+}
+
 latest_tag() {
   local repo="$1"
   git ls-remote --refs --tags "https://github.com/${repo}.git" 'release-*' 2>/dev/null \
@@ -87,26 +119,31 @@ deploy_all() {
   if ! docker compose run --rm migrate; then
     log "migrate failed for backtestthis=$bt_tag"
     rollback_all "$prev_bt" "$prev_c418"
+    notify_telegram "❌ Деплой backtestthis=${bt_tag} упал на миграции БД. Откат на ${prev_bt:-предыдущую версию}."
     return 1
   fi
   if ! docker compose up -d --remove-orphans; then
     log "compose up failed for backtestthis=$bt_tag code418=$c418_tag"
     rollback_all "$prev_bt" "$prev_c418"
+    notify_telegram "❌ Деплой backtestthis=${bt_tag} упал на docker compose up. Откат на ${prev_bt:-предыдущую версию}."
     return 1
   fi
   if ! health_check "http://127.0.0.1:3000/api/AuthMe" 401 60; then
     log "backtestthis health check failed for $bt_tag"
     rollback_all "$prev_bt" "$prev_c418"
+    notify_telegram "❌ Healthcheck backtestthis=${bt_tag} не прошёл. Откат на ${prev_bt:-предыдущую версию}."
     return 1
   fi
   if ! health_check "http://127.0.0.1:4180/api/state" 401 30; then
     log "code418 health check failed for $c418_tag"
     rollback_all "$prev_bt" "$prev_c418"
+    notify_telegram "❌ Healthcheck code418=${c418_tag} не прошёл. Откат на ${prev_bt:-предыдущую версию}."
     return 1
   fi
   echo "$bt_tag" > "$STATE_DIR/backtestthis.tag"
   echo "$c418_tag" > "$STATE_DIR/code418.tag"
   log "deployed backtestthis=$bt_tag code418=$c418_tag"
+  notify_telegram "✅ backtestthis развёрнут на проде: ${bt_tag} (code418: ${c418_tag}) · https://backtestthis.app/health"
 }
 
 sync_all() {

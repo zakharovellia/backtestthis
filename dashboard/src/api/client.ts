@@ -18,13 +18,39 @@ export function effectiveApiBaseUrl(override: string): string {
   return raw.trim().replace(/\/+$/, '')
 }
 
-export async function pingHealth(): Promise<number> {
+export interface HealthSnapshot {
+  latencyMs: number
+  version: string | null
+  runtimeVersion: string | null
+}
+
+interface HealthPayload {
+  status?: unknown
+  version?: unknown
+  runtime?: { status?: unknown; version?: unknown } | null
+}
+
+export async function fetchHealth(): Promise<HealthSnapshot> {
   const started = performance.now()
-  const { data } = await apiClient.get<{ status?: unknown }>('/health', { timeout: 10000 })
+  const { data } = await apiClient.get<HealthPayload>('/health', { timeout: 10000 })
   if (typeof data !== 'object' || data === null || data.status !== 'healthy') {
     throw new Error('Unexpected health response')
   }
-  return Math.round(performance.now() - started)
+  const version = typeof data.version === 'string' && data.version.trim() ? data.version.trim() : null
+  const runtimeVersion =
+    data.runtime && typeof data.runtime.version === 'string' && data.runtime.version.trim()
+      ? data.runtime.version.trim()
+      : null
+  return {
+    latencyMs: Math.round(performance.now() - started),
+    version,
+    runtimeVersion,
+  }
+}
+
+export async function pingHealth(): Promise<number> {
+  const snapshot = await fetchHealth()
+  return snapshot.latencyMs
 }
 
 export function apiErrorMessage(error: unknown): string {
