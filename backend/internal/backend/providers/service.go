@@ -35,22 +35,24 @@ const labelMaxRunes = 120
 // Service owns the provider connection and account rules between HTTP
 // and the store.
 type Service struct {
-	store     Store
-	vault     *vault.Vault
-	prober    *Prober
-	lastCheck LastCheckStore
-	http      *http.Client
+	store       Store
+	vault       *vault.Vault
+	prober      *Prober
+	lastCheck   LastCheckStore
+	http        *http.Client
+	moexISSBase string
 }
 
 // NewService wires the service over its store, the secret vault, the
 // live prober, and the Redis last-check store.
 func NewService(store Store, v *vault.Vault, prober *Prober, lastCheck LastCheckStore) *Service {
 	return &Service{
-		store:     store,
-		vault:     v,
-		prober:    prober,
-		lastCheck: lastCheck,
-		http:      &http.Client{Timeout: probeTimeout},
+		store:       store,
+		vault:       v,
+		prober:      prober,
+		lastCheck:   lastCheck,
+		http:        &http.Client{Timeout: probeTimeout},
+		moexISSBase: moexISSDefaultBase,
 	}
 }
 

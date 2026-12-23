@@ -12,14 +12,14 @@ import (
 // bybitListing is a two-page answer shaped like the live linear listing:
 // a perpetual, a dated future, a non-trading row, and a settlement row.
 const bybitListingPage1 = `{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[
- {"symbol":"BTCUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT"},
- {"symbol":"ETHUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT"},
+ {"symbol":"BTCUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT","priceFilter":{"tickSize":"0.10"},"lotSizeFilter":{"qtyStep":"0.001"}},
+ {"symbol":"ETHUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT","priceFilter":{"tickSize":"0.01"},"lotSizeFilter":{"qtyStep":"0.01"}},
  {"symbol":"BTCUSDT-25DEC26","contractType":"LinearFutures","status":"Trading","quoteCoin":"USDT"},
  {"symbol":"OLDUSDT","contractType":"LinearPerpetual","status":"Settled","quoteCoin":"USDT"}
 ],"nextPageCursor":"page-2"}}`
 
 const bybitListingPage2 = `{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[
- {"symbol":"SOLUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT"},
+ {"symbol":"SOLUSDT","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT","priceFilter":{"tickSize":"0.001"},"lotSizeFilter":{"qtyStep":"0.1"}},
  {"symbol":"PREUSDT","contractType":"LinearPerpetual","status":"PreLaunch","quoteCoin":"USDT"},
  {"symbol":"","contractType":"LinearPerpetual","status":"Trading","quoteCoin":"USDT"}
 ],"nextPageCursor":""}}`
@@ -74,6 +74,14 @@ func TestBybitInstrumentsPagination(t *testing.T) {
 		if instrument.Exchange != "BYBIT" {
 			t.Errorf("%s exchange = %q", instrument.Symbol, instrument.Exchange)
 		}
+	}
+	if instruments[0].TickSize == nil || *instruments[0].TickSize != 0.1 ||
+		instruments[0].LotSize == nil || *instruments[0].LotSize != 0.001 {
+		t.Fatalf("BTCUSDT specs = tick:%v lot:%v, want 0.1 / 0.001", instruments[0].TickSize, instruments[0].LotSize)
+	}
+	if instruments[2].TickSize == nil || *instruments[2].TickSize != 0.001 ||
+		instruments[2].LotSize == nil || *instruments[2].LotSize != 0.1 {
+		t.Fatalf("SOLUSDT specs = tick:%v lot:%v, want 0.001 / 0.1", instruments[2].TickSize, instruments[2].LotSize)
 	}
 	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
 		t.Fatalf("cursors = %v", cursors)
@@ -191,6 +199,12 @@ func TestHyperliquidInstrumentsSkipsDelisted(t *testing.T) {
 	}
 	if instruments[0].Exchange != "HYPERLIQUID" {
 		t.Fatalf("exchange = %q", instruments[0].Exchange)
+	}
+	if instruments[0].LotSize == nil || *instruments[0].LotSize != 0.00001 {
+		t.Fatalf("BTC lot_size = %v, want 0.00001 (szDecimals=5)", instruments[0].LotSize)
+	}
+	if instruments[1].LotSize == nil || *instruments[1].LotSize != 0.0001 {
+		t.Fatalf("ETH lot_size = %v, want 0.0001 (szDecimals=4)", instruments[1].LotSize)
 	}
 }
 
@@ -345,5 +359,53 @@ func TestHyperliquidInstrumentsUseTheCanonicalSymbol(t *testing.T) {
 	}
 	if btc := instruments[1]; btc.Symbol != "BTC" || btc.providerName() != "BTC" {
 		t.Errorf("BTC landed as symbol %q external %q", btc.Symbol, btc.providerName())
+	}
+}
+
+func TestEnrichFinamMOEXSpecsPopulatesFuturesAndEquities(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /iss/engines/futures/markets/forts/securities.json", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"securities":{"columns":["SECID","MINSTEP","STEPPRICE","LOTVOLUME"],"data":[
+			["RIH7", 10, 16.5, 1],
+			["NGZ6", 0.001, 8.49048, 1]
+		]}}`))
+	})
+	mux.HandleFunc("GET /iss/engines/stock/markets/shares/boards/TQBR/securities.json", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"securities":{"columns":["SECID","MINSTEP","LOTSIZE"],"data":[
+			["SBER", 0.01, 10]
+		]}}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	eq := "EQUITIES"
+	fut := "FUTURES"
+	instruments := []FetchedInstrument{
+		{Symbol: "SBER", Exchange: "MOEX", Type: &eq},
+		{Symbol: "RIH7", Exchange: "MOEX", Type: &fut},
+		{Symbol: "NGZ6", Exchange: "MOEX", Type: &fut},
+		{Symbol: "UNKNOWNF", Exchange: "MOEX", Type: &fut},
+	}
+
+	enrichFinamMOEXSpecs(context.Background(), server.Client(), server.URL, instruments)
+
+	if instruments[0].TickSize == nil || *instruments[0].TickSize != 0.01 ||
+		instruments[0].LotSize == nil || *instruments[0].LotSize != 10 ||
+		instruments[0].PointValue != nil {
+		t.Fatalf("SBER specs = %+v, want tick=0.01 lot=10 point=nil", instruments[0])
+	}
+	if instruments[1].TickSize == nil || *instruments[1].TickSize != 10 ||
+		instruments[1].PointValue == nil || *instruments[1].PointValue != 16.5 ||
+		instruments[1].LotSize == nil || *instruments[1].LotSize != 1 {
+		t.Fatalf("RIH7 specs = %+v, want tick=10 point=16.5 lot=1", instruments[1])
+	}
+	if instruments[2].TickSize == nil || *instruments[2].TickSize != 0.001 ||
+		instruments[2].PointValue == nil || *instruments[2].PointValue != 8.49048 ||
+		instruments[2].LotSize == nil || *instruments[2].LotSize != 1 {
+		t.Fatalf("NGZ6 specs = %+v, want tick=0.001 point=8.49048 lot=1", instruments[2])
+	}
+	// Futures missing from ISS still default lot_size to 1 without failing.
+	if instruments[3].LotSize == nil || *instruments[3].LotSize != 1 || instruments[3].PointValue != nil {
+		t.Fatalf("UNKNOWNF specs = %+v, want lot=1 point=nil", instruments[3])
 	}
 }

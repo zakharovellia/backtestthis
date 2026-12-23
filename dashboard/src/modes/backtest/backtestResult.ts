@@ -7,6 +7,9 @@ export type BacktestMarkerKind =
   | 'entry_touch'
   | 'exit_tp'
   | 'exit_sl'
+  | 'exit_signal'
+  | 'exit_session_end'
+  | 'exit_end_of_test'
   | 'exit_timeout'
   | 'move_sl_be'
   | 'trail'
@@ -16,6 +19,9 @@ export type BacktestEventKind =
   | 'setup_reset'
   | 'trigger_armed'
   | 'entry_skipped'
+  | 'order_placed'
+  | 'order_cancelled'
+  | 'order_expired'
   | BacktestMarkerKind
 
 export type LogGroup = 'entry' | 'exit' | 'stop' | 'be' | 'timeout' | 'note'
@@ -28,6 +34,9 @@ export const MARKER_KINDS: BacktestMarkerKind[] = [
   'entry_touch',
   'exit_tp',
   'exit_sl',
+  'exit_signal',
+  'exit_session_end',
+  'exit_end_of_test',
   'exit_timeout',
   'move_sl_be',
   'trail',
@@ -38,6 +47,9 @@ export const EVENT_KINDS: BacktestEventKind[] = [
   'setup_reset',
   'trigger_armed',
   'entry_skipped',
+  'order_placed',
+  'order_cancelled',
+  'order_expired',
   ...MARKER_KINDS,
 ]
 
@@ -50,6 +62,7 @@ export interface BacktestRunSummary {
   versionHash: string
   symbol: string
   exchange: string | null
+  timeframe?: string | null
   dateFrom: string
   dateTo: string
   status: BacktestStatus
@@ -186,6 +199,8 @@ export interface BacktestResult {
   trades: BacktestTrade[]
   waveSegments: WaveSegment[]
   waveSegmentsTruncated: boolean
+  drawings?: Record<string, unknown>[]
+  drawingsTruncated?: boolean
   markers: BacktestMarker[]
   markersTruncated: boolean
   eventsPage: EventsPage
@@ -301,6 +316,7 @@ function parseRunSummary(raw: unknown): BacktestRunSummary {
     versionHash: text(record.version_hash),
     symbol: text(record.symbol),
     exchange: optionalText(record.exchange),
+    timeframe: optionalText(record.timeframe),
     dateFrom: text(record.date_from),
     dateTo: text(record.date_to),
     status: parseBacktestStatus(record.status),
@@ -529,6 +545,10 @@ export function parseBacktestResult(raw: unknown): BacktestResult {
     trades: parseTrades(record.trades),
     waveSegments: parseWaveSegments(record.wave_segments),
     waveSegmentsTruncated: record.wave_segments_truncated === true,
+    drawings: Array.isArray(record.drawings)
+      ? record.drawings.filter((item): item is Record<string, unknown> => isRecord(item))
+      : [],
+    drawingsTruncated: record.drawings_truncated === true,
     markers: parseMarkers(record.markers),
     markersTruncated: record.markers_truncated === true,
     eventsPage: parseEventsPage(record.events_page),
@@ -571,9 +591,13 @@ export function eventGroup(kind: BacktestEventKind): LogGroup {
     case 'entry_touch':
     case 'trigger_armed':
     case 'entry_skipped':
+    case 'order_placed':
       return 'entry'
     case 'exit_tp':
     case 'exit_sl':
+    case 'exit_signal':
+    case 'exit_session_end':
+    case 'exit_end_of_test':
       return 'exit'
     case 'trail':
       return 'stop'

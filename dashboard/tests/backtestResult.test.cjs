@@ -347,10 +347,17 @@ test('eventKindFilter maps log groups to the event kinds sent to the server', ()
   assert.deepEqual(result.eventKindFilter(['stop']), ['trail'])
   assert.deepEqual(result.eventKindFilter(['be']), ['move_sl_be'])
   assert.deepEqual(result.eventKindFilter(['timeout']), ['exit_timeout'])
-  assert.deepEqual(result.eventKindFilter(['exit']), ['exit_tp', 'exit_sl'])
+  assert.deepEqual(result.eventKindFilter(['exit']), [
+    'exit_tp',
+    'exit_sl',
+    'exit_signal',
+    'exit_session_end',
+    'exit_end_of_test',
+  ])
   assert.deepEqual(result.eventKindFilter(['entry']), [
     'trigger_armed',
     'entry_skipped',
+    'order_placed',
     'entry_market',
     'entry_break',
     'entry_touch',

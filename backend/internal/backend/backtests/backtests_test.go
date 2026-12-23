@@ -15,3 +15,26 @@ func TestParseBoundDateOnly(t *testing.T) {
 		t.Fatalf("unexpected bounds %v %v", start, end)
 	}
 }
+
+func TestNormalizeTimeframe(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"1min", "1min", true},
+		{"M5", "5min", true},
+		{"H1", "1h", true},
+		{"60min", "1h", true},
+		{"1d", "1D", true},
+		{"D1", "1D", true},
+		{"7min", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := normalizeTimeframe(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("normalizeTimeframe(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}

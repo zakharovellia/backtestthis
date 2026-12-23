@@ -48,6 +48,9 @@ type FetchedInstrument struct {
 	Type           *string
 	Country        *string
 	Market         *string
+	TickSize       *float64
+	PointValue     *float64
+	LotSize        *float64
 }
 
 // providerName is the name the exchange knows the instrument by: the
@@ -611,25 +614,33 @@ type symbolUpsert struct {
 }
 
 // upsertSymbol creates the symbol row when missing and updates type,
-// country, or activity when they changed. It reports which of the three
-// outcomes happened.
+// country, specs, or activity when they changed. Incoming nil spec fields
+// preserve already stored values so manual overrides or partial provider
+// feeds are never wiped out.
 func upsertSymbol(ctx context.Context, tx pgx.Tx, instrument FetchedInstrument) (symbolUpsert, error) {
 	var (
-		id      uuid.UUID
-		sType   *string
-		country *string
-		active  bool
+		id         uuid.UUID
+		sType      *string
+		country    *string
+		tickSize   *float64
+		pointValue *float64
+		lotSize    *float64
+		active     bool
 	)
 	err := tx.QueryRow(ctx,
-		`SELECT id, type, country, is_active FROM backtestthis.symbols
+		`SELECT id, type, country, tick_size, point_value, lot_size, is_active FROM backtestthis.symbols
 		WHERE exchange_code = $1 AND symbol = $2`,
-		instrument.Exchange, instrument.Symbol).Scan(&id, &sType, &country, &active)
+		instrument.Exchange, instrument.Symbol).Scan(
+		&id, &sType, &country, &tickSize, &pointValue, &lotSize, &active,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		newID := uuid.New()
 		_, err := tx.Exec(ctx,
-			`INSERT INTO backtestthis.symbols (id, exchange_code, symbol, type, country, is_active)
-			VALUES ($1, $2, $3, $4, $5, true)`,
-			newID, instrument.Exchange, instrument.Symbol, instrument.Type, instrument.Country)
+			`INSERT INTO backtestthis.symbols
+				(id, exchange_code, symbol, type, country, tick_size, point_value, lot_size, is_active)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)`,
+			newID, instrument.Exchange, instrument.Symbol, instrument.Type, instrument.Country,
+			instrument.TickSize, instrument.PointValue, instrument.LotSize)
 		if err != nil {
 			return symbolUpsert{}, err
 		}
@@ -638,13 +649,21 @@ func upsertSymbol(ctx context.Context, tx pgx.Tx, instrument FetchedInstrument) 
 	if err != nil {
 		return symbolUpsert{}, err
 	}
-	if samePtr(sType, instrument.Type) && samePtr(country, instrument.Country) && active {
+	nextTick := mergeFloatPtr(tickSize, instrument.TickSize)
+	nextPoint := mergeFloatPtr(pointValue, instrument.PointValue)
+	nextLot := mergeFloatPtr(lotSize, instrument.LotSize)
+	if samePtr(sType, instrument.Type) && samePtr(country, instrument.Country) &&
+		sameFloatPtr(tickSize, nextTick) && sameFloatPtr(pointValue, nextPoint) &&
+		sameFloatPtr(lotSize, nextLot) && active {
 		return symbolUpsert{ID: id}, nil
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE backtestthis.symbols SET type = $3, country = $4, is_active = true, updated_at = now()
+		`UPDATE backtestthis.symbols
+		SET type = $3, country = $4, tick_size = $5, point_value = $6, lot_size = $7,
+		    is_active = true, updated_at = now()
 		WHERE id = $1 AND exchange_code = $2`,
-		id, instrument.Exchange, instrument.Type, instrument.Country); err != nil {
+		id, instrument.Exchange, instrument.Type, instrument.Country,
+		nextTick, nextPoint, nextLot); err != nil {
 		return symbolUpsert{}, err
 	}
 	return symbolUpsert{ID: id, Changed: true}, nil
@@ -652,6 +671,20 @@ func upsertSymbol(ctx context.Context, tx pgx.Tx, instrument FetchedInstrument) 
 
 // samePtr reports whether two nullable strings hold the same value.
 func samePtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func mergeFloatPtr(existing, incoming *float64) *float64 {
+	if incoming != nil {
+		return incoming
+	}
+	return existing
+}
+
+func sameFloatPtr(a, b *float64) bool {
 	if a == nil || b == nil {
 		return a == b
 	}

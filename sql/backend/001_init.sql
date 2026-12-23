@@ -89,6 +89,9 @@ CREATE TABLE IF NOT EXISTS backtestthis.symbols (
     symbol text NOT NULL,
     type text,
     country text,
+    tick_size double precision CHECK (tick_size > 0),
+    point_value double precision CHECK (point_value > 0),
+    lot_size double precision CHECK (lot_size > 0),
     is_active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
@@ -612,6 +615,7 @@ CREATE TABLE IF NOT EXISTS backtestthis.backtest_runs (
     strategy_name text NOT NULL DEFAULT '',
     version_hash text NOT NULL REFERENCES backtestthis.strategy_versions (version_hash),
     symbol_id uuid NOT NULL REFERENCES backtestthis.symbols (id),
+    timeframe text,
     date_from timestamptz NOT NULL,
     date_to timestamptz NOT NULL,
     initial_capital double precision NOT NULL CHECK (initial_capital > 0),
@@ -664,7 +668,9 @@ CREATE TABLE IF NOT EXISTS backtestthis.backtest_reports (
     markers jsonb NOT NULL DEFAULT '[]',
     markers_truncated boolean NOT NULL DEFAULT false,
     wave_segments jsonb NOT NULL DEFAULT '[]',
-    wave_segments_truncated boolean NOT NULL DEFAULT false
+    wave_segments_truncated boolean NOT NULL DEFAULT false,
+    drawings jsonb NOT NULL DEFAULT '[]',
+    drawings_truncated boolean NOT NULL DEFAULT false
 );
 
 CREATE TABLE IF NOT EXISTS backtestthis.backtest_trades (
@@ -1315,10 +1321,19 @@ ALTER TABLE backtestthis.strategy_generations
     DROP COLUMN IF EXISTS timeframe;
 
 ALTER TABLE backtestthis.backtest_runs
-    DROP COLUMN IF EXISTS timeframe;
+    ADD COLUMN IF NOT EXISTS timeframe text;
 
 ALTER TABLE backtestthis.strategy_runtime
     DROP COLUMN IF EXISTS timeframe;
+
+ALTER TABLE backtestthis.symbols
+    ADD COLUMN IF NOT EXISTS tick_size double precision CHECK (tick_size > 0),
+    ADD COLUMN IF NOT EXISTS point_value double precision CHECK (point_value > 0),
+    ADD COLUMN IF NOT EXISTS lot_size double precision CHECK (lot_size > 0);
+
+ALTER TABLE backtestthis.backtest_reports
+    ADD COLUMN IF NOT EXISTS drawings jsonb NOT NULL DEFAULT '[]',
+    ADD COLUMN IF NOT EXISTS drawings_truncated boolean NOT NULL DEFAULT false;
 
 -- В журнале остаётся только единственная миграция 001_init.
 DELETE FROM backtestthis.schema_migrations

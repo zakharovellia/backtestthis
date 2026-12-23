@@ -256,6 +256,7 @@ export function BacktestMode({
     templateId: '',
     symbol: readStoredString('bt.symbol'),
     exchange: readStoredString('bt.exchange'),
+    timeframe: '',
     dateFrom: initialRange.from,
     dateTo: initialRange.to,
     capital: '1000000',
@@ -887,6 +888,7 @@ export function BacktestMode({
           versionHash: response.versionHash,
           symbol: instrument?.symbol ?? '',
           exchange: instrument?.exchange || null,
+          timeframe: payload.timeframe ?? null,
           dateFrom: payload.dateFrom,
           dateTo: payload.dateTo,
           status: 'pending',
@@ -941,6 +943,7 @@ export function BacktestMode({
     const payload: StartBacktestPayload = {
       versionHash: form.versionHash,
       instruments: instrumentPayload(launchInstruments),
+      timeframe: form.timeframe || undefined,
       dateFrom: form.dateFrom,
       dateTo: form.dateTo,
       initialCapital: Number(form.capital) || 0,
@@ -963,6 +966,7 @@ export function BacktestMode({
     const payload: StartBacktestPayload = {
       versionHash: run.versionHash,
       instruments: instrumentPayload(instruments),
+      timeframe: run.timeframe ?? undefined,
       dateFrom: run.dateFrom,
       dateTo: run.dateTo,
       initialCapital: run.initialCapital,

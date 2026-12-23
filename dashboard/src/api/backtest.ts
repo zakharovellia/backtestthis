@@ -48,12 +48,15 @@ export interface StartBacktestInstrument {
 export interface StartBacktestPayload {
   versionHash: string
   instruments: StartBacktestInstrument[]
+  timeframe?: string
   dateFrom: string
   dateTo: string
   initialCapital: number
   positionSizePct: number
   commissionPct: number
   slippagePct: number
+  warmupBars?: number
+  contextBars?: Record<string, number>
   strategyParams?: Record<string, unknown>
   indicatorParams?: Record<string, Record<string, unknown>>
 }
@@ -103,6 +106,11 @@ export async function startBacktest(payload: StartBacktestPayload): Promise<Star
     position_size_pct: payload.positionSizePct,
     commission_pct: payload.commissionPct,
     slippage_pct: payload.slippagePct,
+  }
+  if (payload.timeframe) body.timeframe = payload.timeframe
+  if (payload.warmupBars !== undefined) body.warmup_bars = payload.warmupBars
+  if (payload.contextBars && Object.keys(payload.contextBars).length) {
+    body.context_bars = payload.contextBars
   }
   if (payload.strategyParams) body.strategy_params = payload.strategyParams
   if (payload.indicatorParams) body.indicator_params = payload.indicatorParams

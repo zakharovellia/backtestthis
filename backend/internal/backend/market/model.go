@@ -10,12 +10,15 @@ import (
 
 // Symbol is a row of backtestthis.symbols.
 type Symbol struct {
-	ID       uuid.UUID
-	Exchange string
-	Symbol   string
-	Type     *string
-	Country  *string
-	IsActive bool
+	ID         uuid.UUID
+	Exchange   string
+	Symbol     string
+	Type       *string
+	Country    *string
+	TickSize   *float64
+	PointValue *float64
+	LotSize    *float64
+	IsActive   bool
 }
 
 // Bar is one OHLCV candle. The JSON field names match the streamer's

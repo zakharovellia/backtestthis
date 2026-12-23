@@ -36,6 +36,9 @@ type symbolView struct {
 	Symbol     string   `json:"symbol"`
 	Type       *string  `json:"type"`
 	Country    *string  `json:"country"`
+	TickSize   *float64 `json:"tick_size,omitempty"`
+	PointValue *float64 `json:"point_value,omitempty"`
+	LotSize    *float64 `json:"lot_size,omitempty"`
 	IsActive   bool     `json:"is_active"`
 	Turnover7d *float64 `json:"turnover_7d"`
 }
@@ -116,6 +119,9 @@ func (h *Handlers) Symbols(w http.ResponseWriter, r *http.Request) {
 			Symbol:     listing.Symbol.Symbol,
 			Type:       listing.Symbol.Type,
 			Country:    listing.Symbol.Country,
+			TickSize:   listing.Symbol.TickSize,
+			PointValue: listing.Symbol.PointValue,
+			LotSize:    listing.Symbol.LotSize,
 			IsActive:   listing.Symbol.IsActive,
 			Turnover7d: listing.Turnover,
 		})

@@ -70,14 +70,42 @@ type InstrumentInput struct {
 type StartInput struct {
 	VersionHash     string            `json:"version_hash"`
 	Instruments     []InstrumentInput `json:"instruments"`
+	Timeframe       string            `json:"timeframe" presence:"optional"`
 	DateFrom        string            `json:"date_from"`
 	DateTo          string            `json:"date_to"`
 	InitialCapital  float64           `json:"initial_capital"`
 	PositionSizePct float64           `json:"position_size_pct"`
 	CommissionPct   float64           `json:"commission_pct"`
 	SlippagePct     float64           `json:"slippage_pct"`
+	WarmupBars      *int              `json:"warmup_bars" presence:"optional"`
+	ContextBars     map[string]int    `json:"context_bars" presence:"optional"`
 	StrategyParams  map[string]any    `json:"strategy_params" presence:"optional"`
 	IndicatorParams map[string]any    `json:"indicator_params" presence:"optional"`
+}
+
+func normalizeTimeframe(raw string) (string, bool) {
+	switch strings.TrimSpace(raw) {
+	case "1min", "1m", "1M", "M1":
+		return "1min", true
+	case "3min", "3m", "M3":
+		return "3min", true
+	case "5min", "5m", "M5":
+		return "5min", true
+	case "15min", "15m", "M15":
+		return "15min", true
+	case "30min", "30m", "M30":
+		return "30min", true
+	case "1h", "60min", "H1":
+		return "1h", true
+	case "2h", "H2":
+		return "2h", true
+	case "4h", "H4":
+		return "4h", true
+	case "1D", "1d", "D", "D1":
+		return "1D", true
+	default:
+		return "", false
+	}
 }
 
 type startResponse struct {
@@ -97,6 +125,7 @@ type runSummary struct {
 	VersionHash  string         `json:"version_hash"`
 	Symbol       string         `json:"symbol"`
 	Exchange     *string        `json:"exchange"`
+	Timeframe    *string        `json:"timeframe,omitempty"`
 	DateFrom     web.Timestamp  `json:"date_from"`
 	DateTo       web.Timestamp  `json:"date_to"`
 	Status       string         `json:"status"`
@@ -122,7 +151,7 @@ type runDetail struct {
 
 const runSelect = `
 SELECT r.id, r.batch_id, r.batch_ordinal, r.strategy_id, r.strategy_name,
-       r.version_hash, s.symbol, s.exchange_code, r.date_from, r.date_to,
+       r.version_hash, s.symbol, s.exchange_code, r.timeframe, r.date_from, r.date_to,
        r.status, r.net_profit_pct, r.trade_count, r.created_at, r.started_at, r.finished_at
 FROM backtestthis.backtest_runs r
 JOIN backtestthis.symbols s ON s.id = r.symbol_id`
@@ -133,7 +162,7 @@ func scanSummary(row pgx.Row) (runSummary, error) {
 	var dateFrom, dateTo, createdAt time.Time
 	err := row.Scan(
 		&out.RunID, &out.BatchID, &out.BatchOrdinal, &out.StrategyID, &out.StrategyName,
-		&out.VersionHash, &out.Symbol, &out.Exchange, &dateFrom, &dateTo,
+		&out.VersionHash, &out.Symbol, &out.Exchange, &out.Timeframe, &dateFrom, &dateTo,
 		&out.Status, &out.NetProfitPct, &out.TradeCount, &createdAt, &started, &finished,
 	)
 	if err != nil {
@@ -208,6 +237,28 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 	if in.CommissionPct < 0 || in.SlippagePct < 0 {
 		return startResponse{}, &ValidationError{"Комиссия и проскальзывание не могут быть отрицательными"}
 	}
+	var tfPtr *string
+	if strings.TrimSpace(in.Timeframe) != "" {
+		norm, ok := normalizeTimeframe(in.Timeframe)
+		if !ok {
+			return startResponse{}, &ValidationError{"Неизвестный таймфрейм: " + in.Timeframe}
+		}
+		tfPtr = &norm
+	}
+	if in.WarmupBars != nil && (*in.WarmupBars < 0 || *in.WarmupBars > 50000) {
+		return startResponse{}, &ValidationError{"warmup_bars должен быть в диапазоне от 0 до 50000"}
+	}
+	normContextBars := map[string]int{}
+	for rawTF, bars := range in.ContextBars {
+		norm, ok := normalizeTimeframe(rawTF)
+		if !ok {
+			return startResponse{}, &ValidationError{"Неизвестный таймфрейм контекста: " + rawTF}
+		}
+		if bars < 0 || bars > 50000 {
+			return startResponse{}, &ValidationError{"Глубина контекста должна быть в диапазоне от 0 до 50000"}
+		}
+		normContextBars[norm] = bars
+	}
 	var strategyID *uuid.UUID
 	var strategyName string
 	err = s.pool.QueryRow(ctx, `
@@ -256,10 +307,17 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 	if snapshotIndicators == nil {
 		snapshotIndicators = map[string]any{}
 	}
-	paramsSnapshot, err := json.Marshal(map[string]any{
+	snapshotMap := map[string]any{
 		"strategy":   snapshotStrategy,
 		"indicators": snapshotIndicators,
-	})
+	}
+	if in.WarmupBars != nil {
+		snapshotMap["warmup_bars"] = *in.WarmupBars
+	}
+	if len(normContextBars) > 0 {
+		snapshotMap["context_bars"] = normContextBars
+	}
+	paramsSnapshot, err := json.Marshal(snapshotMap)
 	if err != nil {
 		return startResponse{}, err
 	}
@@ -275,12 +333,12 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 		err = tx.QueryRow(ctx, `
 			INSERT INTO backtestthis.backtest_runs
 				(batch_id, batch_ordinal, user_id, strategy_id, strategy_name, version_hash, symbol_id,
-				 date_from, date_to, initial_capital, position_size_pct, commission_pct,
+				 timeframe, date_from, date_to, initial_capital, position_size_pct, commission_pct,
 				 slippage_pct, params_snapshot, status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'pending')
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending')
 			RETURNING id`,
 			batchID, i, userID, strategyID, strategyName, in.VersionHash, item.symbolID,
-			dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, in.CommissionPct,
+			tfPtr, dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, in.CommissionPct,
 			in.SlippagePct, json.RawMessage(paramsSnapshot),
 		).Scan(&runID)
 		if err != nil {
@@ -402,7 +460,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 	var snapshot json.RawMessage
 	err = s.pool.QueryRow(ctx, `
 		SELECT r.id, r.batch_id, r.batch_ordinal, r.strategy_id, r.strategy_name,
-		       r.version_hash, s.symbol, s.exchange_code, r.date_from, r.date_to,
+		       r.version_hash, s.symbol, s.exchange_code, r.timeframe, r.date_from, r.date_to,
 		       r.status, r.net_profit_pct, r.trade_count, r.created_at, r.started_at, r.finished_at,
 		       r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
 		       r.params_snapshot, r.progress_completed, r.progress_total, r.stage, r.error
@@ -410,7 +468,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 		JOIN backtestthis.symbols s ON s.id = r.symbol_id
 		WHERE r.id = $1 AND r.user_id = $2`, runID, userID).Scan(
 		&out.RunID, &out.BatchID, &out.BatchOrdinal, &out.StrategyID, &out.StrategyName,
-		&out.VersionHash, &out.Symbol, &out.Exchange, &dateFrom, &dateTo,
+		&out.VersionHash, &out.Symbol, &out.Exchange, &out.Timeframe, &dateFrom, &dateTo,
 		&out.Status, &out.NetProfitPct, &out.TradeCount, &createdAt, &started, &finished,
 		&out.InitialCapital, &out.PositionSizePct, &out.CommissionPct, &out.SlippagePct,
 		&snapshot, &out.ProgressCompleted, &out.ProgressTotal, &out.Stage, &out.Error,
@@ -559,13 +617,14 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 	if err != nil {
 		return nil, err
 	}
-	var kpis, equity, monthly, histogram, markers, segments json.RawMessage
-	var markersTruncated, segmentsTruncated bool
+	var kpis, equity, monthly, histogram, markers, segments, drawings json.RawMessage
+	var markersTruncated, segmentsTruncated, drawingsTruncated bool
 	err = s.pool.QueryRow(ctx, `
 		SELECT kpis, equity, monthly_returns, pnl_histogram, markers, wave_segments,
-		       markers_truncated, wave_segments_truncated
+		       markers_truncated, wave_segments_truncated, drawings, drawings_truncated
 		FROM backtestthis.backtest_reports WHERE run_id = $1`, runID).Scan(
-		&kpis, &equity, &monthly, &histogram, &markers, &segments, &markersTruncated, &segmentsTruncated)
+		&kpis, &equity, &monthly, &histogram, &markers, &segments,
+		&markersTruncated, &segmentsTruncated, &drawings, &drawingsTruncated)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, &ValidationError{"Результат прогона ещё не готов"}
 	}
@@ -614,6 +673,8 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 		"trades":                  trades,
 		"wave_segments":           defaultJSON(segments, "[]"),
 		"wave_segments_truncated": segmentsTruncated,
+		"drawings":                defaultJSON(drawings, "[]"),
+		"drawings_truncated":      drawingsTruncated,
 		"markers":                 defaultJSON(markers, "[]"),
 		"markers_truncated":       markersTruncated,
 		"events_page": map[string]any{

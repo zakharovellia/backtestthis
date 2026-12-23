@@ -96,7 +96,7 @@ func NewPgStore(pool *pgxpool.Pool) *PgStore {
 	return &PgStore{pool: pool, chunk: oneMinuteChunk}
 }
 
-const symbolColumns = `id, exchange_code, symbol, type, country, is_active`
+const symbolColumns = `id, exchange_code, symbol, type, country, tick_size, point_value, lot_size, is_active`
 
 const barColumns = `datetime, open, high, low, close, volume`
 
@@ -148,7 +148,10 @@ func (s *PgStore) SymbolsByName(ctx context.Context, symbol string) ([]Symbol, e
 
 func scanSymbol(row pgx.Row) (Symbol, error) {
 	var symbol Symbol
-	err := row.Scan(&symbol.ID, &symbol.Exchange, &symbol.Symbol, &symbol.Type, &symbol.Country, &symbol.IsActive)
+	err := row.Scan(
+		&symbol.ID, &symbol.Exchange, &symbol.Symbol, &symbol.Type, &symbol.Country,
+		&symbol.TickSize, &symbol.PointValue, &symbol.LotSize, &symbol.IsActive,
+	)
 	return symbol, err
 }
 

@@ -15,6 +15,17 @@ import {
   type PeriodPreset,
 } from './backtestResult'
 
+export const BACKTEST_TIMEFRAMES = [
+  '',
+  '1min',
+  '5min',
+  '15min',
+  '30min',
+  '1h',
+  '4h',
+  '1D',
+] as const
+
 export interface LaunchForm {
   strategyId: string
   versionHash: string
@@ -22,6 +33,7 @@ export interface LaunchForm {
   templateId: string
   symbol: string
   exchange: string
+  timeframe: string
   dateFrom: string
   dateTo: string
   capital: string
@@ -516,6 +528,21 @@ export function LaunchPanel({
         </section>
 
         <section className="bt-rail-block">
+        <label className="bt-field">
+          <span className="bt-field-label">{t('bt.launch.timeframe' as TranslationKey)}</span>
+          <select
+            className="select"
+            value={form.timeframe}
+            disabled={running}
+            onChange={(event) => onFormChange({ timeframe: event.target.value })}
+          >
+            {BACKTEST_TIMEFRAMES.map((tf) => (
+              <option key={tf || 'auto'} value={tf}>
+                {tf || t('bt.launch.timeframeAuto' as TranslationKey)}
+              </option>
+            ))}
+          </select>
+        </label>
         <div className="bt-field">
           <span className="bt-field-label">{t('bt.period')}</span>
           <div className="segmented" role="group" aria-label={t('bt.period')}>

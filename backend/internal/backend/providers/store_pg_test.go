@@ -354,6 +354,40 @@ func TestSyncInstrumentsCounters(t *testing.T) {
 	if counts["finam"] != 3 {
 		t.Fatalf("counts = %v", counts)
 	}
+
+	// Spec fields are stored and nil incoming values preserve already stored specs.
+	fut := "FUTURES"
+	tick := 0.001
+	point := 8.49048
+	lot := 1.0
+	counters, err = store.SyncInstruments(ctx, "finam", []providers.FetchedInstrument{
+		{Symbol: "NGZ6", Exchange: "MOEX", Type: &fut, TickSize: &tick, PointValue: &point, LotSize: &lot},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters.Created != 1 {
+		t.Fatalf("expected NGZ6 created, got %+v", counters)
+	}
+	// Re-sync with nil specs must not wipe stored tick_size / point_value / lot_size.
+	counters, err = store.SyncInstruments(ctx, "finam", []providers.FetchedInstrument{
+		{Symbol: "NGZ6", Exchange: "MOEX", Type: &fut},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters.Updated != 0 {
+		t.Fatalf("nil specs should be no-op, got %+v", counters)
+	}
+	var gotTick, gotPoint, gotLot *float64
+	if err := pool.QueryRow(ctx,
+		`SELECT tick_size, point_value, lot_size FROM symbols WHERE exchange_code='MOEX' AND symbol='NGZ6'`,
+	).Scan(&gotTick, &gotPoint, &gotLot); err != nil {
+		t.Fatal(err)
+	}
+	if gotTick == nil || *gotTick != tick || gotPoint == nil || *gotPoint != point || gotLot == nil || *gotLot != lot {
+		t.Fatalf("stored specs = (%v, %v, %v), want (%v, %v, %v)", gotTick, gotPoint, gotLot, tick, point, lot)
+	}
 }
 
 func TestActiveEndpoint(t *testing.T) {

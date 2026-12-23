@@ -256,6 +256,9 @@ const MARKER_GROUPS: Record<BacktestMarkerKind, "entry" | "exit" | "stop"> = {
   entry_touch: "entry",
   exit_tp: "exit",
   exit_sl: "exit",
+  exit_signal: "exit",
+  exit_session_end: "exit",
+  exit_end_of_test: "exit",
   exit_timeout: "exit",
   move_sl_be: "stop",
   trail: "stop",
@@ -304,6 +307,27 @@ function markerStyle(
       };
     case "exit_sl":
       return { position: "aboveBar", shape: "square", color: red, text: "SL" };
+    case "exit_signal":
+      return {
+        position: "aboveBar",
+        shape: "circle",
+        color: blue,
+        text: "EX",
+      };
+    case "exit_session_end":
+      return {
+        position: "aboveBar",
+        shape: "square",
+        color: orange,
+        text: "EOD",
+      };
+    case "exit_end_of_test":
+      return {
+        position: "aboveBar",
+        shape: "square",
+        color: orange,
+        text: "END",
+      };
     case "exit_timeout":
       return {
         position: "aboveBar",

@@ -27,6 +27,7 @@ struct ClaimedRun {
     id: Uuid,
     version_hash: String,
     symbol_id: Uuid,
+    timeframe: Option<String>,
     date_from: DateTime<Utc>,
     date_to: DateTime<Utc>,
     initial_capital: f64,
@@ -242,19 +243,47 @@ pub(crate) fn strategy_params(snapshot: &Value) -> Map<String, Value> {
     object_field(snapshot, "strategy")
 }
 
-/// Dashboard indicator overrides keyed by indicator code. The dashboard edits
-/// params under the strategy's indicator alias, so aliases from the version
-/// manifest are rewritten to codes; keys that are already codes stay as they
-/// are, and an alias missing from the manifest keeps its own key.
+pub(crate) fn snapshot_warmup_bars(snapshot: &Value) -> Option<usize> {
+    snapshot
+        .get("warmup_bars")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+}
+
+pub(crate) fn snapshot_context_bars(snapshot: &Value) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    for (k, v) in object_field(snapshot, "context_bars") {
+        if let Some(n) = v.as_u64() {
+            if n > 0 {
+                out.insert(k, n as usize);
+            }
+        }
+    }
+    out
+}
+
+/// Dashboard indicator overrides.
+/// - When an indicator code appears only once in the version manifest, its alias
+///   is rewritten to its code so legacy strategies without `opts.alias` keep working.
+/// - When multiple instances share the same code (e.g. `fast_sma` and `slow_sma`),
+///   overrides stay keyed by `alias` so each instance receives its own parameters
+///   without overwriting siblings.
 pub(crate) fn indicator_params(
     snapshot: &Value,
     aliases: &HashMap<String, String>,
 ) -> Map<String, Value> {
     let raw = object_field(snapshot, "indicators");
+    let mut code_counts: HashMap<&str, usize> = HashMap::new();
+    for code in aliases.values() {
+        *code_counts.entry(code.as_str()).or_insert(0) += 1;
+    }
     let mut out = Map::new();
     for (key, value) in raw {
-        let code = aliases.get(&key).cloned().unwrap_or(key);
-        out.insert(code, value);
+        let target = match aliases.get(&key) {
+            Some(code) if code_counts.get(code.as_str()).copied().unwrap_or(0) == 1 => code.clone(),
+            _ => key,
+        };
+        out.insert(target, value);
     }
     out
 }
@@ -292,7 +321,7 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
                stage = 'running'
            FROM picked
            WHERE r.id = picked.id
-           RETURNING r.id, r.version_hash, r.symbol_id, r.date_from, r.date_to,
+           RETURNING r.id, r.version_hash, r.symbol_id, r.timeframe, r.date_from, r.date_to,
                      r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
                      r.params_snapshot"#,
     )
@@ -303,6 +332,7 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
         id: r.get("id"),
         version_hash: r.get("version_hash"),
         symbol_id: r.get("symbol_id"),
+        timeframe: r.get("timeframe"),
         date_from: r.get("date_from"),
         date_to: r.get("date_to"),
         initial_capital: r.get("initial_capital"),
@@ -375,14 +405,18 @@ async fn process_run(
         version_hash: run.version_hash.clone(),
         symbol: symbol.clone(),
         exchange: Some(exchange.clone()),
+        timeframe: run.timeframe.clone(),
         date_from: run.date_from,
         date_to: run.date_to,
         initial_capital: run.initial_capital,
         position_size_pct: run.position_size_pct,
         commission_pct: run.commission_pct,
         slippage_pct: run.slippage_pct,
+        warmup_bars: snapshot_warmup_bars(&run.params_snapshot),
+        context_bars: snapshot_context_bars(&run.params_snapshot),
         params: strategy_params(&run.params_snapshot),
         indicator_params: indicator_params(&run.params_snapshot, &alias_map(&manifest)),
+        instrument: crate::model::InstrumentSpec::default(),
     };
     let pool_b = pool.clone();
     let redis = redis_url.to_string();
@@ -454,13 +488,19 @@ async fn save_outcome(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"INSERT INTO backtestthis.backtest_reports
-               (run_id, kpis, equity, monthly_returns, pnl_histogram, markers, wave_segments)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+               (run_id, kpis, equity, monthly_returns, pnl_histogram, markers, markers_truncated,
+                wave_segments, wave_segments_truncated, drawings, drawings_truncated)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (run_id) DO UPDATE SET
                kpis = EXCLUDED.kpis, equity = EXCLUDED.equity,
                monthly_returns = EXCLUDED.monthly_returns,
-               pnl_histogram = EXCLUDED.pnl_histogram, markers = EXCLUDED.markers,
-               wave_segments = EXCLUDED.wave_segments"#,
+               pnl_histogram = EXCLUDED.pnl_histogram,
+               markers = EXCLUDED.markers,
+               markers_truncated = EXCLUDED.markers_truncated,
+               wave_segments = EXCLUDED.wave_segments,
+               wave_segments_truncated = EXCLUDED.wave_segments_truncated,
+               drawings = EXCLUDED.drawings,
+               drawings_truncated = EXCLUDED.drawings_truncated"#,
     )
     .bind(run_id)
     .bind(&outcome.kpis)
@@ -468,7 +508,11 @@ async fn save_outcome(
     .bind(&outcome.monthly_returns)
     .bind(&outcome.pnl_histogram)
     .bind(&outcome.markers)
+    .bind(outcome.markers_truncated)
     .bind(&outcome.wave_segments)
+    .bind(outcome.wave_segments_truncated)
+    .bind(&outcome.drawings)
+    .bind(outcome.drawings_truncated)
     .execute(&mut *tx)
     .await?;
 

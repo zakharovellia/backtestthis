@@ -1,11 +1,11 @@
 use crate::artifacts::ArtifactResolver;
 use crate::db::{
-    append_live_redis_bars, load_live_open, load_quotes, load_quotes_with_warmup,
-    warmup_calendar_lookback,
+    annotate_with_calendar, append_live_redis_bars, load_exchange_calendar, load_live_open,
+    load_quotes, load_quotes_with_warmup_days, warmup_calendar_lookback,
 };
-use crate::lua_engine::{defaults_from_schema, Program, RootSpec};
+use crate::lua_engine::{Program, RootSpec};
 use crate::model::{
-    aggregate_bars, annotate_bars, annotate_live_tail, bucket_ts, timeframe_step_secs, Bar,
+    aggregate_bars_with_calendar, bucket_ts, timeframe_step_secs, Bar, InstrumentSpec,
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use redis::AsyncCommands;
@@ -19,16 +19,35 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-/// Minimum pre-window / live-replay trading bars fed into stateful strategies
+/// Baseline pre-window / live-replay trading bars fed into stateful strategies
 /// (such as multi-swing wave patterns with 60-bar trend lookback + 4 swings +
-/// up to 150-bar wait) so strategy-internal state is warmed up before live
-/// evaluation or `date_from`.
+/// up to 150-bar wait). Automatically scaled up for intraday HTF strategies
+/// (or overridden via `M.meta.replay_bars`).
 pub const STATEFUL_REPLAY_BARS: usize = 350;
 
-/// Every strategy runs on one-minute bars; higher-timeframe indicators
-/// aggregate from them via `ctx.indicator(..., { timeframe = ... })`.
+/// Default base timeframe used when neither the request nor `M.meta.timeframe`
+/// specifies one.
 pub const STRATEGY_BASE_TIMEFRAME: &str = "1min";
-pub const STRATEGY_BASE_STEP_SECS: i64 = 60;
+
+pub const DEFAULT_PER_BAR_TIMEOUT_MS: u64 = 50;
+pub const DEFAULT_BACKTEST_BASE_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_BACKTEST_MS_PER_1K_BARS: u64 = 600;
+pub const DEFAULT_BACKTEST_MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Scales the total Luau wall-clock execution budget with the number of loaded
+/// bars so multi-year M1 backtests do not hit a fixed 60s cutoff while per-bar
+/// soft limits still catch infinite loops.
+pub fn compute_backtest_budget_ms(
+    bar_count: usize,
+    base_ms: u64,
+    ms_per_1k_bars: u64,
+    max_ms: u64,
+) -> u64 {
+    let chunks = ((bar_count as u64).saturating_add(999)) / 1_000;
+    base_ms
+        .saturating_add(chunks.saturating_mul(ms_per_1k_bars))
+        .min(max_ms.max(base_ms))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BacktestRequest {
@@ -36,6 +55,10 @@ pub struct BacktestRequest {
     pub symbol: String,
     #[serde(default)]
     pub exchange: Option<String>,
+    /// Explicit working timeframe (e.g. `"1min"`, `"5min"`, `"1h"`, `"1D"`).
+    /// When absent, the strategy's `M.meta.timeframe` / `M.meta.timeframes` or `"1min"` is used.
+    #[serde(default)]
+    pub timeframe: Option<String>,
     pub date_from: DateTime<Utc>,
     pub date_to: DateTime<Utc>,
     pub initial_capital: f64,
@@ -44,11 +67,20 @@ pub struct BacktestRequest {
     pub commission_pct: f64,
     #[serde(default)]
     pub slippage_pct: f64,
+    /// Optional explicit warmup override in base-timeframe bars.
+    #[serde(default)]
+    pub warmup_bars: Option<usize>,
+    /// Optional per-timeframe context depth overrides in bars (e.g. `{"1D": 200, "1h": 210}`).
+    #[serde(default)]
+    pub context_bars: HashMap<String, usize>,
     #[serde(default)]
     pub params: Map<String, Value>,
     /// Dashboard overrides for the strategy's indicators, keyed by indicator code.
     #[serde(default)]
     pub indicator_params: Map<String, Value>,
+    /// Contract / lot / tick specification loaded from `symbols` (or provided in tests).
+    #[serde(default)]
+    pub instrument: InstrumentSpec,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,14 +124,17 @@ pub struct BacktestOutcome {
     pub monthly_returns: Value,
     pub pnl_histogram: Value,
     pub markers: Value,
+    pub markers_truncated: bool,
     pub wave_segments: Value,
+    pub wave_segments_truncated: bool,
+    pub drawings: Value,
+    pub drawings_truncated: bool,
     pub trades: Vec<TradeRow>,
     pub events: Vec<EventRow>,
     pub trade_count: usize,
     pub net_profit_pct: f64,
     pub max_drawdown_pct: f64,
     pub sharpe: f64,
-    pub warmup_bars: usize,
     pub resolved_deps: Value,
 }
 
@@ -138,6 +173,7 @@ fn side_sign(side: &str) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_exit(
     pos: &mut OpenPosition,
     price: f64,
@@ -145,6 +181,7 @@ fn apply_exit(
     reason: &str,
     commission_pct: f64,
     slippage_pct: f64,
+    price_unit_value: f64,
     cash: &mut f64,
     trades: &mut Vec<TradeRow>,
     events: &mut Vec<EventRow>,
@@ -155,12 +192,11 @@ fn apply_exit(
     } else {
         price * (1.0 + slip)
     };
-    let gross = (exit_price - pos.entry_price) * pos.qty * side_sign(&pos.side);
-    let exit_notional = exit_price * pos.qty;
+    let gross = (exit_price - pos.entry_price) * pos.qty * price_unit_value * side_sign(&pos.side);
+    let exit_notional = exit_price * pos.qty * price_unit_value;
     let fee = exit_notional * commission_pct / 100.0;
     *cash += gross - fee;
-    let pnl_abs = (exit_price - pos.entry_price) * pos.qty * side_sign(&pos.side)
-        - (pos.entry_notional + exit_notional) * commission_pct / 100.0;
+    let pnl_abs = gross - (pos.entry_notional + exit_notional) * commission_pct / 100.0;
     let pnl_pct = if pos.entry_notional > 0.0 {
         pnl_abs / pos.entry_notional * 100.0
     } else {
@@ -182,12 +218,7 @@ fn apply_exit(
         mae_pct: Some(pos.mae_pct),
         mfe_pct: Some(pos.mfe_pct),
     });
-    let kind = match reason {
-        "STOP_LOSS" => "exit_sl",
-        "TAKE_PROFIT" => "exit_tp",
-        "SESSION_END" => "exit_timeout",
-        _ => "exit_timeout",
-    };
+    let kind = classify_exit_kind(reason);
     if events.len() < 20_000 {
         events.push(EventRow {
             ordinal: events.len() as i32 + 1,
@@ -206,6 +237,19 @@ fn apply_exit(
     }
 }
 
+fn classify_exit_kind(reason: &str) -> &'static str {
+    let upper = reason.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "STOP_LOSS" | "SL" => "exit_sl",
+        "TAKE_PROFIT" | "TP" => "exit_tp",
+        "SESSION_END" | "EOD" | "CLEARING" | "WINDOW_END" => "exit_session_end",
+        "END_OF_TEST" => "exit_end_of_test",
+        "TIMEOUT" | "TIME_EXIT" | "MAX_BARS" => "exit_timeout",
+        _ => "exit_signal",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_position(
     side: &str,
     price: f64,
@@ -217,19 +261,31 @@ fn open_position(
     position_size_pct: f64,
     commission_pct: f64,
     slippage_pct: f64,
+    instrument: &InstrumentSpec,
     cash: &mut f64,
     ordinal: i32,
     events: &mut Vec<EventRow>,
     kind: &str,
-) -> OpenPosition {
+) -> Option<OpenPosition> {
     let slip = slippage_pct / 100.0;
     let fill = if side == "long" {
         price * (1.0 + slip)
     } else {
         price * (1.0 - slip)
     };
-    let notional = (equity * position_size_pct / 100.0).max(0.0);
-    let qty = if fill > 0.0 { notional / fill } else { 0.0 };
+    let mult = instrument.price_unit_value();
+    let unit_notional = fill * mult;
+    let target_notional = (equity * position_size_pct / 100.0).max(0.0);
+    let raw_qty = if unit_notional > 0.0 {
+        target_notional / unit_notional
+    } else {
+        0.0
+    };
+    let qty = instrument.round_qty(raw_qty);
+    if qty <= 0.0 {
+        return None;
+    }
+    let notional = fill * qty * mult;
     let fee = notional * commission_pct / 100.0;
     *cash -= fee;
     if events.len() < 20_000 {
@@ -248,7 +304,7 @@ fn open_position(
             payload: Value::Object(Map::new()),
         });
     }
-    OpenPosition {
+    Some(OpenPosition {
         ordinal,
         side: side.to_string(),
         qty,
@@ -262,14 +318,24 @@ fn open_position(
         mae_pct: 0.0,
         mfe_pct: 0.0,
         entry_ts: time.timestamp(),
-    }
+    })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryBarMode {
+    ExistingBar,
+    FilledAtOpen,
+    FilledIntrabar,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_stops(
     pos: &mut OpenPosition,
     bar: &Bar,
+    entry_mode: EntryBarMode,
     commission_pct: f64,
     slippage_pct: f64,
+    price_unit_value: f64,
     cash: &mut f64,
     trades: &mut Vec<TradeRow>,
     events: &mut Vec<EventRow>,
@@ -277,6 +343,58 @@ fn check_stops(
     if pos.qty <= 0.0 {
         return false;
     }
+
+    // When a stop/limit entry triggers intrabar (not at bar.open), the bar's
+    // high/low sequence is unknown, so we must not stop out on a wick that may
+    // have occurred *before* the entry filled. `bar.close` is guaranteed to
+    // happen after the fill, so we evaluate MFE/MAE and stops conservatively
+    // against `bar.close` on the entry bar and full `[low, high]` thereafter.
+    if entry_mode == EntryBarMode::FilledIntrabar {
+        let close_move = if pos.side == "long" {
+            (bar.close - pos.entry_price) / pos.entry_price * 100.0
+        } else {
+            (pos.entry_price - bar.close) / pos.entry_price * 100.0
+        };
+        pos.mfe_pct = pos.mfe_pct.max(close_move);
+        pos.mae_pct = pos.mae_pct.min(close_move);
+
+        let sl_hit = pos.stop_loss.is_some_and(|sl| {
+            if pos.side == "long" {
+                bar.close <= sl
+            } else {
+                bar.close >= sl
+            }
+        });
+        let tp_hit = pos.take_profit.is_some_and(|tp| {
+            if pos.side == "long" {
+                bar.close >= tp
+            } else {
+                bar.close <= tp
+            }
+        });
+        if !sl_hit && !tp_hit {
+            return false;
+        }
+        let (exit_price, reason) = if sl_hit {
+            (pos.stop_loss.unwrap(), "STOP_LOSS")
+        } else {
+            (pos.take_profit.unwrap(), "TAKE_PROFIT")
+        };
+        apply_exit(
+            pos,
+            exit_price,
+            bar.datetime,
+            reason,
+            commission_pct,
+            slippage_pct,
+            price_unit_value,
+            cash,
+            trades,
+            events,
+        );
+        return true;
+    }
+
     let (high_move, low_move) = if pos.side == "long" {
         (
             (bar.high - pos.entry_price) / pos.entry_price * 100.0,
@@ -327,10 +445,24 @@ fn check_stops(
             }
             None => false,
         };
-        if gap_tp {
-            exit_price = pos.take_profit.unwrap();
+        let gap_sl = match pos.stop_loss {
+            Some(sl) => {
+                if pos.side == "long" {
+                    bar.open <= sl
+                } else {
+                    bar.open >= sl
+                }
+            }
+            None => false,
+        };
+        if gap_sl {
+            exit_price = bar.open;
+            reason = "STOP_LOSS";
+        } else if gap_tp {
+            exit_price = bar.open;
             reason = "TAKE_PROFIT";
         } else {
+            // Conservative SL-first when both levels lie inside the bar range.
             exit_price = pos.stop_loss.unwrap();
             reason = "STOP_LOSS";
         }
@@ -360,6 +492,7 @@ fn check_stops(
         reason,
         commission_pct,
         slippage_pct,
+        price_unit_value,
         cash,
         trades,
         events,
@@ -418,18 +551,123 @@ fn check_cancel(handle: &Handle, redis_url: &str, run_id: Option<Uuid>) -> bool 
     })
 }
 
-fn try_fill_entry(action: &Value, bar: &Bar) -> Option<(f64, &'static str)> {
-    let side = sval(action, "side", "long");
-    let order_type = sval(action, "order_type", "market");
-    let trigger = fnum(action, "price");
-    match order_type.as_str() {
-        "market" => Some((trigger.unwrap_or(bar.open), "entry_market")),
+#[derive(Clone, Debug)]
+struct WorkingOrder {
+    id: String,
+    named: bool,
+    order_type: String,
+    side: String,
+    price: f64,
+    stop_loss: Option<f64>,
+    take_profit: Option<f64>,
+    reason: String,
+    oco_group: Option<String>,
+    tif: String,
+    ttl_remaining: Option<usize>,
+    placed_date: String,
+}
+
+impl WorkingOrder {
+    fn from_action(action: &Value, next_seq: &mut u64, bar: &Bar) -> Option<Self> {
+        let order_type = sval(action, "order_type", "market");
+        if order_type != "stop" && order_type != "limit" {
+            return None;
+        }
+        let price = fnum(action, "price")?;
+        if !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        let raw_id = action
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let oco_group = action
+            .get("oco_group")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let named = raw_id.is_some() || oco_group.is_some();
+        let id = match raw_id {
+            Some(s) => s.to_string(),
+            None => {
+                *next_seq += 1;
+                format!("ord_{}", *next_seq)
+            }
+        };
+        let raw_tif = action
+            .get("tif")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "GTC".to_string());
+        let tif = match raw_tif.as_str() {
+            "DAY" => "DAY".to_string(),
+            "BAR" => "BAR".to_string(),
+            _ => "GTC".to_string(),
+        };
+        let explicit_ttl = action
+            .get("ttl")
+            .or_else(|| action.get("bars_ttl"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+            .filter(|&n| n > 0)
+            .map(|n| n as usize);
+        let ttl_remaining = if tif == "BAR" {
+            Some(explicit_ttl.map(|n| n.min(1)).unwrap_or(1))
+        } else {
+            explicit_ttl
+        };
+        Some(Self {
+            id,
+            named,
+            order_type,
+            side: sval(action, "side", "long"),
+            price,
+            stop_loss: fnum(action, "stop_loss"),
+            take_profit: fnum(action, "take_profit"),
+            reason: sval(action, "reason", "ENTRY"),
+            oco_group,
+            tif,
+            ttl_remaining,
+            placed_date: bar.trading_date.clone(),
+        })
+    }
+
+    fn to_lua_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "order_type": self.order_type,
+            "side": self.side,
+            "price": self.price,
+            "stop_loss": self.stop_loss,
+            "take_profit": self.take_profit,
+            "reason": self.reason,
+            "oco_group": self.oco_group,
+            "tif": self.tif,
+            "ttl_remaining": self.ttl_remaining,
+        })
+    }
+
+    fn try_fill(&self, bar: &Bar) -> Option<(f64, &'static str, bool)> {
+        fill_order(&self.order_type, &self.side, Some(self.price), bar)
+    }
+}
+
+fn fill_order(
+    order_type: &str,
+    side: &str,
+    trigger: Option<f64>,
+    bar: &Bar,
+) -> Option<(f64, &'static str, bool)> {
+    match order_type {
+        // Market entries always execute at next bar.open (ignoring fabricated prices).
+        "market" => Some((bar.open, "entry_market", true)),
         "stop" => {
             let t = trigger?;
             if side == "long" && bar.high >= t {
-                Some((bar.open.max(t), "entry_break"))
+                Some((bar.open.max(t), "entry_break", bar.open >= t))
             } else if side == "short" && bar.low <= t {
-                Some((bar.open.min(t), "entry_break"))
+                Some((bar.open.min(t), "entry_break", bar.open <= t))
             } else {
                 None
             }
@@ -437,9 +675,9 @@ fn try_fill_entry(action: &Value, bar: &Bar) -> Option<(f64, &'static str)> {
         "limit" => {
             let t = trigger?;
             if side == "long" && bar.low <= t {
-                Some((bar.open.min(t), "entry_touch"))
+                Some((bar.open.min(t), "entry_touch", bar.open <= t))
             } else if side == "short" && bar.high >= t {
-                Some((bar.open.max(t), "entry_touch"))
+                Some((bar.open.max(t), "entry_touch", bar.open >= t))
             } else {
                 None
             }
@@ -448,15 +686,85 @@ fn try_fill_entry(action: &Value, bar: &Bar) -> Option<(f64, &'static str)> {
     }
 }
 
+fn record_order_event(
+    events: &mut Vec<EventRow>,
+    time: DateTime<Utc>,
+    kind: &str,
+    ord: &WorkingOrder,
+    message: String,
+    payload: Value,
+) {
+    push_event(
+        events,
+        time,
+        kind,
+        false,
+        &ord.side,
+        None,
+        Some(ord.price),
+        ord.stop_loss,
+        ord.take_profit,
+        None,
+        message,
+        payload,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_event(
+    events: &mut Vec<EventRow>,
+    time: DateTime<Utc>,
+    kind: &str,
+    is_marker: bool,
+    side: &str,
+    trade_ordinal: Option<i32>,
+    price: Option<f64>,
+    stop_loss: Option<f64>,
+    take_profit: Option<f64>,
+    qty: Option<f64>,
+    message: String,
+    payload: Value,
+) {
+    if events.len() < 20_000 {
+        events.push(EventRow {
+            ordinal: events.len() as i32 + 1,
+            time,
+            kind: kind.to_string(),
+            is_marker,
+            side: side.to_string(),
+            trade_ordinal,
+            price,
+            stop_loss,
+            take_profit,
+            qty,
+            message,
+            payload,
+        });
+    }
+}
+
+fn try_fill_entry(action: &Value, bar: &Bar) -> Option<(f64, &'static str, bool)> {
+    fill_order(
+        &sval(action, "order_type", "market"),
+        &sval(action, "side", "long"),
+        fnum(action, "price"),
+        bar,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_on_bar_actions(
     out: Vec<Value>,
     immediate_actions: &mut Vec<Value>,
-    working_orders: &mut Vec<Value>,
-    bar_ts: i64,
+    working_orders: &mut Vec<WorkingOrder>,
+    order_seq: &mut u64,
+    bar: &Bar,
+    events: &mut Vec<EventRow>,
     tracker: &mut SegmentTracker,
+    drawings: &mut DrawingCollector,
 ) {
-    let mut next_working: Vec<Value> = Vec::new();
-    let mut replace_working = false;
+    let bar_ts = bar.ts();
+    let mut cleared_unnamed_this_bar = false;
     for action in out {
         let kind = sval(&action, "action", "");
         match kind.as_str() {
@@ -465,18 +773,73 @@ fn route_on_bar_actions(
                     tracker.observe(bar_ts, seg);
                 }
             }
+            "draw" => {
+                if let Some(prim) = action.get("primitive") {
+                    drawings.observe_primitive(bar_ts, prim);
+                }
+            }
             "cancel_orders" => {
-                replace_working = true;
-                next_working.clear();
+                let target_id = action
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_oco = action
+                    .get("oco_group")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut removed = Vec::new();
+                working_orders.retain(|ord| {
+                    let drop = match (target_id, target_oco) {
+                        (Some(id), _) => ord.id == id,
+                        (None, Some(grp)) => ord.oco_group.as_deref() == Some(grp),
+                        (None, None) => true,
+                    };
+                    if drop {
+                        removed.push(ord.clone());
+                    }
+                    !drop
+                });
+                for ord in removed {
+                    record_order_event(
+                        events,
+                        bar.datetime,
+                        "order_cancelled",
+                        &ord,
+                        format!("cancel {}", ord.id),
+                        serde_json::json!({"order_id": ord.id, "oco_group": ord.oco_group}),
+                    );
+                }
             }
             "enter" => {
                 let order_type = sval(&action, "order_type", "market");
                 if order_type == "stop" || order_type == "limit" {
-                    replace_working = true;
-                    next_working.push(action);
+                    if let Some(ord) = WorkingOrder::from_action(&action, order_seq, bar) {
+                        if ord.named {
+                            working_orders.retain(|existing| existing.id != ord.id);
+                        } else if !cleared_unnamed_this_bar {
+                            working_orders.retain(|existing| existing.named);
+                            cleared_unnamed_this_bar = true;
+                        }
+                        record_order_event(
+                            events,
+                            bar.datetime,
+                            "order_placed",
+                            &ord,
+                            format!("{} {} @ {}", ord.order_type, ord.id, ord.price),
+                            serde_json::json!({
+                                "order_id": ord.id,
+                                "order_type": ord.order_type,
+                                "oco_group": ord.oco_group,
+                                "tif": ord.tif,
+                                "ttl": ord.ttl_remaining,
+                            }),
+                        );
+                        working_orders.push(ord);
+                    }
                 } else {
-                    replace_working = true;
-                    next_working.clear();
+                    working_orders.clear();
                     immediate_actions.push(action);
                 }
             }
@@ -485,9 +848,107 @@ fn route_on_bar_actions(
             }
         }
     }
-    if replace_working {
-        *working_orders = next_working;
+}
+
+pub struct RawEquityPoint {
+    pub datetime: DateTime<Utc>,
+    pub equity: f64,
+    pub buy_hold_equity: f64,
+    pub drawdown_pct: f64,
+}
+
+/// Min-max bucket downsampling preserves the first and last points plus the
+/// minimum and maximum equity point inside each bucket so peaks and drawdown
+/// troughs are never dropped from long M1 curves.
+pub fn downsample_equity_minmax(raw: &[RawEquityPoint], max_points: usize) -> Vec<Value> {
+    let to_json = |p: &RawEquityPoint| {
+        serde_json::json!({
+            "datetime": p.datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "equity": p.equity,
+            "buy_hold_equity": p.buy_hold_equity,
+            "drawdown_pct": if p.drawdown_pct > 0.0 { Some(-p.drawdown_pct) } else { Some(0.0) },
+        })
+    };
+    if raw.len() <= max_points || max_points < 4 {
+        return raw.iter().map(to_json).collect();
     }
+    let interior = &raw[1..raw.len() - 1];
+    let buckets = ((max_points - 2) / 2).max(1);
+    let mut out = Vec::with_capacity(max_points);
+    out.push(to_json(&raw[0]));
+    for b in 0..buckets {
+        let start = b * interior.len() / buckets;
+        let end = ((b + 1) * interior.len() / buckets).min(interior.len());
+        if start >= end {
+            continue;
+        }
+        let mut min_i = start;
+        let mut max_i = start;
+        for i in (start + 1)..end {
+            if interior[i].equity < interior[min_i].equity {
+                min_i = i;
+            }
+            if interior[i].equity > interior[max_i].equity {
+                max_i = i;
+            }
+        }
+        if min_i == max_i {
+            out.push(to_json(&interior[min_i]));
+        } else if min_i < max_i {
+            out.push(to_json(&interior[min_i]));
+            out.push(to_json(&interior[max_i]));
+        } else {
+            out.push(to_json(&interior[max_i]));
+            out.push(to_json(&interior[min_i]));
+        }
+    }
+    out.push(to_json(&raw[raw.len() - 1]));
+    out
+}
+
+/// Computes annualized Sharpe and Sortino ratios from daily (trading-date)
+/// equity snapshots, using 252 trading days for scheduled markets and 365 for
+/// 24/7 markets.
+fn compute_daily_sharpe_sortino(
+    daily_equity: &std::collections::BTreeMap<String, f64>,
+    initial_capital: f64,
+    annual_days: f64,
+) -> (f64, f64) {
+    if daily_equity.len() < 2 || initial_capital <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut returns = Vec::with_capacity(daily_equity.len());
+    let mut prev = initial_capital;
+    for &eq in daily_equity.values() {
+        if prev > 0.0 {
+            returns.push(eq / prev - 1.0);
+        }
+        prev = eq;
+    }
+    let n = returns.len();
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let mean = returns.iter().sum::<f64>() / n as f64;
+    let var = returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1) as f64;
+    let std = var.max(0.0).sqrt();
+    let down_std = (returns
+        .iter()
+        .map(|r| {
+            let d = r.min(0.0);
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64)
+        .sqrt();
+    let scale = annual_days.sqrt();
+    let sharpe = if std > 1e-12 { mean / std * scale } else { 0.0 };
+    let sortino = if down_std > 1e-12 {
+        mean / down_std * scale
+    } else {
+        0.0
+    };
+    (sharpe, sortino)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,28 +959,34 @@ pub fn run_backtest_bars(
     step: i64,
     mut on_progress: impl FnMut(usize, usize, &str) -> Result<(), String>,
 ) -> Result<BacktestOutcome, String> {
+    let _ = step;
     if bars.is_empty() {
         return Err(format!("нет котировок {}", req.symbol));
     }
     let warmup = program.warmup_bars;
+    if program.instrument.is_empty() && !req.instrument.is_empty() {
+        program.instrument = req.instrument.clone();
+    }
+    let price_unit_value = req.instrument.price_unit_value();
     program.prepare_htf(bars);
 
     let total_bars = bars.len().max(1);
-    let sample_stride = (total_bars / 1500).max(1);
     on_progress(0, total_bars, "running")?;
 
     let mut cash = req.initial_capital;
     let mut position: Option<OpenPosition> = None;
     let mut immediate_actions: Vec<Value> = Vec::new();
-    let mut working_orders: Vec<Value> = Vec::new();
+    let mut working_orders: Vec<WorkingOrder> = Vec::new();
+    let mut order_seq = 0u64;
     let mut trades: Vec<TradeRow> = Vec::new();
     let mut events: Vec<EventRow> = Vec::new();
     let mut node_trackers: Vec<SegmentTracker> = (0..program.node_count())
         .map(|_| SegmentTracker::new())
         .collect();
     let mut strategy_tracker = SegmentTracker::new();
+    let mut drawings_collector = DrawingCollector::new();
     let mut trade_ordinal = 0i32;
-    let mut equity_points: Vec<Value> = Vec::new();
+    let mut raw_equity: Vec<RawEquityPoint> = Vec::new();
     let mut peak_equity = req.initial_capital;
     let mut max_dd_pct = 0.0f64;
     let mut max_dd_money = 0.0f64;
@@ -532,21 +999,49 @@ pub fn run_backtest_bars(
         .unwrap_or(1.0);
     let mut first_equity_ts: Option<DateTime<Utc>> = None;
     let mut last_equity_ts: Option<DateTime<Utc>> = None;
-    let mut prev_equity = req.initial_capital;
-    let mut ret_sum = 0.0;
-    let mut ret_sq_sum = 0.0;
-    let mut downside_sq_sum = 0.0;
-    let mut ret_count = 0usize;
+    let mut last_in_window_bar: Option<&Bar> = None;
+    let mut daily_equity: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
     let mut monthly: std::collections::BTreeMap<String, (f64, f64)> =
         std::collections::BTreeMap::new();
     let mut exposure_bars = 0usize;
     let mut traded_bars = 0usize;
 
     for (idx, bar) in bars.iter().enumerate() {
+        if bar.datetime > req.date_to {
+            // Strict window invariant: never open/close trades or record equity past date_to.
+            break;
+        }
         if idx % 500 == 0 {
             on_progress(idx, total_bars, "running")?;
         }
         let in_window = bar.datetime >= req.date_from && bar.datetime <= req.date_to;
+        let mut entry_mode = EntryBarMode::ExistingBar;
+
+        // 0. Expire DAY orders whose trading date has already rolled over.
+        if in_window && !working_orders.is_empty() {
+            let mut expired = Vec::new();
+            working_orders.retain(|ord| {
+                let roll = ord.tif == "DAY"
+                    && !ord.placed_date.is_empty()
+                    && !bar.trading_date.is_empty()
+                    && ord.placed_date != bar.trading_date;
+                if roll {
+                    expired.push(ord.clone());
+                }
+                !roll
+            });
+            for ord in expired {
+                record_order_event(
+                    &mut events,
+                    bar.datetime,
+                    "order_expired",
+                    &ord,
+                    format!("DAY expired {}", ord.id),
+                    serde_json::json!({"order_id": ord.id, "tif": ord.tif}),
+                );
+            }
+        }
 
         // 1. Execute pending immediate actions and check working stop/limit orders.
         let actions = std::mem::take(&mut immediate_actions);
@@ -554,31 +1049,86 @@ pub fn run_backtest_bars(
             let kind = sval(&action, "action", "");
             match kind.as_str() {
                 "cancel_orders" => {
-                    working_orders.clear();
+                    for ord in std::mem::take(&mut working_orders) {
+                        record_order_event(
+                            &mut events,
+                            bar.datetime,
+                            "order_cancelled",
+                            &ord,
+                            format!("cancel {}", ord.id),
+                            serde_json::json!({"order_id": ord.id, "oco_group": ord.oco_group}),
+                        );
+                    }
                 }
                 "move_sl_be" => {
                     if let Some(pos) = position.as_mut() {
                         let buffer = fnum(&action, "buffer_pct").unwrap_or(0.0) / 100.0;
-                        pos.stop_loss = Some(if pos.side == "long" {
+                        let new_sl = if pos.side == "long" {
                             pos.entry_price * (1.0 + buffer)
                         } else {
                             pos.entry_price * (1.0 - buffer)
-                        });
+                        };
+                        let changed = pos.stop_loss.is_none_or(|old| (old - new_sl).abs() > 1e-12);
+                        pos.stop_loss = Some(new_sl);
+                        if changed {
+                            push_event(
+                                &mut events,
+                                bar.datetime,
+                                "move_sl_be",
+                                true,
+                                &pos.side,
+                                Some(pos.ordinal),
+                                Some(bar.open),
+                                pos.stop_loss,
+                                pos.take_profit,
+                                Some(pos.qty),
+                                sval(&action, "reason", "MOVE_SL_BE"),
+                                serde_json::json!({"buffer_pct": buffer * 100.0}),
+                            );
+                        }
                     }
                 }
                 "modify_sl_tp" => {
                     if let Some(pos) = position.as_mut() {
+                        let mut changed = false;
                         if let Some(sl) = fnum(&action, "stop_loss") {
-                            pos.stop_loss = Some(sl);
+                            if pos.stop_loss.is_none_or(|old| (old - sl).abs() > 1e-12) {
+                                pos.stop_loss = Some(sl);
+                                changed = true;
+                            }
                         }
                         if let Some(tp) = fnum(&action, "take_profit") {
-                            pos.take_profit = Some(tp);
+                            if pos.take_profit.is_none_or(|old| (old - tp).abs() > 1e-12) {
+                                pos.take_profit = Some(tp);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            push_event(
+                                &mut events,
+                                bar.datetime,
+                                "trail",
+                                true,
+                                &pos.side,
+                                Some(pos.ordinal),
+                                Some(bar.open),
+                                pos.stop_loss,
+                                pos.take_profit,
+                                Some(pos.qty),
+                                sval(&action, "reason", "TRAIL"),
+                                Value::Object(Map::new()),
+                            );
                         }
                     }
                 }
                 "exit" => {
                     if let Some(mut pos) = position.take() {
-                        let price = fnum(&action, "price").unwrap_or(bar.open);
+                        let raw_price = fnum(&action, "price").unwrap_or(bar.open);
+                        let price = if raw_price.is_finite() {
+                            raw_price.clamp(bar.low.min(bar.high), bar.high.max(bar.low))
+                        } else {
+                            bar.open
+                        };
                         let reason = sval(&action, "reason", "EXIT");
                         apply_exit(
                             &mut pos,
@@ -587,6 +1137,7 @@ pub fn run_backtest_bars(
                             &reason,
                             req.commission_pct,
                             req.slippage_pct,
+                            price_unit_value,
                             &mut cash,
                             &mut trades,
                             &mut events,
@@ -594,12 +1145,11 @@ pub fn run_backtest_bars(
                     }
                 }
                 "enter" => {
-                    if position.is_none() {
-                        if let Some((price, fill_kind)) = try_fill_entry(&action, bar) {
+                    if position.is_none() && in_window {
+                        if let Some((price, fill_kind, at_open)) = try_fill_entry(&action, bar) {
                             let side = sval(&action, "side", "long");
-                            trade_ordinal += 1;
-                            let equity_now = equity_at(&position, bar.close, cash);
-                            let pos = open_position(
+                            let equity_now = equity_at(&position, bar.open, cash, price_unit_value);
+                            if let Some(pos) = open_position(
                                 &side,
                                 price,
                                 bar.datetime,
@@ -610,16 +1160,20 @@ pub fn run_backtest_bars(
                                 req.position_size_pct,
                                 req.commission_pct,
                                 req.slippage_pct,
+                                &req.instrument,
                                 &mut cash,
-                                trade_ordinal,
+                                trade_ordinal + 1,
                                 &mut events,
                                 fill_kind,
-                            );
-                            if pos.qty > 0.0 {
+                            ) {
+                                trade_ordinal += 1;
                                 position = Some(pos);
+                                entry_mode = if at_open {
+                                    EntryBarMode::FilledAtOpen
+                                } else {
+                                    EntryBarMode::FilledIntrabar
+                                };
                                 working_orders.clear();
-                            } else {
-                                trade_ordinal -= 1;
                             }
                         }
                     }
@@ -628,40 +1182,96 @@ pub fn run_backtest_bars(
             }
         }
 
-        if position.is_none() && !working_orders.is_empty() {
-            let mut filled = false;
-            for order in &working_orders {
-                if let Some((price, fill_kind)) = try_fill_entry(order, bar) {
-                    let side = sval(order, "side", "long");
-                    trade_ordinal += 1;
-                    let equity_now = equity_at(&position, bar.close, cash);
-                    let pos = open_position(
-                        &side,
+        if position.is_none() && in_window && !working_orders.is_empty() {
+            let mut filled_idx: Option<usize> = None;
+            let mut filled_oco: Option<String> = None;
+            for (oi, order) in working_orders.iter().enumerate() {
+                if let Some((price, fill_kind, at_open)) = order.try_fill(bar) {
+                    let equity_now = equity_at(&position, bar.open, cash, price_unit_value);
+                    if let Some(pos) = open_position(
+                        &order.side,
                         price,
                         bar.datetime,
-                        &sval(order, "reason", "ENTRY"),
-                        fnum(order, "stop_loss"),
-                        fnum(order, "take_profit"),
+                        &order.reason,
+                        order.stop_loss,
+                        order.take_profit,
                         equity_now,
                         req.position_size_pct,
                         req.commission_pct,
                         req.slippage_pct,
+                        &req.instrument,
                         &mut cash,
-                        trade_ordinal,
+                        trade_ordinal + 1,
                         &mut events,
                         fill_kind,
-                    );
-                    if pos.qty > 0.0 {
+                    ) {
+                        trade_ordinal += 1;
                         position = Some(pos);
-                        filled = true;
+                        entry_mode = if at_open {
+                            EntryBarMode::FilledAtOpen
+                        } else {
+                            EntryBarMode::FilledIntrabar
+                        };
+                        filled_idx = Some(oi);
+                        filled_oco = order.oco_group.clone();
                         break;
-                    } else {
-                        trade_ordinal -= 1;
                     }
                 }
             }
-            if filled {
-                working_orders.clear();
+            if let Some(fi) = filled_idx {
+                let filled_id = working_orders[fi].id.clone();
+                let remaining = std::mem::take(&mut working_orders);
+                for (oi, ord) in remaining.into_iter().enumerate() {
+                    if oi == fi {
+                        continue;
+                    }
+                    let msg = if filled_oco.is_some() && ord.oco_group == filled_oco {
+                        format!("OCO cancelled {} (filled {})", ord.id, filled_id)
+                    } else {
+                        format!("cancelled {} (position opened)", ord.id)
+                    };
+                    record_order_event(
+                        &mut events,
+                        bar.datetime,
+                        "order_cancelled",
+                        &ord,
+                        msg,
+                        serde_json::json!({
+                            "order_id": ord.id,
+                            "oco_group": ord.oco_group,
+                            "filled_order_id": filled_id,
+                        }),
+                    );
+                }
+            } else {
+                // Decrement TTL and expire BAR/DAY orders at end of bar/session.
+                let mut expired = Vec::new();
+                working_orders.retain_mut(|ord| {
+                    let mut drop = false;
+                    if let Some(rem) = ord.ttl_remaining.as_mut() {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            drop = true;
+                        }
+                    }
+                    if ord.tif == "DAY" && bar.is_session_end {
+                        drop = true;
+                    }
+                    if drop {
+                        expired.push(ord.clone());
+                    }
+                    !drop
+                });
+                for ord in expired {
+                    record_order_event(
+                        &mut events,
+                        bar.datetime,
+                        "order_expired",
+                        &ord,
+                        format!("expired {}", ord.id),
+                        serde_json::json!({"order_id": ord.id, "tif": ord.tif}),
+                    );
+                }
             }
         } else if position.is_some() && !working_orders.is_empty() {
             working_orders.clear();
@@ -673,8 +1283,10 @@ pub fn run_backtest_bars(
             closed_by_stop = check_stops(
                 pos,
                 bar,
+                entry_mode,
                 req.commission_pct,
                 req.slippage_pct,
+                price_unit_value,
                 &mut cash,
                 &mut trades,
                 &mut events,
@@ -695,6 +1307,7 @@ pub fn run_backtest_bars(
         for (node_idx, tracker) in node_trackers.iter_mut().enumerate() {
             let raw = program.node_last_value(node_idx);
             tracker.observe(bar.ts(), &raw);
+            drawings_collector.observe_indicator_output(bar.ts(), &raw);
         }
 
         // 4. Strategy on_bar:
@@ -714,14 +1327,19 @@ pub fn run_backtest_bars(
                         "bars": p.bars,
                     })
                 });
+                let orders_json: Vec<Value> =
+                    working_orders.iter().map(|o| o.to_lua_json()).collect();
                 program.deadline.reset_bar();
-                let out = program.call_on_bar(bar, pos_json)?;
+                let out = program.call_on_bar_with_orders(bar, pos_json, &orders_json)?;
                 route_on_bar_actions(
                     out,
                     &mut immediate_actions,
                     &mut working_orders,
-                    bar.ts(),
+                    &mut order_seq,
+                    bar,
+                    &mut events,
                     &mut strategy_tracker,
+                    &mut drawings_collector,
                 );
                 traded_bars += 1;
                 if position.is_some() {
@@ -735,7 +1353,8 @@ pub fn run_backtest_bars(
 
         // 5. Mark-to-market and metrics.
         if in_window {
-            let equity = equity_at(&position, bar.close, cash);
+            last_in_window_bar = Some(bar);
+            let equity = equity_at(&position, bar.close, cash, price_unit_value);
             if first_equity_ts.is_none() {
                 first_equity_ts = Some(bar.datetime);
             }
@@ -760,16 +1379,12 @@ pub fn run_backtest_bars(
             if dd_days > max_dd_days {
                 max_dd_days = dd_days;
             }
-            if prev_equity > 0.0 {
-                let r = equity / prev_equity - 1.0;
-                ret_sum += r;
-                ret_sq_sum += r * r;
-                if r < 0.0 {
-                    downside_sq_sum += r * r;
-                }
-                ret_count += 1;
-            }
-            prev_equity = equity;
+            let day_key = if !bar.trading_date.is_empty() {
+                bar.trading_date.clone()
+            } else {
+                bar.datetime.date_naive().to_string()
+            };
+            daily_equity.insert(day_key, equity);
             let month = format!("{:04}-{:02}", bar.datetime.year(), bar.datetime.month());
             let entry = monthly.entry(month).or_insert((equity, equity));
             entry.1 = equity;
@@ -778,20 +1393,19 @@ pub fn run_backtest_bars(
             } else {
                 req.initial_capital
             };
-            if idx % sample_stride == 0 || idx + 1 == bars.len() {
-                equity_points.push(serde_json::json!({
-                    "datetime": bar.datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    "equity": equity,
-                    "buy_hold_equity": buy_hold,
-                    "drawdown_pct": if dd_pct > 0.0 { Some(-dd_pct) } else { Some(0.0) },
-                }));
-            }
+            raw_equity.push(RawEquityPoint {
+                datetime: bar.datetime,
+                equity,
+                buy_hold_equity: buy_hold,
+                drawdown_pct: dd_pct,
+            });
         }
     }
 
-    // Close any open position at the last bar close.
+    // Close any open position strictly at the last bar inside `[date_from, date_to]`
+    // and reconcile final equity, drawdown, daily equity, and monthly returns.
     if let Some(mut pos) = position.take() {
-        if let Some(last) = bars.last() {
+        if let Some(last) = last_in_window_bar {
             apply_exit(
                 &mut pos,
                 last.close,
@@ -799,10 +1413,40 @@ pub fn run_backtest_bars(
                 "END_OF_TEST",
                 req.commission_pct,
                 req.slippage_pct,
+                price_unit_value,
                 &mut cash,
                 &mut trades,
                 &mut events,
             );
+            let final_eq = cash;
+            if final_eq > peak_equity {
+                peak_equity = final_eq;
+            }
+            let dd_money = (peak_equity - final_eq).max(0.0);
+            let dd_pct = if peak_equity > 0.0 {
+                dd_money / peak_equity * 100.0
+            } else {
+                0.0
+            };
+            if dd_pct > max_dd_pct {
+                max_dd_pct = dd_pct;
+            }
+            if dd_money > max_dd_money {
+                max_dd_money = dd_money;
+            }
+            let day_key = if !last.trading_date.is_empty() {
+                last.trading_date.clone()
+            } else {
+                last.datetime.date_naive().to_string()
+            };
+            daily_equity.insert(day_key, final_eq);
+            let month = format!("{:04}-{:02}", last.datetime.year(), last.datetime.month());
+            let entry = monthly.entry(month).or_insert((final_eq, final_eq));
+            entry.1 = final_eq;
+            if let Some(last_pt) = raw_equity.last_mut() {
+                last_pt.equity = final_eq;
+                last_pt.drawdown_pct = dd_pct;
+            }
         }
     }
     let final_equity = cash;
@@ -822,33 +1466,13 @@ pub fn run_backtest_bars(
     } else {
         -1.0
     };
-    let mean_ret = if ret_count > 0 {
-        ret_sum / ret_count as f64
+    let annual_days = if program.calendar.as_ref().is_some_and(|c| !c.is_24_7) {
+        252.0
     } else {
-        0.0
+        365.0
     };
-    let var = if ret_count > 1 {
-        (ret_sq_sum / ret_count as f64) - mean_ret * mean_ret
-    } else {
-        0.0
-    };
-    let std = var.max(0.0).sqrt();
-    let bars_per_year = 365.25 * 86400.0 / step as f64;
-    let sharpe = if std > 0.0 {
-        mean_ret / std * bars_per_year.sqrt()
-    } else {
-        0.0
-    };
-    let down_std = if ret_count > 0 {
-        (downside_sq_sum / ret_count as f64).sqrt()
-    } else {
-        0.0
-    };
-    let sortino = if down_std > 0.0 {
-        mean_ret / down_std * bars_per_year.sqrt()
-    } else {
-        0.0
-    };
+    let (sharpe, sortino) =
+        compute_daily_sharpe_sortino(&daily_equity, req.initial_capital, annual_days);
     let wins: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs > 0.0).collect();
     let losses: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs < 0.0).collect();
     let gross_profit: f64 = wins.iter().map(|t| t.pnl_abs).sum();
@@ -891,16 +1515,16 @@ pub fn run_backtest_bars(
     } else {
         0.0
     };
-    let max_dd_money = max_dd_money;
     let calmar = if max_dd_pct > 0.0 {
         cagr * 100.0 / max_dd_pct
     } else {
         0.0
     };
+    let buy_hold_last = last_in_window_bar.map(|b| b.close).unwrap_or(first_close);
     let kpis = serde_json::json!({
         "NET_PROFIT": net_profit,
         "RETURN_PCT": net_profit_pct,
-        "BUY_HOLD_RETURN_PCT": if first_close > 0.0 { (bars.last().map(|b| b.close).unwrap_or(first_close) / first_close - 1.0) * 100.0 } else { 0.0 },
+        "BUY_HOLD_RETURN_PCT": if first_close > 0.0 { (buy_hold_last / first_close - 1.0) * 100.0 } else { 0.0 },
         "CAGR": cagr * 100.0,
         "CALMAR": calmar,
         "MAX_DRAWDOWN_PCT": max_dd_pct,
@@ -918,6 +1542,8 @@ pub fn run_backtest_bars(
         "AVG_BARS": avg_bars,
         "EXPOSURE_PCT": exposure_pct,
     });
+
+    let equity_points = downsample_equity_minmax(&raw_equity, 1500);
 
     let monthly_returns: Vec<Value> = monthly
         .iter()
@@ -950,6 +1576,8 @@ pub fn run_backtest_bars(
         })
         .collect();
 
+    let all_marker_count = events.iter().filter(|e| e.is_marker).count();
+    let markers_truncated = all_marker_count > 2000;
     let markers: Vec<Value> = events
         .iter()
         .filter(|e| e.is_marker)
@@ -970,18 +1598,23 @@ pub fn run_backtest_bars(
         })
         .collect();
 
-    let last_bar_ts = bars
-        .last()
+    let last_bar_ts = last_in_window_bar
         .map(|b| b.ts())
         .unwrap_or(req.date_to.timestamp());
     let from_ts = req.date_from.timestamp();
     let to_ts = req.date_to.timestamp();
     let mut wave_segments: Vec<Value> = Vec::new();
+    let mut wave_segments_truncated = false;
     for tracker in node_trackers {
-        wave_segments.extend(tracker.finish(last_bar_ts, from_ts, to_ts, 2000));
+        let (segs, trunc) = tracker.finish(last_bar_ts, from_ts, to_ts, 2000);
+        wave_segments_truncated |= trunc;
+        wave_segments.extend(segs);
     }
-    wave_segments.extend(strategy_tracker.finish(last_bar_ts, from_ts, to_ts, 2000));
+    let (strat_segs, strat_trunc) = strategy_tracker.finish(last_bar_ts, from_ts, to_ts, 2000);
+    wave_segments_truncated |= strat_trunc;
+    wave_segments.extend(strat_segs);
     if wave_segments.len() > 2000 {
+        wave_segments_truncated = true;
         wave_segments = wave_segments.split_off(wave_segments.len() - 2000);
     }
     for (idx, seg) in wave_segments.iter_mut().enumerate() {
@@ -991,8 +1624,28 @@ pub fn run_backtest_bars(
             }
         }
     }
+    let (drawings, drawings_truncated) = drawings_collector.finish(from_ts, to_ts, 2000);
 
     on_progress(total_bars, total_bars, "done")?;
+
+    let mut resolved_deps = program.resolved_deps.clone();
+    resolved_deps.insert(
+        "timeframe".to_string(),
+        Value::String(program.base_tf.clone()),
+    );
+    if !req.instrument.is_empty() {
+        resolved_deps.insert("instrument".to_string(), req.instrument.to_lua_json());
+    }
+    if let Some(cal) = &program.calendar {
+        resolved_deps.insert(
+            "calendar".to_string(),
+            serde_json::json!({
+                "exchange": cal.code,
+                "timezone": cal.tz.name(),
+                "is_24_7": cal.is_24_7,
+            }),
+        );
+    }
 
     Ok(BacktestOutcome {
         kpis,
@@ -1000,16 +1653,56 @@ pub fn run_backtest_bars(
         monthly_returns: Value::Array(monthly_returns),
         pnl_histogram: Value::Array(pnl_histogram),
         markers: Value::Array(markers),
+        markers_truncated,
         wave_segments: Value::Array(wave_segments),
+        wave_segments_truncated,
+        drawings: Value::Array(drawings),
+        drawings_truncated,
         trade_count: trades.len(),
         net_profit_pct,
         max_drawdown_pct: max_dd_pct,
         sharpe,
         trades,
         events,
-        warmup_bars: warmup,
-        resolved_deps: Value::Object(program.resolved_deps.clone()),
+        resolved_deps: Value::Object(resolved_deps),
     })
+}
+
+fn load_daily_htf_if_needed(
+    handle: &Handle,
+    pool: &PgPool,
+    symbol_id: Uuid,
+    from_ref: DateTime<Utc>,
+    to_ref: DateTime<Utc>,
+    extra_bars: usize,
+    program: &mut Program,
+    calendar: Option<&crate::calendar::ExchangeCalendar>,
+) -> Result<(), String> {
+    let Some((bars_needed, days_needed)) = program.needs_daily_htf() else {
+        return Ok(());
+    };
+    let want_bars = bars_needed.saturating_add(extra_bars);
+    let cal_lookback = match calendar {
+        Some(cal) => cal.warmup_lookback(from_ref, want_bars, 86_400),
+        None => warmup_calendar_lookback(want_bars, 86_400),
+    };
+    let lookback = if days_needed > 0 {
+        cal_lookback.max(Duration::days(days_needed as i64 + 1))
+    } else {
+        cal_lookback
+    };
+    let daily = handle.block_on(load_quotes(
+        pool,
+        symbol_id,
+        "1D",
+        from_ref - lookback,
+        to_ref + Duration::days(1),
+        calendar,
+    ))?;
+    if !daily.is_empty() {
+        program.set_external_daily_bars(daily);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1023,48 +1716,93 @@ pub fn execute_backtest_blocking(
     source: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<BacktestOutcome, String> {
-    let mut program = Program::build_strategy(
-        resolver,
-        STRATEGY_BASE_TIMEFRAME,
-        source,
-        req.params.clone(),
-        req.indicator_params.clone(),
-        0,
-        50,
-        60_000,
-    )?;
-    let warmup = program.warmup_bars;
-    let step = program.base_step_secs;
-    let timeframe = program.base_tf.clone();
-    let (symbol_id, _exchange) = handle.block_on(crate::db::resolve_symbol(
+    let (symbol_id, db_spec) = handle.block_on(crate::db::resolve_symbol_spec(
         pool,
         &req.symbol,
         req.exchange.as_deref(),
     ))?;
-    let pre_bars = warmup.max(STATEFUL_REPLAY_BARS);
-    let bars = handle.block_on(load_quotes_with_warmup(
+    let mut effective_req = req.clone();
+    if effective_req.instrument.is_empty() {
+        effective_req.instrument = db_spec;
+    }
+    let calendar = handle.block_on(load_exchange_calendar(
+        pool,
+        &effective_req.instrument.exchange,
+    ))?;
+    let mut program = Program::build_strategy_with_options(
+        resolver,
+        STRATEGY_BASE_TIMEFRAME,
+        effective_req.timeframe.as_deref(),
+        source,
+        effective_req.params.clone(),
+        effective_req.indicator_params.clone(),
+        effective_req.instrument.clone(),
+        effective_req.warmup_bars.unwrap_or(0),
+        effective_req.context_bars.clone(),
+        DEFAULT_PER_BAR_TIMEOUT_MS,
+        DEFAULT_BACKTEST_BASE_TIMEOUT_MS,
+    )?;
+    program.set_calendar(calendar.clone());
+    load_daily_htf_if_needed(
+        handle,
+        pool,
+        symbol_id,
+        effective_req.date_from,
+        effective_req.date_to,
+        0,
+        &mut program,
+        calendar.as_ref(),
+    )?;
+    let step = program.base_step_secs;
+    let timeframe = program.base_tf.clone();
+    let replay_bars = program.recommended_replay_bars(STATEFUL_REPLAY_BARS);
+    let pre_bars = program
+        .required_base_pre_bars()
+        .max(program.warmup_bars.saturating_add(replay_bars));
+    let pre_days = program.required_base_pre_days();
+    let bars = handle.block_on(load_quotes_with_warmup_days(
         pool,
         symbol_id,
         &timeframe,
-        req.date_from,
-        req.date_to,
+        effective_req.date_from,
+        effective_req.date_to,
         pre_bars,
+        pre_days,
+        calendar.as_ref(),
     ))?;
+    program
+        .deadline
+        .set_total_budget(compute_backtest_budget_ms(
+            bars.len(),
+            DEFAULT_BACKTEST_BASE_TIMEOUT_MS,
+            DEFAULT_BACKTEST_MS_PER_1K_BARS,
+            DEFAULT_BACKTEST_MAX_TIMEOUT_MS,
+        ));
+    let deadline_handle = program.deadline.clone();
     let mut progress_conn = None;
-    run_backtest_bars(&mut program, &bars, req, step, |completed, total, stage| {
-        if stage != "done"
-            && (cancel.load(Ordering::SeqCst) || check_cancel(handle, redis_url, run_id))
-        {
-            return Err("cancelled".to_string());
-        }
-        publish_progress(handle, &mut progress_conn, run_id, completed, total, stage);
-        Ok(())
-    })
+    run_backtest_bars(
+        &mut program,
+        &bars,
+        &effective_req,
+        step,
+        |completed, total, stage| {
+            if stage != "done"
+                && (cancel.load(Ordering::SeqCst) || check_cancel(handle, redis_url, run_id))
+            {
+                deadline_handle.cancel();
+                return Err("cancelled".to_string());
+            }
+            publish_progress(handle, &mut progress_conn, run_id, completed, total, stage);
+            Ok(())
+        },
+    )
 }
 
-fn equity_at(position: &Option<OpenPosition>, price: f64, cash: f64) -> f64 {
+fn equity_at(position: &Option<OpenPosition>, price: f64, cash: f64, price_unit_value: f64) -> f64 {
     match position {
-        Some(p) if p.qty > 0.0 => cash + (price - p.entry_price) * p.qty * side_sign(&p.side),
+        Some(p) if p.qty > 0.0 => {
+            cash + (price - p.entry_price) * p.qty * price_unit_value * side_sign(&p.side)
+        }
         _ => cash,
     }
 }
@@ -1078,6 +1816,8 @@ pub struct SmokeRequest {
     pub symbol: Option<String>,
     #[serde(default)]
     pub exchange: Option<String>,
+    #[serde(default)]
+    pub timeframe: Option<String>,
     #[serde(default)]
     pub bars: Option<usize>,
     #[serde(default)]
@@ -1096,34 +1836,60 @@ pub fn run_smoke_blocking(
 ) -> Value {
     let limit_bars = req.bars.unwrap_or(500).clamp(50, 5000);
     let run = || -> Result<Value, String> {
-        let mut program = Program::build_strategy(
-            resolver.clone(),
-            STRATEGY_BASE_TIMEFRAME,
-            &req.source,
-            req.params.clone(),
-            req.indicator_params.clone(),
-            0,
-            50,
-            5000,
-        )?;
-        let warmup = program.warmup_bars;
-        let step = program.base_step_secs;
-        let timeframe = program.base_tf.clone();
-        let needed = warmup + limit_bars + 2;
         let symbol = req.symbol.clone().unwrap_or_else(|| "BTCUSDT".to_string());
-        let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
+        let (symbol_id, spec) = handle.block_on(crate::db::resolve_symbol_spec(
             pool,
             &symbol,
             req.exchange.as_deref(),
         ))?;
+        let calendar = handle.block_on(load_exchange_calendar(pool, &spec.exchange))?;
+        let mut program = Program::build_strategy_with_options(
+            resolver.clone(),
+            STRATEGY_BASE_TIMEFRAME,
+            req.timeframe.as_deref(),
+            &req.source,
+            req.params.clone(),
+            req.indicator_params.clone(),
+            spec,
+            0,
+            HashMap::new(),
+            DEFAULT_PER_BAR_TIMEOUT_MS,
+            5000,
+        )?;
+        program.set_calendar(calendar.clone());
         let date_to = req.date_to.unwrap_or_else(Utc::now);
-        let from = date_to - warmup_calendar_lookback(needed + 5, step);
+        load_daily_htf_if_needed(
+            handle,
+            pool,
+            symbol_id,
+            date_to,
+            date_to,
+            10,
+            &mut program,
+            calendar.as_ref(),
+        )?;
+        let warmup = program.warmup_bars;
+        let step = program.base_step_secs;
+        let timeframe = program.base_tf.clone();
+        let needed = program.required_base_pre_bars().max(warmup) + limit_bars + 2;
+        let cal_lookback = match &calendar {
+            Some(cal) => cal.warmup_lookback(date_to, needed + 5, step),
+            None => warmup_calendar_lookback(needed + 5, step),
+        };
+        let pre_days = program.required_base_pre_days();
+        let lookback = if pre_days > 0 {
+            cal_lookback.max(Duration::days(pre_days as i64 + 1))
+        } else {
+            cal_lookback
+        };
+        let from = date_to - lookback;
         let mut bars = handle.block_on(load_quotes(
             pool,
             symbol_id,
             &timeframe,
             from,
             date_to + Duration::seconds(step),
+            calendar.as_ref(),
         ))?;
         if bars.len() > needed {
             bars = bars.split_off(bars.len() - needed);
@@ -1131,8 +1897,11 @@ pub fn run_smoke_blocking(
         if bars.is_empty() {
             return Err(format!("нет котировок для {symbol}"));
         }
-        annotate_bars(&mut bars, step);
+        annotate_with_calendar(&mut bars, step, calendar.as_ref(), false);
         program.prepare_htf(&bars);
+        program
+            .deadline
+            .set_total_budget(compute_backtest_budget_ms(bars.len(), 5_000, 200, 20_000));
         let mut trade_actions = 0usize;
         let mut errors: Vec<String> = Vec::new();
         let mut bars_processed = 0usize;
@@ -1197,19 +1966,14 @@ pub struct LiveTick {
 
 impl LiveTick {
     fn to_bar(&self) -> Bar {
-        Bar {
-            datetime: self.datetime,
-            open: self.open,
-            high: self.high,
-            low: self.low,
-            close: self.close,
-            volume: self.volume,
-            index: 0,
-            is_session_start: false,
-            is_session_end: false,
-            seconds_to_session_end: 0,
-            trading_date: String::new(),
-        }
+        Bar::new(
+            self.datetime,
+            self.open,
+            self.high,
+            self.low,
+            self.close,
+            self.volume,
+        )
     }
 }
 
@@ -1221,6 +1985,8 @@ pub struct LiveRequest {
     pub symbol: String,
     #[serde(default)]
     pub exchange: Option<String>,
+    #[serde(default)]
+    pub timeframe: Option<String>,
     #[serde(default)]
     pub params: Map<String, Value>,
     #[serde(default)]
@@ -1244,6 +2010,7 @@ pub struct LiveRequest {
     pub last_bar_ts: Option<DateTime<Utc>>,
 }
 
+#[cfg(test)]
 pub fn run_live_bars(
     program: &mut Program,
     bars: &[Bar],
@@ -1289,7 +2056,7 @@ pub fn run_live_bars_with_state(
             if is_last {
                 actions = out
                     .into_iter()
-                    .filter(|a| sval(a, "action", "") != "emit_wave")
+                    .filter(|a| !matches!(sval(a, "action", "").as_str(), "emit_wave" | "draw"))
                     .collect();
             }
         }
@@ -1305,20 +2072,28 @@ pub fn evaluate_live_blocking(
     source: &str,
     req: &LiveRequest,
 ) -> Result<Value, String> {
-    let mut program = Program::build_strategy(
+    let (symbol_id, spec) = handle.block_on(crate::db::resolve_symbol_spec(
+        pool,
+        &req.symbol,
+        req.exchange.as_deref(),
+    ))?;
+    let calendar = handle.block_on(load_exchange_calendar(pool, &spec.exchange))?;
+    let mut program = Program::build_strategy_with_options(
         resolver,
         STRATEGY_BASE_TIMEFRAME,
+        req.timeframe.as_deref(),
         source,
         req.params.clone(),
         req.indicator_params.clone(),
+        spec,
         0,
-        50,
+        HashMap::new(),
+        DEFAULT_PER_BAR_TIMEOUT_MS,
         15_000,
     )?;
-    let warmup = program.warmup_bars;
+    program.set_calendar(calendar.clone());
     let step = program.base_step_secs;
     let timeframe = program.base_tf.clone();
-    let replay_bars = warmup.saturating_add(STATEFUL_REPLAY_BARS).max(400);
     let now = req.now.unwrap_or_else(Utc::now);
     let tick_bar = match req.tick.as_ref() {
         Some(tick) => Some(tick.to_bar()),
@@ -1335,16 +2110,43 @@ pub fn evaluate_live_blocking(
     } else {
         bucket_ts(now.timestamp(), step)
     };
-    let (symbol_id, _) = handle.block_on(crate::db::resolve_symbol(
-        pool,
-        &req.symbol,
-        req.exchange.as_deref(),
-    ))?;
     let target_dt = DateTime::<Utc>::from_timestamp(target_start, 0).unwrap_or(now);
     let target_end = target_start + step;
-    let from = target_dt - warmup_calendar_lookback(replay_bars, step);
+    load_daily_htf_if_needed(
+        handle,
+        pool,
+        symbol_id,
+        target_dt,
+        target_dt,
+        5,
+        &mut program,
+        calendar.as_ref(),
+    )?;
+    let warmup = program.warmup_bars;
+    let replay_bars = program
+        .required_base_pre_bars()
+        .max(warmup.saturating_add(program.recommended_replay_bars(STATEFUL_REPLAY_BARS)))
+        .max(400);
+    let cal_lookback = match &calendar {
+        Some(cal) => cal.warmup_lookback(target_dt, replay_bars, step),
+        None => warmup_calendar_lookback(replay_bars, step),
+    };
+    let pre_days = program.required_base_pre_days();
+    let lookback = if pre_days > 0 {
+        cal_lookback.max(Duration::days(pre_days as i64 + 1))
+    } else {
+        cal_lookback
+    };
+    let from = target_dt - lookback;
     let to = target_dt + Duration::seconds(step);
-    let mut bars = handle.block_on(load_quotes(pool, symbol_id, &timeframe, from, to))?;
+    let mut bars = handle.block_on(load_quotes(
+        pool,
+        symbol_id,
+        &timeframe,
+        from,
+        to,
+        calendar.as_ref(),
+    ))?;
     if step == 60 {
         if !redis_url.is_empty() {
             let _ = handle.block_on(async {
@@ -1369,6 +2171,7 @@ pub fn evaluate_live_blocking(
             STRATEGY_BASE_TIMEFRAME,
             tail_from,
             to,
+            calendar.as_ref(),
         ))?;
         if !redis_url.is_empty() {
             let _ = handle.block_on(async {
@@ -1381,7 +2184,10 @@ pub fn evaluate_live_blocking(
             tail_1m.push(tick);
             tail_1m.sort_by_key(|b| b.datetime);
         }
-        let tail_bars = aggregate_bars(&tail_1m, step);
+        let tail_bars: Vec<Bar> = aggregate_bars_with_calendar(&tail_1m, step, calendar.as_ref())
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
         bars.retain(|b| b.ts() < bucket_ts(tail_start, step));
         bars.extend(tail_bars.into_iter().filter(|b| b.ts() < target_end));
     }
@@ -1394,8 +2200,10 @@ pub fn evaluate_live_blocking(
     if bars.is_empty() {
         return Err(format!("нет котировок для {}", req.symbol));
     }
-    annotate_bars(&mut bars, step);
-    annotate_live_tail(&mut bars, step);
+    annotate_with_calendar(&mut bars, step, calendar.as_ref(), true);
+    program
+        .deadline
+        .set_total_budget(compute_backtest_budget_ms(bars.len(), 15_000, 200, 45_000));
     let actions = run_live_bars_with_state(
         &mut program,
         &bars,
@@ -1404,19 +2212,10 @@ pub fn evaluate_live_blocking(
         req.last_bar_ts.map(|t| t.timestamp()),
     )?;
     let exported_state = program.export_state();
-    let last_bar = bars.last().cloned().unwrap_or_else(|| Bar {
-        datetime: target_dt,
-        open: 0.0,
-        high: 0.0,
-        low: 0.0,
-        close: 0.0,
-        volume: 0.0,
-        index: 0,
-        is_session_start: false,
-        is_session_end: false,
-        seconds_to_session_end: 0,
-        trading_date: String::new(),
-    });
+    let last_bar = bars
+        .last()
+        .cloned()
+        .unwrap_or_else(|| Bar::new(target_dt, 0.0, 0.0, 0.0, 0.0, 0.0));
     let tick_datetime = tick_bar.as_ref().map(|b| {
         b.datetime
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -1508,24 +2307,50 @@ pub fn compute_series_blocking(
         });
         metadata.push((item, art));
     }
-    let mut program = Program::build_indicators(resolver, &req.interval, roots_spec, 50, 5000)?;
-    let warmup = program.warmup_bars.max(1);
-    let from = req.date_from - warmup_calendar_lookback(warmup + 2, step);
-    let to = req.date_to + Duration::seconds(step);
+    let mut program = Program::build_indicators(
+        resolver,
+        &req.interval,
+        roots_spec,
+        DEFAULT_PER_BAR_TIMEOUT_MS,
+        15_000,
+    )?;
     let (symbol_id, exchange) = handle.block_on(crate::db::resolve_symbol(
         pool,
         &req.symbol,
         req.exchange.as_deref(),
     ))?;
-    let bars = handle.block_on(load_quotes(pool, symbol_id, &req.interval, from, to))?;
+    let calendar = handle.block_on(load_exchange_calendar(pool, &exchange))?;
+    program.set_calendar(calendar.clone());
+    let warmup = program.warmup_bars.max(1);
+    let lookback = match &calendar {
+        Some(cal) => cal.warmup_lookback(req.date_from, warmup + 2, step),
+        None => warmup_calendar_lookback(warmup + 2, step),
+    };
+    let from = req.date_from - lookback;
+    let to = req.date_to + Duration::seconds(step);
+    let bars = handle.block_on(load_quotes(
+        pool,
+        symbol_id,
+        &req.interval,
+        from,
+        to,
+        calendar.as_ref(),
+    ))?;
     if bars.is_empty() {
         return Err("нет котировок за выбранный период".to_string());
     }
     program.prepare_htf(&bars);
+    program
+        .deadline
+        .set_total_budget(compute_backtest_budget_ms(bars.len(), 15_000, 150, 60_000));
     let root_indices = program.roots.clone();
     let mut points: Vec<Vec<Value>> = vec![Vec::new(); root_indices.len()];
     let mut trackers: Vec<SegmentTracker> =
         root_indices.iter().map(|_| SegmentTracker::new()).collect();
+    let mut drawing_collectors: Vec<DrawingCollector> = root_indices
+        .iter()
+        .map(|_| DrawingCollector::new())
+        .collect();
     let out_keys: Vec<Vec<String>> = root_indices
         .iter()
         .map(|idx| program.node_output_keys(*idx))
@@ -1536,6 +2361,7 @@ pub fn compute_series_blocking(
         for (ri, node_idx) in root_indices.iter().enumerate() {
             let raw = program.node_last_value(*node_idx);
             trackers[ri].observe(bar.ts(), &raw);
+            drawing_collectors[ri].observe_indicator_output(bar.ts(), &raw);
             if bar.datetime < req.date_from || bar.datetime > req.date_to {
                 continue;
             }
@@ -1563,7 +2389,11 @@ pub fn compute_series_blocking(
     let to_ts = req.date_to.timestamp();
     let segments: Vec<Vec<Value>> = trackers
         .into_iter()
-        .map(|t| t.finish(last_bar_ts, from_ts, to_ts, 1000))
+        .map(|t| t.finish(last_bar_ts, from_ts, to_ts, 1000).0)
+        .collect();
+    let drawings_list: Vec<Vec<Value>> = drawing_collectors
+        .into_iter()
+        .map(|c| c.finish(from_ts, to_ts, 1000).0)
         .collect();
     let indicators: Vec<Value> = metadata
         .iter()
@@ -1574,6 +2404,7 @@ pub fn compute_series_blocking(
                 .cloned()
                 .unwrap_or_else(|| vec!["value".to_string()]);
             let segs = segments.get(ri).cloned().unwrap_or_default();
+            let draws = drawings_list.get(ri).cloned().unwrap_or_default();
             let mut obj = serde_json::json!({
                 "instance_id": item.instance_id,
                 "code": item.code,
@@ -1587,6 +2418,11 @@ pub fn compute_series_blocking(
             if art.output_type == "segments" || !segs.is_empty() {
                 if let Value::Object(ref mut m) = obj {
                     m.insert("segments".to_string(), Value::Array(segs));
+                }
+            }
+            if !draws.is_empty() {
+                if let Value::Object(ref mut m) = obj {
+                    m.insert("drawings".to_string(), Value::Array(draws));
                 }
             }
             obj
@@ -1881,7 +2717,7 @@ impl SegmentTracker {
         from_ts: i64,
         to_ts: i64,
         max_segments: usize,
-    ) -> Vec<Value> {
+    ) -> (Vec<Value>, bool) {
         let remaining: Vec<OpenSegment> = std::mem::take(&mut self.open).into_values().collect();
         for seg in remaining {
             self.finalize_open(seg, "armed", last_ts, None);
@@ -1891,10 +2727,125 @@ impl SegmentTracker {
             .into_iter()
             .filter(|seg| segment_overlaps(seg, from_ts, to_ts))
             .collect();
-        if filtered.len() > max_segments {
+        let truncated = filtered.len() > max_segments;
+        if truncated {
             filtered = filtered.split_off(filtered.len() - max_segments);
         }
-        filtered
+        (filtered, truncated)
+    }
+}
+
+/// Strategy-agnostic collector for typed graphical primitives (`line`, `box`,
+/// `level`, `marker`) emitted either by `ctx:draw(...)` from strategies or in
+/// `{ drawings = { ... } }` from custom indicators.
+pub(crate) struct DrawingCollector {
+    items: Vec<Value>,
+    by_id: HashMap<String, usize>,
+}
+
+impl DrawingCollector {
+    pub(crate) fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn observe_indicator_output(&mut self, bar_ts: i64, raw: &Value) {
+        if let Value::Object(m) = raw {
+            if let Some(Value::Array(arr)) = m.get("drawings") {
+                for prim in arr {
+                    self.observe_primitive(bar_ts, prim);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_primitive(&mut self, bar_ts: i64, raw: &Value) {
+        let Some(m) = raw.as_object() else {
+            return;
+        };
+        let kind = m
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(kind.as_str(), "line" | "box" | "level" | "marker") {
+            return;
+        }
+        let mut norm = m.clone();
+        norm.insert("kind".to_string(), Value::String(kind.clone()));
+        for pt_key in ["from", "to"] {
+            if let Some(pt) = read_seg_point(m.get(pt_key)) {
+                norm.insert(
+                    pt_key.to_string(),
+                    serde_json::json!({"time": ts_to_iso(pt.ts), "price": pt.price}),
+                );
+            }
+        }
+        for ts_key in ["time", "from_time", "to_time"] {
+            if let Some(ts) = m.get(ts_key).and_then(parse_ts_value) {
+                norm.insert(ts_key.to_string(), Value::String(ts_to_iso(ts)));
+            }
+        }
+        if kind == "marker" && !norm.contains_key("time") {
+            norm.insert("time".to_string(), Value::String(ts_to_iso(bar_ts)));
+        }
+        if kind == "level" && !norm.contains_key("from_time") {
+            norm.insert("from_time".to_string(), Value::String(ts_to_iso(bar_ts)));
+        }
+        let val = Value::Object(norm);
+        if let Some(id) = val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&idx) = self.by_id.get(id) {
+                self.items[idx] = val;
+                return;
+            }
+            let idx = self.items.len();
+            self.by_id.insert(id.to_string(), idx);
+            self.items.push(val);
+        } else if self.items.last() != Some(&val) {
+            self.items.push(val);
+        }
+    }
+
+    pub(crate) fn finish(self, from_ts: i64, to_ts: i64, max_items: usize) -> (Vec<Value>, bool) {
+        let mut filtered: Vec<Value> = self
+            .items
+            .into_iter()
+            .filter(|prim| drawing_overlaps(prim, from_ts, to_ts))
+            .collect();
+        let truncated = filtered.len() > max_items;
+        if truncated {
+            filtered = filtered.split_off(filtered.len() - max_items);
+        }
+        (filtered, truncated)
+    }
+}
+
+fn drawing_overlaps(prim: &Value, from_ts: i64, to_ts: i64) -> bool {
+    let Some(m) = prim.as_object() else {
+        return false;
+    };
+    let start = m
+        .get("from")
+        .and_then(|v| v.get("time"))
+        .and_then(parse_ts_value)
+        .or_else(|| m.get("from_time").and_then(parse_ts_value))
+        .or_else(|| m.get("time").and_then(parse_ts_value));
+    let end = m
+        .get("to")
+        .and_then(|v| v.get("time"))
+        .and_then(parse_ts_value)
+        .or_else(|| m.get("to_time").and_then(parse_ts_value))
+        .or(start);
+    match (start, end) {
+        (Some(s), Some(e)) => e >= from_ts && s <= to_ts,
+        _ => true,
     }
 }
 
@@ -1955,19 +2906,4 @@ fn segment_overlaps(seg: &Value, from_ts: i64, to_ts: i64) -> bool {
         (Some(s), Some(e)) => e >= from_ts && s <= to_ts,
         _ => true,
     }
-}
-
-pub fn default_params(schema: &Value) -> Map<String, Value> {
-    defaults_from_schema(schema)
-}
-
-pub fn indicator_series_metadata(
-    resolver: &ArtifactResolver,
-    code: &str,
-) -> Result<crate::artifacts::ResolvedArtifact, String> {
-    resolver.resolve(code)
-}
-
-pub fn aggregate_custom_bars(bars: &[Bar], step: i64) -> Vec<Bar> {
-    aggregate_bars(bars, step)
 }

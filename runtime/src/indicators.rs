@@ -1186,17 +1186,3 @@ impl NativeIndicator {
         }
     }
 }
-
-pub fn value_field(value: &Value, field: &str) -> Option<f64> {
-    match value {
-        Value::Number(n) => {
-            if field == "value" {
-                n.as_f64()
-            } else {
-                None
-            }
-        }
-        Value::Object(m) => m.get(field).and_then(|v| v.as_f64()),
-        _ => None,
-    }
-}

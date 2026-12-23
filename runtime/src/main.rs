@@ -1,5 +1,6 @@
 mod api;
 mod artifacts;
+mod calendar;
 mod config;
 mod db;
 mod engine;

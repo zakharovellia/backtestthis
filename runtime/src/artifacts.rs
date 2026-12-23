@@ -40,15 +40,6 @@ impl ArtifactResolver {
         }
     }
 
-    pub fn with_drafts(&self, drafts: HashMap<String, String>) -> Self {
-        Self {
-            pool: self.pool.clone(),
-            handle: self.handle.clone(),
-            drafts: Arc::new(drafts),
-            cache: self.cache.clone(),
-        }
-    }
-
     pub fn resolve(&self, reference: &str) -> Result<ResolvedArtifact, String> {
         let raw = reference.trim();
         let code = raw.strip_prefix("custom:").unwrap_or(raw).trim();

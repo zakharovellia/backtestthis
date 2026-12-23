@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/finamcatalog"
 )
+
+const moexISSDefaultBase = "https://iss.moex.com"
 
 // Instrument fetches mirror the probe clients: one isolated function per
 // provider, every URL resolved from provider_endpoints.
@@ -95,6 +99,7 @@ func fetchFinamInstruments(ctx context.Context, client *http.Client, base, token
 type hyperliquidMeta struct {
 	Universe []struct {
 		Name       string `json:"name"`
+		SzDecimals *int   `json:"szDecimals"`
 		IsDelisted bool   `json:"isDelisted"`
 	} `json:"universe"`
 	Err *string `json:"err"`
@@ -130,10 +135,16 @@ func fetchHyperliquidInstruments(ctx context.Context, client *http.Client, base 
 		if coin.Name == "" || coin.IsDelisted {
 			continue
 		}
+		var lotSize *float64
+		if coin.SzDecimals != nil && *coin.SzDecimals >= 0 && *coin.SzDecimals <= 18 {
+			step := math.Pow10(-*coin.SzDecimals)
+			lotSize = &step
+		}
 		instruments = append(instruments, FetchedInstrument{
 			Symbol:         strings.ToUpper(coin.Name),
 			ExternalSymbol: coin.Name,
 			Exchange:       spec.InstrumentExchanges[0],
+			LotSize:        lotSize,
 		})
 	}
 	return instruments, nil
@@ -151,12 +162,18 @@ type bybitPage struct {
 	} `json:"result"`
 }
 
-// bybitInstrument is one row of the linear listing. Only the fields the
-// sync reads are decoded: the row carries price and lot filters too.
+// bybitInstrument is one row of the linear listing with its price and lot
+// precision filters.
 type bybitInstrument struct {
 	Symbol       string `json:"symbol"`
 	ContractType string `json:"contractType"`
 	Status       string `json:"status"`
+	PriceFilter  struct {
+		TickSize string `json:"tickSize"`
+	} `json:"priceFilter"`
+	LotSizeFilter struct {
+		QtyStep string `json:"qtyStep"`
+	} `json:"lotSizeFilter"`
 }
 
 // Bybit returns the whole linear listing on one page today (946 rows);
@@ -202,6 +219,8 @@ func fetchBybitInstruments(ctx context.Context, client *http.Client, base string
 			instruments = append(instruments, FetchedInstrument{
 				Symbol:   row.Symbol,
 				Exchange: spec.InstrumentExchanges[0],
+				TickSize: parsePositiveFloat(row.PriceFilter.TickSize),
+				LotSize:  parsePositiveFloat(row.LotSizeFilter.QtyStep),
 			})
 		}
 		cursor = listing.Result.NextPageCursor
@@ -213,6 +232,153 @@ func fetchBybitInstruments(ctx context.Context, client *http.Client, base string
 		}
 		seen[cursor] = true
 	}
+}
+
+type moexISSSecurities struct {
+	Securities struct {
+		Columns []string `json:"columns"`
+		Data    [][]any  `json:"data"`
+	} `json:"securities"`
+}
+
+type moexInstrumentSpec struct {
+	TickSize   *float64
+	PointValue *float64
+	LotSize    *float64
+}
+
+// enrichFinamMOEXSpecs attaches tick_size, point_value, and lot_size from
+// the public MOEX ISS boards (FORTS futures and TQBR equities). Failures are
+// non-fatal so Finam catalog sync never breaks when ISS is unavailable, and
+// already stored specs stay intact via upsertSymbol's nil-preserving merge.
+func enrichFinamMOEXSpecs(ctx context.Context, client *http.Client, issBase string, instruments []FetchedInstrument) {
+	if strings.TrimSpace(issBase) == "" || len(instruments) == 0 {
+		return
+	}
+	hasFutures, hasEquities := false, false
+	for _, inst := range instruments {
+		if inst.Type == nil {
+			continue
+		}
+		switch *inst.Type {
+		case "FUTURES":
+			hasFutures = true
+		case "EQUITIES":
+			hasEquities = true
+		}
+	}
+	futuresSpecs := map[string]moexInstrumentSpec{}
+	if hasFutures {
+		specs, err := fetchMOEXISSSpecs(ctx, client, joinURL(issBase,
+			"/iss/engines/futures/markets/forts/securities.json?iss.meta=off&iss.only=securities&securities.columns=SECID,MINSTEP,STEPPRICE,LOTVOLUME"),
+			"STEPPRICE", "LOTVOLUME")
+		if err != nil {
+			slog.Warn("providers: MOEX ISS FORTS specs unavailable", "error", err)
+		} else {
+			futuresSpecs = specs
+		}
+	}
+	equitiesSpecs := map[string]moexInstrumentSpec{}
+	if hasEquities {
+		specs, err := fetchMOEXISSSpecs(ctx, client, joinURL(issBase,
+			"/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities&securities.columns=SECID,MINSTEP,LOTSIZE"),
+			"", "LOTSIZE")
+		if err != nil {
+			slog.Warn("providers: MOEX ISS TQBR specs unavailable", "error", err)
+		} else {
+			equitiesSpecs = specs
+		}
+	}
+	for i := range instruments {
+		inst := &instruments[i]
+		if inst.Type == nil {
+			continue
+		}
+		key := strings.ToUpper(inst.Symbol)
+		switch *inst.Type {
+		case "FUTURES":
+			if spec, ok := futuresSpecs[key]; ok {
+				inst.TickSize = spec.TickSize
+				inst.PointValue = spec.PointValue
+				inst.LotSize = spec.LotSize
+			}
+			if inst.LotSize == nil {
+				one := 1.0
+				inst.LotSize = &one
+			}
+		case "EQUITIES":
+			if spec, ok := equitiesSpecs[key]; ok {
+				inst.TickSize = spec.TickSize
+				inst.LotSize = spec.LotSize
+			}
+		}
+	}
+}
+
+func fetchMOEXISSSpecs(ctx context.Context, client *http.Client, endpoint, pointCol, lotCol string) (map[string]moexInstrumentSpec, error) {
+	raw, err := callJSON(ctx, client, http.MethodGet, endpoint, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload moexISSSecurities
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	cols := make(map[string]int, len(payload.Securities.Columns))
+	for idx, name := range payload.Securities.Columns {
+		cols[strings.ToUpper(name)] = idx
+	}
+	secIdx, ok := cols["SECID"]
+	if !ok {
+		return nil, fmt.Errorf("MOEX ISS response missing SECID column")
+	}
+	minStepIdx, hasMinStep := cols["MINSTEP"]
+	pointIdx, hasPoint := cols[pointCol]
+	lotIdx, hasLot := cols[lotCol]
+
+	out := make(map[string]moexInstrumentSpec, len(payload.Securities.Data))
+	for _, row := range payload.Securities.Data {
+		if secIdx >= len(row) {
+			continue
+		}
+		secID, _ := row[secIdx].(string)
+		secID = strings.ToUpper(strings.TrimSpace(secID))
+		if secID == "" {
+			continue
+		}
+		var spec moexInstrumentSpec
+		if hasMinStep && minStepIdx < len(row) {
+			spec.TickSize = parsePositiveFloat(row[minStepIdx])
+		}
+		if pointCol != "" && hasPoint && pointIdx < len(row) {
+			spec.PointValue = parsePositiveFloat(row[pointIdx])
+		}
+		if lotCol != "" && hasLot && lotIdx < len(row) {
+			spec.LotSize = parsePositiveFloat(row[lotIdx])
+		}
+		out[secID] = spec
+	}
+	return out, nil
+}
+
+func parsePositiveFloat(raw any) *float64 {
+	var v float64
+	switch x := raw.(type) {
+	case float64:
+		v = x
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		if err != nil {
+			return nil
+		}
+		v = parsed
+	default:
+		return nil
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return nil
+	}
+	return &v
 }
 
 // fetchInstruments resolves the trading endpoint and dispatches to the
@@ -239,6 +405,7 @@ func (s *Service) fetchInstruments(ctx context.Context, spec Spec) ([]FetchedIns
 		if err != nil {
 			return nil, sanitizeErr(err, map[string]string{"token": token})
 		}
+		enrichFinamMOEXSpecs(ctx, s.http, s.moexISSBase, instruments)
 		return instruments, nil
 	case "hyperliquid":
 		instruments, err := fetchHyperliquidInstruments(ctx, s.http, base, spec)
