@@ -633,6 +633,9 @@ fn build_enter_action(
         "ttl",
         "bars_ttl",
         "tif",
+        "qty",
+        "size_pct",
+        "risk_pct",
     ] {
         if let Some(v) = map.get(key) {
             action.insert(key.to_string(), v.clone());
@@ -714,7 +717,7 @@ fn make_trade_ctx(
         let mut action = Map::new();
         action.insert("action".into(), Value::String("exit".into()));
         action.insert("order_type".into(), Value::String("market".into()));
-        for key in ["reason", "price"] {
+        for key in ["reason", "price", "qty", "close_pct"] {
             if let Some(v) = map.get(key) {
                 action.insert(key.to_string(), v.clone());
             }

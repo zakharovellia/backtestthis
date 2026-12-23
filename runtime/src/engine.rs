@@ -63,6 +63,11 @@ pub struct BacktestRequest {
     pub date_to: DateTime<Utc>,
     pub initial_capital: f64,
     pub position_size_pct: f64,
+    /// Optional risk-per-trade percentage (as in Python: sizes qty from distance
+    /// to stop_loss with a 10x leverage cap; falls back to `position_size_pct`
+    /// when no stop_loss is set).
+    #[serde(default)]
+    pub risk_pct: Option<f64>,
     #[serde(default)]
     pub commission_pct: f64,
     #[serde(default)]
@@ -83,22 +88,28 @@ pub struct BacktestRequest {
     pub instrument: InstrumentSpec,
 }
 
+/// Flat chronological fill record (Python-style signal log) capturing every
+/// open, scale-in (averaging), partial exit, full close, and position reversal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TradeRow {
+pub struct SignalRow {
     pub ordinal: i32,
+    pub time: DateTime<Utc>,
+    /// Execution direction: `"buy"` or `"sell"`.
     pub side: String,
+    /// Resulting position transition: `"open"`, `"add"`, `"reduce"`, `"close"`, `"reverse"`.
+    pub action: String,
     pub qty: f64,
-    pub entry_time: DateTime<Utc>,
-    pub entry_price: f64,
-    pub entry_reason: String,
-    pub exit_time: DateTime<Utc>,
-    pub exit_price: f64,
-    pub exit_reason: String,
-    pub pnl_abs: f64,
-    pub pnl_pct: f64,
-    pub bars: i32,
-    pub mae_pct: Option<f64>,
-    pub mfe_pct: Option<f64>,
+    pub price: f64,
+    /// Position state immediately after this fill: `"flat"`, `"long"`, or `"short"`.
+    pub position_side: String,
+    pub position_qty: f64,
+    pub avg_price: f64,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
+    pub commission: f64,
+    pub realized_pnl: f64,
+    pub realized_pnl_pct: f64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,7 +140,7 @@ pub struct BacktestOutcome {
     pub wave_segments_truncated: bool,
     pub drawings: Value,
     pub drawings_truncated: bool,
-    pub trades: Vec<TradeRow>,
+    pub signals: Vec<SignalRow>,
     pub events: Vec<EventRow>,
     pub trade_count: usize,
     pub net_profit_pct: f64,
@@ -140,20 +151,17 @@ pub struct BacktestOutcome {
 
 #[derive(Clone)]
 struct OpenPosition {
-    ordinal: i32,
-    side: String,
+    side: String, // "long" | "short"
     qty: f64,
-    entry_time: DateTime<Utc>,
-    entry_price: f64,
-    entry_reason: String,
+    avg_price: f64,
+    entry_fee_remaining: f64,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
-    entry_notional: f64,
     bars: i32,
-    mae_pct: f64,
-    mfe_pct: f64,
-    entry_ts: i64,
+    opened_ts: i64,
 }
+
+const MAX_LEVERAGE: f64 = 10.0;
 
 fn fnum(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|x| x.as_f64())
@@ -173,70 +181,6 @@ fn side_sign(side: &str) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_exit(
-    pos: &mut OpenPosition,
-    price: f64,
-    time: DateTime<Utc>,
-    reason: &str,
-    commission_pct: f64,
-    slippage_pct: f64,
-    price_unit_value: f64,
-    cash: &mut f64,
-    trades: &mut Vec<TradeRow>,
-    events: &mut Vec<EventRow>,
-) {
-    let slip = slippage_pct / 100.0;
-    let exit_price = if pos.side == "long" {
-        price * (1.0 - slip)
-    } else {
-        price * (1.0 + slip)
-    };
-    let gross = (exit_price - pos.entry_price) * pos.qty * price_unit_value * side_sign(&pos.side);
-    let exit_notional = exit_price * pos.qty * price_unit_value;
-    let fee = exit_notional * commission_pct / 100.0;
-    *cash += gross - fee;
-    let pnl_abs = gross - (pos.entry_notional + exit_notional) * commission_pct / 100.0;
-    let pnl_pct = if pos.entry_notional > 0.0 {
-        pnl_abs / pos.entry_notional * 100.0
-    } else {
-        0.0
-    };
-    trades.push(TradeRow {
-        ordinal: pos.ordinal,
-        side: pos.side.clone(),
-        qty: pos.qty,
-        entry_time: pos.entry_time,
-        entry_price: pos.entry_price,
-        entry_reason: pos.entry_reason.clone(),
-        exit_time: time,
-        exit_price,
-        exit_reason: reason.to_string(),
-        pnl_abs,
-        pnl_pct,
-        bars: pos.bars,
-        mae_pct: Some(pos.mae_pct),
-        mfe_pct: Some(pos.mfe_pct),
-    });
-    let kind = classify_exit_kind(reason);
-    if events.len() < 20_000 {
-        events.push(EventRow {
-            ordinal: events.len() as i32 + 1,
-            time,
-            kind: kind.to_string(),
-            is_marker: true,
-            side: pos.side.clone(),
-            trade_ordinal: Some(pos.ordinal),
-            price: Some(exit_price),
-            stop_loss: pos.stop_loss,
-            take_profit: pos.take_profit,
-            qty: Some(pos.qty),
-            message: reason.to_string(),
-            payload: serde_json::json!({"pnl_pct": pnl_pct, "pnl_abs": pnl_abs}),
-        });
-    }
-}
-
 fn classify_exit_kind(reason: &str) -> &'static str {
     let upper = reason.trim().to_ascii_uppercase();
     match upper.as_str() {
@@ -249,76 +193,230 @@ fn classify_exit_kind(reason: &str) -> &'static str {
     }
 }
 
+/// Computes order quantity using explicit `qty`, risk-based sizing from distance
+/// to `stop_loss` (capped at `MAX_LEVERAGE`× equity, matching Python), or
+/// percentage-of-equity sizing.
 #[allow(clippy::too_many_arguments)]
-fn open_position(
-    side: &str,
-    price: f64,
+fn compute_order_qty(
+    explicit_qty: Option<f64>,
+    order_risk_pct: Option<f64>,
+    order_size_pct: Option<f64>,
+    req: &BacktestRequest,
+    equity: f64,
+    fill_price: f64,
+    stop_loss: Option<f64>,
+) -> f64 {
+    if let Some(q) = explicit_qty.filter(|q| q.is_finite() && *q > 0.0) {
+        return req.instrument.round_qty(q);
+    }
+    let mult = req.instrument.price_unit_value();
+    let unit_notional = fill_price * mult;
+    if !(equity > 0.0) || !(unit_notional > 0.0) {
+        return 0.0;
+    }
+    let eff_risk = order_risk_pct
+        .or(req.risk_pct)
+        .filter(|r| r.is_finite() && *r > 0.0);
+    let raw_qty = if let (Some(risk_pct), Some(sl)) = (eff_risk, stop_loss) {
+        let risk_per_unit = (fill_price - sl).abs() * mult;
+        if risk_per_unit > 0.0 {
+            let by_risk = (equity * risk_pct / 100.0) / risk_per_unit;
+            let max_by_lev = (equity * MAX_LEVERAGE) / unit_notional;
+            by_risk.min(max_by_lev)
+        } else {
+            let size_pct = order_size_pct
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(req.position_size_pct);
+            (equity * size_pct / 100.0) / unit_notional
+        }
+    } else {
+        let size_pct = order_size_pct
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(req.position_size_pct);
+        (equity * size_pct / 100.0) / unit_notional
+    };
+    req.instrument.round_qty(raw_qty)
+}
+
+/// Applies a single buy/sell execution to `position`, supporting open, scale-in
+/// (weighted average price), partial close, full close, and reversal.
+/// Appends one flat `SignalRow` and one marker `EventRow`.
+#[allow(clippy::too_many_arguments)]
+fn execute_fill(
+    position: &mut Option<OpenPosition>,
+    is_buy: bool,
+    qty: f64,
+    raw_price: f64,
     time: DateTime<Utc>,
     reason: &str,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
-    equity: f64,
-    position_size_pct: f64,
-    commission_pct: f64,
-    slippage_pct: f64,
-    instrument: &InstrumentSpec,
+    entry_event_kind: Option<&str>,
+    req: &BacktestRequest,
     cash: &mut f64,
-    ordinal: i32,
+    signals: &mut Vec<SignalRow>,
     events: &mut Vec<EventRow>,
-    kind: &str,
-) -> Option<OpenPosition> {
-    let slip = slippage_pct / 100.0;
-    let fill = if side == "long" {
-        price * (1.0 + slip)
-    } else {
-        price * (1.0 - slip)
-    };
-    let mult = instrument.price_unit_value();
-    let unit_notional = fill * mult;
-    let target_notional = (equity * position_size_pct / 100.0).max(0.0);
-    let raw_qty = if unit_notional > 0.0 {
-        target_notional / unit_notional
-    } else {
-        0.0
-    };
-    let qty = instrument.round_qty(raw_qty);
-    if qty <= 0.0 {
-        return None;
+    closed_bars: &mut Vec<i32>,
+) -> bool {
+    if !qty.is_finite() || qty <= 0.0 || !raw_price.is_finite() || raw_price <= 0.0 {
+        return false;
     }
-    let notional = fill * qty * mult;
-    let fee = notional * commission_pct / 100.0;
-    *cash -= fee;
-    if events.len() < 20_000 {
-        events.push(EventRow {
-            ordinal: events.len() as i32 + 1,
-            time,
-            kind: kind.to_string(),
-            is_marker: true,
-            side: side.to_string(),
-            trade_ordinal: Some(ordinal),
-            price: Some(fill),
-            stop_loss,
-            take_profit,
-            qty: Some(qty),
-            message: reason.to_string(),
-            payload: Value::Object(Map::new()),
-        });
+    let slip = req.slippage_pct / 100.0;
+    let fill = if is_buy {
+        raw_price * (1.0 + slip)
+    } else {
+        raw_price * (1.0 - slip)
+    };
+    let mult = req.instrument.price_unit_value();
+    let comm_rate = req.commission_pct / 100.0;
+    let fill_pos_side = if is_buy { "long" } else { "short" };
+    let fill_side_str = if is_buy { "buy" } else { "sell" };
+
+    let action: &str;
+    let mut realized_pnl = 0.0;
+    let mut realized_pnl_pct = 0.0;
+    let total_fee = fill * qty * mult * comm_rate;
+    let event_side: String;
+    let event_kind: &str;
+
+    match position.as_mut() {
+        None => {
+            *cash -= total_fee;
+            *position = Some(OpenPosition {
+                side: fill_pos_side.to_string(),
+                qty,
+                avg_price: fill,
+                entry_fee_remaining: total_fee,
+                stop_loss,
+                take_profit,
+                bars: 0,
+                opened_ts: time.timestamp(),
+            });
+            action = "open";
+            event_side = fill_pos_side.to_string();
+            event_kind = entry_event_kind.unwrap_or("entry_market");
+        }
+        Some(pos) if pos.side == fill_pos_side => {
+            // Scale-in (averaging into existing position).
+            let new_qty = pos.qty + qty;
+            pos.avg_price = (pos.avg_price * pos.qty + fill * qty) / new_qty;
+            pos.qty = new_qty;
+            pos.entry_fee_remaining += total_fee;
+            if stop_loss.is_some() {
+                pos.stop_loss = stop_loss;
+            }
+            if take_profit.is_some() {
+                pos.take_profit = take_profit;
+            }
+            *cash -= total_fee;
+            action = "add";
+            event_side = pos.side.clone();
+            event_kind = entry_event_kind.unwrap_or("entry_market");
+        }
+        Some(pos) => {
+            // Opposite direction: reduce, close, or reverse.
+            let close_qty = qty.min(pos.qty);
+            let rem_qty = (qty - close_qty).max(0.0);
+            let frac = if pos.qty > 0.0 {
+                (close_qty / pos.qty).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let closed_entry_fee = pos.entry_fee_remaining * frac;
+            pos.entry_fee_remaining = (pos.entry_fee_remaining - closed_entry_fee).max(0.0);
+            let close_fee = fill * close_qty * mult * comm_rate;
+            let open_fee = fill * rem_qty * mult * comm_rate;
+            let gross = (fill - pos.avg_price) * close_qty * mult * side_sign(&pos.side);
+            *cash += gross - close_fee - open_fee;
+            realized_pnl = gross - closed_entry_fee - close_fee;
+            let closed_notional = pos.avg_price * close_qty * mult;
+            realized_pnl_pct = if closed_notional > 0.0 {
+                realized_pnl / closed_notional * 100.0
+            } else {
+                0.0
+            };
+            closed_bars.push(pos.bars);
+            event_side = pos.side.clone();
+
+            let remaining_pos = pos.qty - close_qty;
+            if rem_qty > 1e-12 {
+                *position = Some(OpenPosition {
+                    side: fill_pos_side.to_string(),
+                    qty: rem_qty,
+                    avg_price: fill,
+                    entry_fee_remaining: open_fee,
+                    stop_loss,
+                    take_profit,
+                    bars: 0,
+                    opened_ts: time.timestamp(),
+                });
+                action = "reverse";
+                event_kind = entry_event_kind.unwrap_or("entry_market");
+            } else if remaining_pos > 1e-12 {
+                pos.qty = remaining_pos;
+                action = "reduce";
+                event_kind = classify_exit_kind(reason);
+            } else {
+                *position = None;
+                action = "close";
+                event_kind = classify_exit_kind(reason);
+            }
+        }
     }
-    Some(OpenPosition {
-        ordinal,
-        side: side.to_string(),
+
+    let (position_side, position_qty, avg_price, active_sl, active_tp) = match position.as_ref() {
+        Some(p) => (
+            p.side.clone(),
+            p.qty,
+            p.avg_price,
+            p.stop_loss,
+            p.take_profit,
+        ),
+        None => ("flat".to_string(), 0.0, 0.0, None, None),
+    };
+    let sig_ordinal = signals.len() as i32 + 1;
+    signals.push(SignalRow {
+        ordinal: sig_ordinal,
+        time,
+        side: fill_side_str.to_string(),
+        action: action.to_string(),
         qty,
-        entry_time: time,
-        entry_price: fill,
-        entry_reason: reason.to_string(),
-        stop_loss,
-        take_profit,
-        entry_notional: notional,
-        bars: 0,
-        mae_pct: 0.0,
-        mfe_pct: 0.0,
-        entry_ts: time.timestamp(),
-    })
+        price: fill,
+        position_side,
+        position_qty,
+        avg_price,
+        stop_loss: active_sl.or(stop_loss),
+        take_profit: active_tp.or(take_profit),
+        commission: total_fee,
+        realized_pnl,
+        realized_pnl_pct,
+        reason: reason.to_string(),
+    });
+    let payload = if matches!(action, "reduce" | "close" | "reverse") {
+        serde_json::json!({
+            "action": action,
+            "pnl_pct": realized_pnl_pct,
+            "pnl_abs": realized_pnl,
+            "commission": total_fee,
+        })
+    } else {
+        serde_json::json!({"action": action, "commission": total_fee})
+    };
+    push_event(
+        events,
+        time,
+        event_kind,
+        true,
+        &event_side,
+        Some(sig_ordinal),
+        Some(fill),
+        active_sl.or(stop_loss),
+        active_tp.or(take_profit),
+        Some(qty),
+        reason.to_string(),
+        payload,
+    );
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,174 +428,124 @@ enum EntryBarMode {
 
 #[allow(clippy::too_many_arguments)]
 fn check_stops(
-    pos: &mut OpenPosition,
+    position: &mut Option<OpenPosition>,
     bar: &Bar,
     entry_mode: EntryBarMode,
-    commission_pct: f64,
-    slippage_pct: f64,
-    price_unit_value: f64,
+    req: &BacktestRequest,
     cash: &mut f64,
-    trades: &mut Vec<TradeRow>,
+    signals: &mut Vec<SignalRow>,
     events: &mut Vec<EventRow>,
-) -> bool {
+    closed_bars: &mut Vec<i32>,
+) {
+    let Some(pos) = position.as_ref() else {
+        return;
+    };
     if pos.qty <= 0.0 {
-        return false;
+        return;
     }
+    let is_long = pos.side == "long";
+    let close_qty = pos.qty;
 
-    // When a stop/limit entry triggers intrabar (not at bar.open), the bar's
-    // high/low sequence is unknown, so we must not stop out on a wick that may
-    // have occurred *before* the entry filled. `bar.close` is guaranteed to
-    // happen after the fill, so we evaluate MFE/MAE and stops conservatively
-    // against `bar.close` on the entry bar and full `[low, high]` thereafter.
-    if entry_mode == EntryBarMode::FilledIntrabar {
-        let close_move = if pos.side == "long" {
-            (bar.close - pos.entry_price) / pos.entry_price * 100.0
-        } else {
-            (pos.entry_price - bar.close) / pos.entry_price * 100.0
-        };
-        pos.mfe_pct = pos.mfe_pct.max(close_move);
-        pos.mae_pct = pos.mae_pct.min(close_move);
-
+    let hit: Option<(f64, &str)> = if entry_mode == EntryBarMode::FilledIntrabar {
+        // Intrabar stop/limit fill: wick order is unknown, check conservatively on bar.close.
         let sl_hit = pos.stop_loss.is_some_and(|sl| {
-            if pos.side == "long" {
+            if is_long {
                 bar.close <= sl
             } else {
                 bar.close >= sl
             }
         });
         let tp_hit = pos.take_profit.is_some_and(|tp| {
-            if pos.side == "long" {
+            if is_long {
                 bar.close >= tp
             } else {
                 bar.close <= tp
             }
         });
-        if !sl_hit && !tp_hit {
-            return false;
-        }
-        let (exit_price, reason) = if sl_hit {
-            (pos.stop_loss.unwrap(), "STOP_LOSS")
+        if sl_hit {
+            Some((pos.stop_loss.unwrap(), "STOP_LOSS"))
+        } else if tp_hit {
+            Some((pos.take_profit.unwrap(), "TAKE_PROFIT"))
         } else {
-            (pos.take_profit.unwrap(), "TAKE_PROFIT")
-        };
-        apply_exit(
-            pos,
-            exit_price,
-            bar.datetime,
-            reason,
-            commission_pct,
-            slippage_pct,
-            price_unit_value,
-            cash,
-            trades,
-            events,
-        );
-        return true;
-    }
-
-    let (high_move, low_move) = if pos.side == "long" {
-        (
-            (bar.high - pos.entry_price) / pos.entry_price * 100.0,
-            (bar.low - pos.entry_price) / pos.entry_price * 100.0,
-        )
+            None
+        }
     } else {
-        (
-            (pos.entry_price - bar.low) / pos.entry_price * 100.0,
-            (pos.entry_price - bar.high) / pos.entry_price * 100.0,
-        )
-    };
-    pos.mfe_pct = pos.mfe_pct.max(high_move);
-    pos.mae_pct = pos.mae_pct.min(low_move);
-
-    let sl_hit = pos
-        .stop_loss
-        .map(|sl| {
-            if pos.side == "long" {
+        let sl_hit = pos.stop_loss.is_some_and(|sl| {
+            if is_long {
                 bar.low <= sl
             } else {
                 bar.high >= sl
             }
-        })
-        .unwrap_or(false);
-    let tp_hit = pos
-        .take_profit
-        .map(|tp| {
-            if pos.side == "long" {
+        });
+        let tp_hit = pos.take_profit.is_some_and(|tp| {
+            if is_long {
                 bar.high >= tp
             } else {
                 bar.low <= tp
             }
-        })
-        .unwrap_or(false);
-    if !sl_hit && !tp_hit {
-        return false;
-    }
-    let exit_price;
-    let reason;
-    if sl_hit && tp_hit {
-        let gap_tp = match pos.take_profit {
-            Some(tp) => {
-                if pos.side == "long" {
-                    bar.open >= tp
-                } else {
-                    bar.open <= tp
-                }
-            }
-            None => false,
-        };
-        let gap_sl = match pos.stop_loss {
-            Some(sl) => {
-                if pos.side == "long" {
+        });
+        match (sl_hit, tp_hit) {
+            (false, false) => None,
+            (true, true) => {
+                let sl = pos.stop_loss.unwrap();
+                let tp = pos.take_profit.unwrap();
+                let gap_sl = if is_long {
                     bar.open <= sl
                 } else {
                     bar.open >= sl
+                };
+                let gap_tp = if is_long {
+                    bar.open >= tp
+                } else {
+                    bar.open <= tp
+                };
+                if gap_sl {
+                    Some((bar.open, "STOP_LOSS"))
+                } else if gap_tp {
+                    Some((bar.open, "TAKE_PROFIT"))
+                } else {
+                    Some((sl, "STOP_LOSS"))
                 }
             }
-            None => false,
-        };
-        if gap_sl {
-            exit_price = bar.open;
-            reason = "STOP_LOSS";
-        } else if gap_tp {
-            exit_price = bar.open;
-            reason = "TAKE_PROFIT";
-        } else {
-            // Conservative SL-first when both levels lie inside the bar range.
-            exit_price = pos.stop_loss.unwrap();
-            reason = "STOP_LOSS";
+            (true, false) => {
+                let sl = pos.stop_loss.unwrap();
+                let gap = if is_long {
+                    bar.open <= sl
+                } else {
+                    bar.open >= sl
+                };
+                Some((if gap { bar.open } else { sl }, "STOP_LOSS"))
+            }
+            (false, true) => {
+                let tp = pos.take_profit.unwrap();
+                let gap = if is_long {
+                    bar.open >= tp
+                } else {
+                    bar.open <= tp
+                };
+                Some((if gap { bar.open } else { tp }, "TAKE_PROFIT"))
+            }
         }
-    } else if sl_hit {
-        let sl = pos.stop_loss.unwrap();
-        let gap = if pos.side == "long" {
-            bar.open <= sl
-        } else {
-            bar.open >= sl
-        };
-        exit_price = if gap { bar.open } else { sl };
-        reason = "STOP_LOSS";
-    } else {
-        let tp = pos.take_profit.unwrap();
-        let gap = if pos.side == "long" {
-            bar.open >= tp
-        } else {
-            bar.open <= tp
-        };
-        exit_price = if gap { bar.open } else { tp };
-        reason = "TAKE_PROFIT";
+    };
+
+    if let Some((exit_price, reason)) = hit {
+        execute_fill(
+            position,
+            !is_long,
+            close_qty,
+            exit_price,
+            bar.datetime,
+            reason,
+            None,
+            None,
+            None,
+            req,
+            cash,
+            signals,
+            events,
+            closed_bars,
+        );
     }
-    apply_exit(
-        pos,
-        exit_price,
-        bar.datetime,
-        reason,
-        commission_pct,
-        slippage_pct,
-        price_unit_value,
-        cash,
-        trades,
-        events,
-    );
-    true
 }
 
 fn publish_progress(
@@ -558,6 +606,9 @@ struct WorkingOrder {
     order_type: String,
     side: String,
     price: f64,
+    qty: Option<f64>,
+    size_pct: Option<f64>,
+    risk_pct: Option<f64>,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
     reason: String,
@@ -623,6 +674,9 @@ impl WorkingOrder {
             order_type,
             side: sval(action, "side", "long"),
             price,
+            qty: fnum(action, "qty"),
+            size_pct: fnum(action, "size_pct"),
+            risk_pct: fnum(action, "risk_pct"),
             stop_loss: fnum(action, "stop_loss"),
             take_profit: fnum(action, "take_profit"),
             reason: sval(action, "reason", "ENTRY"),
@@ -839,7 +893,6 @@ fn route_on_bar_actions(
                         working_orders.push(ord);
                     }
                 } else {
-                    working_orders.clear();
                     immediate_actions.push(action);
                 }
             }
@@ -978,14 +1031,14 @@ pub fn run_backtest_bars(
     let mut immediate_actions: Vec<Value> = Vec::new();
     let mut working_orders: Vec<WorkingOrder> = Vec::new();
     let mut order_seq = 0u64;
-    let mut trades: Vec<TradeRow> = Vec::new();
+    let mut signals: Vec<SignalRow> = Vec::new();
     let mut events: Vec<EventRow> = Vec::new();
+    let mut closed_bars: Vec<i32> = Vec::new();
     let mut node_trackers: Vec<SegmentTracker> = (0..program.node_count())
         .map(|_| SegmentTracker::new())
         .collect();
     let mut strategy_tracker = SegmentTracker::new();
     let mut drawings_collector = DrawingCollector::new();
-    let mut trade_ordinal = 0i32;
     let mut raw_equity: Vec<RawEquityPoint> = Vec::new();
     let mut peak_equity = req.initial_capital;
     let mut max_dd_pct = 0.0f64;
@@ -1064,9 +1117,9 @@ pub fn run_backtest_bars(
                     if let Some(pos) = position.as_mut() {
                         let buffer = fnum(&action, "buffer_pct").unwrap_or(0.0) / 100.0;
                         let new_sl = if pos.side == "long" {
-                            pos.entry_price * (1.0 + buffer)
+                            pos.avg_price * (1.0 + buffer)
                         } else {
-                            pos.entry_price * (1.0 - buffer)
+                            pos.avg_price * (1.0 - buffer)
                         };
                         let changed = pos.stop_loss.is_none_or(|old| (old - new_sl).abs() > 1e-12);
                         pos.stop_loss = Some(new_sl);
@@ -1077,7 +1130,7 @@ pub fn run_backtest_bars(
                                 "move_sl_be",
                                 true,
                                 &pos.side,
-                                Some(pos.ordinal),
+                                None,
                                 Some(bar.open),
                                 pos.stop_loss,
                                 pos.take_profit,
@@ -1110,7 +1163,7 @@ pub fn run_backtest_bars(
                                 "trail",
                                 true,
                                 &pos.side,
-                                Some(pos.ordinal),
+                                None,
                                 Some(bar.open),
                                 pos.stop_loss,
                                 pos.take_profit,
@@ -1122,7 +1175,20 @@ pub fn run_backtest_bars(
                     }
                 }
                 "exit" => {
-                    if let Some(mut pos) = position.take() {
+                    if let Some(pos) = position.as_ref() {
+                        let is_long = pos.side == "long";
+                        let pos_qty = pos.qty;
+                        let close_qty = if let Some(q) =
+                            fnum(&action, "qty").filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            req.instrument.round_qty(q).min(pos_qty)
+                        } else if let Some(pct) = fnum(&action, "close_pct")
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v < 100.0)
+                        {
+                            req.instrument.round_qty(pos_qty * pct / 100.0).min(pos_qty)
+                        } else {
+                            pos_qty
+                        };
                         let raw_price = fnum(&action, "price").unwrap_or(bar.open);
                         let price = if raw_price.is_finite() {
                             raw_price.clamp(bar.low.min(bar.high), bar.high.max(bar.low))
@@ -1130,50 +1196,62 @@ pub fn run_backtest_bars(
                             bar.open
                         };
                         let reason = sval(&action, "reason", "EXIT");
-                        apply_exit(
-                            &mut pos,
+                        execute_fill(
+                            &mut position,
+                            !is_long,
+                            close_qty,
                             price,
                             bar.datetime,
                             &reason,
-                            req.commission_pct,
-                            req.slippage_pct,
-                            price_unit_value,
+                            None,
+                            None,
+                            None,
+                            req,
                             &mut cash,
-                            &mut trades,
+                            &mut signals,
                             &mut events,
+                            &mut closed_bars,
                         );
                     }
                 }
                 "enter" => {
-                    if position.is_none() && in_window {
+                    if in_window {
                         if let Some((price, fill_kind, at_open)) = try_fill_entry(&action, bar) {
                             let side = sval(&action, "side", "long");
+                            let is_buy = side != "short";
+                            let sl = fnum(&action, "stop_loss");
+                            let tp = fnum(&action, "take_profit");
                             let equity_now = equity_at(&position, bar.open, cash, price_unit_value);
-                            if let Some(pos) = open_position(
-                                &side,
+                            let qty = compute_order_qty(
+                                fnum(&action, "qty"),
+                                fnum(&action, "risk_pct"),
+                                fnum(&action, "size_pct"),
+                                req,
+                                equity_now,
+                                price,
+                                sl,
+                            );
+                            if execute_fill(
+                                &mut position,
+                                is_buy,
+                                qty,
                                 price,
                                 bar.datetime,
                                 &sval(&action, "reason", "ENTRY"),
-                                fnum(&action, "stop_loss"),
-                                fnum(&action, "take_profit"),
-                                equity_now,
-                                req.position_size_pct,
-                                req.commission_pct,
-                                req.slippage_pct,
-                                &req.instrument,
+                                sl,
+                                tp,
+                                Some(fill_kind),
+                                req,
                                 &mut cash,
-                                trade_ordinal + 1,
+                                &mut signals,
                                 &mut events,
-                                fill_kind,
+                                &mut closed_bars,
                             ) {
-                                trade_ordinal += 1;
-                                position = Some(pos);
                                 entry_mode = if at_open {
                                     EntryBarMode::FilledAtOpen
                                 } else {
                                     EntryBarMode::FilledIntrabar
                                 };
-                                working_orders.clear();
                             }
                         }
                     }
@@ -1182,69 +1260,92 @@ pub fn run_backtest_bars(
             }
         }
 
-        if position.is_none() && in_window && !working_orders.is_empty() {
-            let mut filled_idx: Option<usize> = None;
-            let mut filled_oco: Option<String> = None;
+        if in_window && !working_orders.is_empty() {
+            let mut filled_indices: Vec<usize> = Vec::new();
+            let mut cancelled_oco: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut filled_by_oco: HashMap<String, String> = HashMap::new();
             for (oi, order) in working_orders.iter().enumerate() {
+                if order
+                    .oco_group
+                    .as_ref()
+                    .is_some_and(|g| cancelled_oco.contains(g))
+                {
+                    continue;
+                }
                 if let Some((price, fill_kind, at_open)) = order.try_fill(bar) {
+                    let is_buy = order.side != "short";
                     let equity_now = equity_at(&position, bar.open, cash, price_unit_value);
-                    if let Some(pos) = open_position(
-                        &order.side,
+                    let qty = compute_order_qty(
+                        order.qty,
+                        order.risk_pct,
+                        order.size_pct,
+                        req,
+                        equity_now,
+                        price,
+                        order.stop_loss,
+                    );
+                    if execute_fill(
+                        &mut position,
+                        is_buy,
+                        qty,
                         price,
                         bar.datetime,
                         &order.reason,
                         order.stop_loss,
                         order.take_profit,
-                        equity_now,
-                        req.position_size_pct,
-                        req.commission_pct,
-                        req.slippage_pct,
-                        &req.instrument,
+                        Some(fill_kind),
+                        req,
                         &mut cash,
-                        trade_ordinal + 1,
+                        &mut signals,
                         &mut events,
-                        fill_kind,
+                        &mut closed_bars,
                     ) {
-                        trade_ordinal += 1;
-                        position = Some(pos);
                         entry_mode = if at_open {
                             EntryBarMode::FilledAtOpen
                         } else {
                             EntryBarMode::FilledIntrabar
                         };
-                        filled_idx = Some(oi);
-                        filled_oco = order.oco_group.clone();
-                        break;
+                        filled_indices.push(oi);
+                        if let Some(grp) = &order.oco_group {
+                            cancelled_oco.insert(grp.clone());
+                            filled_by_oco.insert(grp.clone(), order.id.clone());
+                        }
                     }
                 }
             }
-            if let Some(fi) = filled_idx {
-                let filled_id = working_orders[fi].id.clone();
-                let remaining = std::mem::take(&mut working_orders);
-                for (oi, ord) in remaining.into_iter().enumerate() {
-                    if oi == fi {
+            if !filled_indices.is_empty() {
+                let mut next_orders = Vec::with_capacity(working_orders.len());
+                for (oi, ord) in working_orders.drain(..).enumerate() {
+                    if filled_indices.contains(&oi) {
                         continue;
                     }
-                    let msg = if filled_oco.is_some() && ord.oco_group == filled_oco {
-                        format!("OCO cancelled {} (filled {})", ord.id, filled_id)
-                    } else {
-                        format!("cancelled {} (position opened)", ord.id)
-                    };
-                    record_order_event(
-                        &mut events,
-                        bar.datetime,
-                        "order_cancelled",
-                        &ord,
-                        msg,
-                        serde_json::json!({
-                            "order_id": ord.id,
-                            "oco_group": ord.oco_group,
-                            "filled_order_id": filled_id,
-                        }),
-                    );
+                    if let Some(grp) = ord
+                        .oco_group
+                        .as_ref()
+                        .filter(|g| cancelled_oco.contains(*g))
+                    {
+                        let filled_id = filled_by_oco.get(grp).cloned().unwrap_or_default();
+                        record_order_event(
+                            &mut events,
+                            bar.datetime,
+                            "order_cancelled",
+                            &ord,
+                            format!("OCO cancelled {} (filled {})", ord.id, filled_id),
+                            serde_json::json!({
+                                "order_id": ord.id,
+                                "oco_group": ord.oco_group,
+                                "filled_order_id": filled_id,
+                            }),
+                        );
+                        continue;
+                    }
+                    next_orders.push(ord);
                 }
-            } else {
-                // Decrement TTL and expire BAR/DAY orders at end of bar/session.
+                working_orders = next_orders;
+            }
+            // Decrement TTL and expire BAR/DAY orders at end of bar/session.
+            if !working_orders.is_empty() {
                 let mut expired = Vec::new();
                 working_orders.retain_mut(|ord| {
                     let mut drop = false;
@@ -1273,30 +1374,21 @@ pub fn run_backtest_bars(
                     );
                 }
             }
-        } else if position.is_some() && !working_orders.is_empty() {
-            working_orders.clear();
         }
 
         // 2. Stops and take-profits on this bar.
-        let mut closed_by_stop = false;
+        check_stops(
+            &mut position,
+            bar,
+            entry_mode,
+            req,
+            &mut cash,
+            &mut signals,
+            &mut events,
+            &mut closed_bars,
+        );
         if let Some(pos) = position.as_mut() {
-            closed_by_stop = check_stops(
-                pos,
-                bar,
-                entry_mode,
-                req.commission_pct,
-                req.slippage_pct,
-                price_unit_value,
-                &mut cash,
-                &mut trades,
-                &mut events,
-            );
-        }
-        if closed_by_stop {
-            position = None;
-        }
-        if let Some(pos) = position.as_mut() {
-            if in_window && pos.entry_ts < bar.ts() {
+            if in_window && pos.opened_ts < bar.ts() {
                 pos.bars += 1;
             }
         }
@@ -1321,7 +1413,8 @@ pub fn run_backtest_bars(
                     serde_json::json!({
                         "side": p.side,
                         "qty": p.qty,
-                        "entry_price": p.entry_price,
+                        "avg_price": p.avg_price,
+                        "entry_price": p.avg_price,
                         "stop_loss": p.stop_loss,
                         "take_profit": p.take_profit,
                         "bars": p.bars,
@@ -1404,19 +1497,25 @@ pub fn run_backtest_bars(
 
     // Close any open position strictly at the last bar inside `[date_from, date_to]`
     // and reconcile final equity, drawdown, daily equity, and monthly returns.
-    if let Some(mut pos) = position.take() {
+    if let Some(pos_ref) = position.as_ref() {
         if let Some(last) = last_in_window_bar {
-            apply_exit(
-                &mut pos,
+            let is_long = pos_ref.side == "long";
+            let close_qty = pos_ref.qty;
+            execute_fill(
+                &mut position,
+                !is_long,
+                close_qty,
                 last.close,
                 last.datetime,
                 "END_OF_TEST",
-                req.commission_pct,
-                req.slippage_pct,
-                price_unit_value,
+                None,
+                None,
+                None,
+                req,
                 &mut cash,
-                &mut trades,
+                &mut signals,
                 &mut events,
+                &mut closed_bars,
             );
             let final_eq = cash;
             if final_eq > peak_equity {
@@ -1473,10 +1572,14 @@ pub fn run_backtest_bars(
     };
     let (sharpe, sortino) =
         compute_daily_sharpe_sortino(&daily_equity, req.initial_capital, annual_days);
-    let wins: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs > 0.0).collect();
-    let losses: Vec<&TradeRow> = trades.iter().filter(|t| t.pnl_abs < 0.0).collect();
-    let gross_profit: f64 = wins.iter().map(|t| t.pnl_abs).sum();
-    let gross_loss: f64 = losses.iter().map(|t| t.pnl_abs.abs()).sum();
+    let closures: Vec<&SignalRow> = signals
+        .iter()
+        .filter(|s| matches!(s.action.as_str(), "reduce" | "close" | "reverse"))
+        .collect();
+    let wins: Vec<&&SignalRow> = closures.iter().filter(|s| s.realized_pnl > 0.0).collect();
+    let losses: Vec<&&SignalRow> = closures.iter().filter(|s| s.realized_pnl < 0.0).collect();
+    let gross_profit: f64 = wins.iter().map(|s| s.realized_pnl).sum();
+    let gross_loss: f64 = losses.iter().map(|s| s.realized_pnl.abs()).sum();
     let profit_factor = if gross_loss > 0.0 {
         gross_profit / gross_loss
     } else if gross_profit > 0.0 {
@@ -1493,22 +1596,28 @@ pub fn run_backtest_bars(
     } else {
         (gross_profit / wins.len() as f64) / (gross_loss / losses.len() as f64)
     };
-    let win_rate = if trades.is_empty() {
+    let win_rate = if closures.is_empty() {
         0.0
     } else {
-        wins.len() as f64 / trades.len() as f64 * 100.0
+        wins.len() as f64 / closures.len() as f64 * 100.0
     };
-    let long_count = trades.iter().filter(|t| t.side == "long").count();
-    let short_count = trades.iter().filter(|t| t.side == "short").count();
-    let avg_trade_pct = if trades.is_empty() {
+    let long_count = signals
+        .iter()
+        .filter(|s| s.side == "buy" && matches!(s.action.as_str(), "open" | "add" | "reverse"))
+        .count();
+    let short_count = signals
+        .iter()
+        .filter(|s| s.side == "sell" && matches!(s.action.as_str(), "open" | "add" | "reverse"))
+        .count();
+    let avg_trade_pct = if closures.is_empty() {
         0.0
     } else {
-        trades.iter().map(|t| t.pnl_pct).sum::<f64>() / trades.len() as f64
+        closures.iter().map(|s| s.realized_pnl_pct).sum::<f64>() / closures.len() as f64
     };
-    let avg_bars = if trades.is_empty() {
+    let avg_bars = if closed_bars.is_empty() {
         0.0
     } else {
-        trades.iter().map(|t| t.bars as f64).sum::<f64>() / trades.len() as f64
+        closed_bars.iter().map(|&b| b as f64).sum::<f64>() / closed_bars.len() as f64
     };
     let exposure_pct = if traded_bars > 0 {
         exposure_bars as f64 / traded_bars as f64 * 100.0
@@ -1535,7 +1644,8 @@ pub fn run_backtest_bars(
         "PROFIT_FACTOR": profit_factor,
         "PAYOFF": payoff,
         "WIN_RATE": win_rate,
-        "TRADE_COUNT": trades.len(),
+        "TRADE_COUNT": closures.len(),
+        "SIGNAL_COUNT": signals.len(),
         "LONG_COUNT": long_count,
         "SHORT_COUNT": short_count,
         "AVG_TRADE_PCT": avg_trade_pct,
@@ -1571,7 +1681,10 @@ pub fn run_backtest_bars(
     let pnl_histogram: Vec<Value> = bins
         .iter()
         .map(|(from, to)| {
-            let count = trades.iter().filter(|t| t.pnl_pct >= *from && t.pnl_pct < *to).count();
+            let count = closures
+                .iter()
+                .filter(|s| s.realized_pnl_pct >= *from && s.realized_pnl_pct < *to)
+                .count();
             serde_json::json!({"from_pct": if from.is_finite() { *from } else { -100.0 }, "to_pct": if to.is_finite() { *to } else { 100.0 }, "count": count})
         })
         .collect();
@@ -1647,6 +1760,7 @@ pub fn run_backtest_bars(
         );
     }
 
+    let trade_count = closures.len();
     Ok(BacktestOutcome {
         kpis,
         equity: Value::Array(equity_points),
@@ -1658,11 +1772,11 @@ pub fn run_backtest_bars(
         wave_segments_truncated,
         drawings: Value::Array(drawings),
         drawings_truncated,
-        trade_count: trades.len(),
+        trade_count,
         net_profit_pct,
         max_drawdown_pct: max_dd_pct,
         sharpe,
-        trades,
+        signals,
         events,
         resolved_deps: Value::Object(resolved_deps),
     })
@@ -1801,7 +1915,7 @@ pub fn execute_backtest_blocking(
 fn equity_at(position: &Option<OpenPosition>, price: f64, cash: f64, price_unit_value: f64) -> f64 {
     match position {
         Some(p) if p.qty > 0.0 => {
-            cash + (price - p.entry_price) * p.qty * price_unit_value * side_sign(&p.side)
+            cash + (price - p.avg_price) * p.qty * price_unit_value * side_sign(&p.side)
         }
         _ => cash,
     }

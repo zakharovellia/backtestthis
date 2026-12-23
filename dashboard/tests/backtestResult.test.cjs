@@ -53,24 +53,44 @@ const payload = {
     { datetime: '2026-01-01T00:00:00Z', equity: 100000, buy_hold_equity: 100000, drawdown_pct: 0 },
     { datetime: '2026-03-01T00:00:00Z', equity: 112500, buy_hold_equity: 105000, drawdown_pct: -3.5 },
   ],
-  trades: [
+  signals: [
     {
-      id: 't1',
+      id: 's1',
       ordinal: 1,
       symbol: 'BTC',
-      side: 'long',
+      time: '2026-01-02T00:00:00Z',
+      side: 'buy',
+      action: 'open',
       qty: 1,
-      entry_time: '2026-01-02T00:00:00Z',
-      entry_price: 100,
-      entry_reason: 'entry_break',
-      exit_time: '2026-01-03T00:00:00Z',
-      exit_price: 110,
-      exit_reason: 'exit_tp',
-      pnl_abs: 10,
-      pnl_pct: 10,
-      bars: 24,
-      mae_pct: -1,
-      mfe_pct: 12,
+      price: 100,
+      position_side: 'long',
+      position_qty: 1,
+      avg_price: 100,
+      stop_loss: 95,
+      take_profit: 110,
+      commission: 0.04,
+      realized_pnl: 0,
+      realized_pnl_pct: 0,
+      reason: 'entry_break',
+    },
+    {
+      id: 's2',
+      ordinal: 2,
+      symbol: 'BTC',
+      time: '2026-01-03T00:00:00Z',
+      side: 'sell',
+      action: 'close',
+      qty: 1,
+      price: 110,
+      position_side: 'flat',
+      position_qty: 0,
+      avg_price: 0,
+      stop_loss: null,
+      take_profit: null,
+      commission: 0.044,
+      realized_pnl: 9.916,
+      realized_pnl_pct: 9.916,
+      reason: 'exit_tp',
     },
   ],
   wave_segments: [
@@ -166,8 +186,11 @@ test('parseBacktestResult normalizes the snake_case payload', () => {
   assert.equal(parsed.kpis.BOGUS, null)
   assert.equal(parsed.equity.length, 2)
   assert.equal(parsed.equity[1].buyHoldEquity, 105000)
-  assert.equal(parsed.trades[0].entryReason, 'entry_break')
-  assert.equal(parsed.trades[0].bars, 24)
+  assert.equal(parsed.signals.length, 2)
+  assert.equal(parsed.signals[0].action, 'open')
+  assert.equal(parsed.signals[0].reason, 'entry_break')
+  assert.equal(parsed.signals[1].action, 'close')
+  assert.equal(parsed.signals[1].realizedPnl, 9.916)
   assert.equal(parsed.waveSegments[0].p2.price, 1.4)
   assert.equal(parsed.waveSegments[0].waveEndPrice, 1.6)
   assert.equal(parsed.waveSegmentsTruncated, true)
@@ -184,7 +207,7 @@ test('parseBacktestResult accepts kpi lists and empty payloads honestly', () => 
   const list = result.parseBacktestResult({ kpis: [{ code: 'SHARPE', value: 1.4 }] })
   assert.equal(list.kpis.SHARPE, 1.4)
   const empty = result.parseBacktestResult(null)
-  assert.deepEqual(empty.trades, [])
+  assert.deepEqual(empty.signals, [])
   assert.deepEqual(empty.waveSegments, [])
   assert.deepEqual(empty.markers, [])
   assert.equal(empty.eventsPage.nextCursor, null)
@@ -274,24 +297,83 @@ test('eventKindCounts and eventGroup classify every kind', () => {
   assert.equal(result.eventGroup('exit_sl'), 'exit')
 })
 
-test('filterTrades and sortTrades control the trade table', () => {
-  const trades = result.parseTrades([
-    { id: 'a', ordinal: 1, side: 'long', entry_time: '2026-01-02T00:00:00Z', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 5, bars: 10 },
-    { id: 'b', ordinal: 2, side: 'short', entry_time: '2026-01-04T00:00:00Z', exit_time: '2026-01-05T00:00:00Z', pnl_pct: -3, bars: 20 },
+test('filterSignals and sortSignals control the signals table', () => {
+  const signals = result.parseSignals([
+    {
+      id: 'a',
+      ordinal: 1,
+      time: '2026-01-02T00:00:00Z',
+      side: 'buy',
+      action: 'open',
+      qty: 10,
+      price: 100,
+      position_side: 'long',
+      position_qty: 10,
+      avg_price: 100,
+      realized_pnl: 0,
+      realized_pnl_pct: 0,
+    },
+    {
+      id: 'b',
+      ordinal: 2,
+      time: '2026-01-03T00:00:00Z',
+      side: 'sell',
+      action: 'close',
+      qty: 10,
+      price: 110,
+      position_side: 'flat',
+      position_qty: 0,
+      avg_price: 0,
+      realized_pnl: 100,
+      realized_pnl_pct: 5,
+    },
+    {
+      id: 'c',
+      ordinal: 3,
+      time: '2026-01-04T00:00:00Z',
+      side: 'buy',
+      action: 'close',
+      qty: 5,
+      price: 105,
+      position_side: 'flat',
+      position_qty: 0,
+      avg_price: 0,
+      realized_pnl: -30,
+      realized_pnl_pct: -3,
+    },
   ])
-  assert.equal(result.filterTrades(trades, { side: 'long', result: 'all' }).length, 1)
-  assert.equal(result.filterTrades(trades, { side: 'all', result: 'loss' }).length, 1)
-  const sorted = result.sortTrades(trades, 'pnlPct', 'desc')
-  assert.equal(sorted[0].id, 'a')
+  assert.equal(result.filterSignals(signals, { side: 'buy', result: 'all' }).length, 2)
+  assert.equal(result.filterSignals(signals, { side: 'all', result: 'win' }).length, 1)
+  assert.equal(result.filterSignals(signals, { side: 'all', result: 'loss' }).length, 1)
+  const sorted = result.sortSignals(signals, 'realizedPnlPct', 'desc')
+  assert.equal(sorted[0].id, 'b')
 })
 
-test('tradesToCsv escapes reasons and keeps the header', () => {
-  const trades = result.parseTrades([
-    { id: 'a', ordinal: 1, symbol: 'BTC', side: 'long', qty: 1, entry_time: '2026-01-02T00:00:00Z', entry_price: 1, entry_reason: 'entry, break', exit_time: '2026-01-03T00:00:00Z', exit_price: 2, exit_reason: 'exit_tp', pnl_abs: 1, pnl_pct: 100, bars: 5 },
+test('signalsToCsv escapes reasons and keeps the header', () => {
+  const signals = result.parseSignals([
+    {
+      id: 'a',
+      ordinal: 1,
+      symbol: 'BTC',
+      time: '2026-01-02T00:00:00Z',
+      side: 'buy',
+      action: 'open',
+      qty: 1,
+      price: 100,
+      position_side: 'long',
+      position_qty: 1,
+      avg_price: 100,
+      stop_loss: 95,
+      take_profit: 110,
+      commission: 0.04,
+      realized_pnl: 0,
+      realized_pnl_pct: 0,
+      reason: 'entry, break',
+    },
   ])
-  const csv = result.tradesToCsv(trades)
+  const csv = result.signalsToCsv(signals)
   const lines = csv.split('\n')
-  assert.equal(lines[0].split(',').length, 15)
+  assert.equal(lines[0].split(',').length, 16)
   assert.ok(lines[1].includes('"entry, break"'))
 })
 
@@ -477,32 +559,30 @@ test('parseMarkerKind and eventGroup support the runtime entry_market marker', (
   assert.equal(counts.entry, 1)
 })
 
-test('tradesToCsv neutralizes formula-leading strings while leaving negative numbers untouched', () => {
-  const trades = result.parseTrades([
+test('signalsToCsv neutralizes formula-leading strings while leaving negative numbers untouched', () => {
+  const signals = result.parseSignals([
     {
       id: 'a',
       ordinal: 1,
       symbol: '=BTC',
-      side: 'long',
+      time: '2026-01-03T00:00:00Z',
+      side: 'sell',
+      action: 'close',
       qty: 1,
-      entry_time: '2026-01-02T00:00:00Z',
-      entry_price: 100,
-      entry_reason: '+cmd\r\nline2',
-      exit_time: '2026-01-03T00:00:00Z',
-      exit_price: 90,
-      exit_reason: '@note',
-      pnl_abs: -10,
-      pnl_pct: -10,
-      bars: 5,
-      mae_pct: -12,
-      mfe_pct: 1,
+      price: 90,
+      position_side: 'flat',
+      position_qty: 0,
+      avg_price: 0,
+      commission: 0.04,
+      realized_pnl: -10,
+      realized_pnl_pct: -10,
+      reason: '+cmd\r\nline2',
     },
   ])
-  const csv = result.tradesToCsv(trades)
+  const csv = result.signalsToCsv(signals)
   assert.ok(csv.includes("'=BTC"))
   assert.ok(csv.includes(`"'+cmd\r\nline2"`))
-  assert.ok(csv.includes("'@note"))
-  assert.ok(csv.includes(',-10,-10,5,-12,1'))
+  assert.ok(csv.includes(',0.04,-10,-10,'))
 })
 
 test('periodRange clamps end-of-month dates cleanly', () => {
@@ -511,24 +591,24 @@ test('periodRange clamps end-of-month dates cleanly', () => {
   assert.deepEqual(result.periodRange('1m', '2026-05-31'), { from: '2026-04-30', to: '2026-05-31' })
 })
 
-test('segmentCoversTime and sortTrades compare timestamps numerically', () => {
+test('segmentCoversTime and sortSignals compare timestamps numerically', () => {
   const seg = result.parseBacktestResult(payload).waveSegments[0]
   assert.equal(result.segmentCoversTime(seg, '2026-01-02T03:00:00+03:00'), true)
   assert.equal(result.segmentCoversTime(seg, '2026-01-02T02:59:59+03:00'), false)
-  const trades = result.parseTrades([
-    { id: 'a', ordinal: 1, side: 'long', entry_time: '2026-01-02T04:00:00+03:00', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 1 },
-    { id: 'b', ordinal: 2, side: 'long', entry_time: '2026-01-02T02:00:00Z', exit_time: '2026-01-03T00:00:00Z', pnl_pct: 0 },
+  const signals = result.parseSignals([
+    { id: 'a', ordinal: 1, time: '2026-01-02T04:00:00+03:00', side: 'sell', action: 'close', realized_pnl: 10, realized_pnl_pct: 1 },
+    { id: 'b', ordinal: 2, time: '2026-01-02T02:00:00Z', side: 'buy', action: 'open', realized_pnl: 0, realized_pnl_pct: 0 },
   ])
   assert.deepEqual(
-    result.sortTrades(trades, 'entryTime', 'asc').map((item) => item.id),
+    result.sortSignals(signals, 'time', 'asc').map((item) => item.id),
     ['a', 'b'],
   )
   assert.deepEqual(
-    result.filterTrades(trades, { side: 'all', result: 'win' }).map((item) => item.id),
+    result.filterSignals(signals, { side: 'all', result: 'win' }).map((item) => item.id),
     ['a'],
   )
   assert.deepEqual(
-    result.filterTrades(trades, { side: 'all', result: 'loss' }).map((item) => item.id),
+    result.filterSignals(signals, { side: 'all', result: 'loss' }).map((item) => item.id),
     [],
   )
 })
@@ -573,46 +653,4 @@ test('selectBacktestStrategyIndicators omits helper primitives when custom segme
     ['krechetov_waves'],
   )
   assert.equal(selected[0].timeframe, '1h')
-})
-
-test('buildBacktestSignals builds a flat chronological signals table with SL/TP and PnL', () => {
-  const trades = result.parseTrades([
-    {
-      id: 't1',
-      ordinal: 1,
-      symbol: 'SBER',
-      side: 'short',
-      qty: 10,
-      entry_time: '2026-03-10T10:00:00Z',
-      entry_price: 300,
-      entry_reason: 'KRECHETOV_TOUCH_SELL',
-      exit_time: '2026-03-10T12:00:00Z',
-      exit_price: 290,
-      exit_reason: 'TAKE_PROFIT',
-      pnl_abs: 100,
-      pnl_pct: 3.33,
-      bars: 120,
-    },
-  ])
-  const markers = result.parseMarkers([
-    {
-      ordinal: 1,
-      time: '2026-03-10T10:00:00Z',
-      kind: 'entry_touch',
-      side: 'short',
-      trade_ordinal: 1,
-      price: 300,
-      stop_loss: 304,
-      take_profit: 290,
-      qty: 10,
-      message: 'KRECHETOV_TOUCH_SELL',
-    },
-  ])
-  const signals = result.buildBacktestSignals(trades, markers, 'SBER')
-  assert.equal(signals.length, 2)
-  assert.equal(signals[0].action, 'SELL')
-  assert.equal(signals[0].stopLoss, 304)
-  assert.equal(signals[0].takeProfit, 290)
-  assert.equal(signals[1].action, 'TP')
-  assert.equal(signals[1].pnlPct, 3.33)
 })

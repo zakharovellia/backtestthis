@@ -917,6 +917,7 @@ return M
         date_to: bars[5].datetime,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -944,8 +945,8 @@ return M
         outcome.trade_count, 1,
         "stop order must persist until bar 4 breaks 105"
     );
-    assert_eq!(outcome.trades[0].entry_time, bars[4].datetime);
-    assert!((outcome.trades[0].entry_price - 105.0).abs() < 1e-6);
+    assert_eq!(outcome.signals[0].time, bars[4].datetime);
+    assert!((outcome.signals[0].price - 105.0).abs() < 1e-6);
 }
 
 #[test]
@@ -1000,6 +1001,7 @@ return M
         date_to: bars[24].datetime,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -1028,7 +1030,7 @@ return M
         "pre-window replay should warm up state before date_from"
     );
     assert!(
-        outcome.trades[0].entry_time >= req.date_from,
+        outcome.signals[0].time >= req.date_from,
         "no trades may open before date_from"
     );
 }
@@ -1104,6 +1106,7 @@ return M
         date_to: bars.last().unwrap().datetime,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -1220,6 +1223,7 @@ return M
         date_to: bars.last().unwrap().datetime,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -1389,6 +1393,7 @@ fn test_req(
         date_to: to,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -1495,25 +1500,27 @@ return M
     let outcome =
         crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
     assert_eq!(outcome.trade_count, 1);
-    let tr = &outcome.trades[0];
-    assert_eq!(tr.qty, 1.0, "must buy 1 whole futures contract");
-    assert!((tr.entry_price - 3.200).abs() < 1e-9);
-    assert!((tr.exit_price - 3.300).abs() < 1e-9);
+    assert_eq!(outcome.signals.len(), 2);
+    let entry_sig = &outcome.signals[0];
+    let exit_sig = &outcome.signals[1];
+    assert_eq!(entry_sig.qty, 1.0, "must buy 1 whole futures contract");
+    assert!((entry_sig.price - 3.200).abs() < 1e-9);
+    assert!((exit_sig.price - 3.300).abs() < 1e-9);
     let expected_entry_notional = 3.200 * 1.0 * 8490.0;
     let expected_exit_notional = 3.300 * 1.0 * 8490.0;
     let expected_gross = (3.300 - 3.200) * 1.0 * 8490.0;
     let expected_fee = (expected_entry_notional + expected_exit_notional) * 0.001;
     let expected_pnl = expected_gross - expected_fee;
     assert!(
-        (tr.pnl_abs - expected_pnl).abs() < 1e-6,
+        (exit_sig.realized_pnl - expected_pnl).abs() < 1e-6,
         "pnl_abs={} want {}",
-        tr.pnl_abs,
+        exit_sig.realized_pnl,
         expected_pnl
     );
     assert!(
-        (tr.pnl_pct - expected_pnl / expected_entry_notional * 100.0).abs() < 1e-6,
+        (exit_sig.realized_pnl_pct - expected_pnl / expected_entry_notional * 100.0).abs() < 1e-6,
         "pnl_pct={}",
-        tr.pnl_pct
+        exit_sig.realized_pnl_pct
     );
     // Mark-to-market on bar 2 (close 3.250): cash(100_000 - entry_fee) + 0.050 * 8490
     let eq_bar2 = outcome.equity.as_array().unwrap()[2]["equity"]
@@ -1985,6 +1992,7 @@ return M
         date_to: m1_bars.last().unwrap().datetime,
         initial_capital: 100_000.0,
         position_size_pct: 10.0,
+        risk_pct: None,
         commission_pct: 0.0,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -2000,7 +2008,7 @@ return M
         outcome.trade_count, 1,
         "1D SMA(3) from external_daily_bars must fire on M1 bar 0 without needing 4320 M1 bars"
     );
-    assert_eq!(outcome.trades[0].entry_reason, "D1_SMA_READY");
+    assert_eq!(outcome.signals[0].reason, "D1_SMA_READY");
     assert_eq!(outcome.resolved_deps["timeframe"], json!("1min"));
 }
 
@@ -2301,7 +2309,7 @@ return M
     let outcome =
         crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
     assert_eq!(outcome.trade_count, 1);
-    assert_eq!(outcome.trades[0].entry_reason, "PRE_CLEARING_H1");
+    assert_eq!(outcome.signals[0].reason, "PRE_CLEARING_H1");
 }
 
 #[test]
@@ -2664,14 +2672,14 @@ return M
         crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
     assert_eq!(outcome.trade_count, 1);
     assert!(
-        (outcome.trades[0].entry_price - 105.0).abs() < 1e-9,
+        (outcome.signals[0].price - 105.0).abs() < 1e-9,
         "market entry must fill at next bar.open (105), got {}",
-        outcome.trades[0].entry_price
+        outcome.signals[0].price
     );
     assert!(
-        (outcome.trades[0].exit_price - 112.0).abs() < 1e-9,
+        (outcome.signals[1].price - 112.0).abs() < 1e-9,
         "exit price must clamp to bar.high (112), got {}",
-        outcome.trades[0].exit_price
+        outcome.signals[1].price
     );
     let exit_ev = outcome
         .events
@@ -2738,13 +2746,13 @@ return M
     let outcome =
         crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
     assert_eq!(outcome.trade_count, 1);
-    assert_eq!(outcome.trades[0].entry_time, bars[1].datetime);
+    assert_eq!(outcome.signals[0].time, bars[1].datetime);
     assert_eq!(
-        outcome.trades[0].exit_time, bars[2].datetime,
+        outcome.signals[1].time, bars[2].datetime,
         "must stop out on bar 2, not on bar 1's ambiguous wick"
     );
-    assert_eq!(outcome.trades[0].exit_reason, "STOP_LOSS");
-    assert!((outcome.trades[0].exit_price - 101.0).abs() < 1e-9);
+    assert_eq!(outcome.signals[1].reason, "STOP_LOSS");
+    assert!((outcome.signals[1].price - 101.0).abs() < 1e-9);
 }
 
 #[test]
@@ -2809,7 +2817,7 @@ return M
     let outcome =
         crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
     assert_eq!(outcome.trade_count, 1);
-    assert_eq!(outcome.trades[0].entry_reason, "OCO_L");
+    assert_eq!(outcome.signals[0].reason, "OCO_L");
     assert!(outcome
         .events
         .iter()
@@ -2887,6 +2895,7 @@ return M
         date_to: bars[3].datetime,
         initial_capital: 100_000.0,
         position_size_pct: 50.0,
+        risk_pct: None,
         commission_pct: 0.5,
         slippage_pct: 0.0,
         warmup_bars: None,
@@ -2900,10 +2909,10 @@ return M
             .unwrap();
     assert_eq!(outcome.trade_count, 1);
     assert_eq!(
-        outcome.trades[0].exit_time, bars[3].datetime,
+        outcome.signals[1].time, bars[3].datetime,
         "END_OF_TEST must close strictly at last bar <= date_to"
     );
-    assert!((outcome.trades[0].exit_price - 106.0).abs() < 1e-9);
+    assert!((outcome.signals[1].price - 106.0).abs() < 1e-9);
     let eot_ev = outcome
         .events
         .iter()
@@ -3107,5 +3116,202 @@ fn downsample_equity_minmax_preserves_peaks_and_troughs() {
     assert_eq!(
         min_eq, 60_000.0,
         "drawdown trough must survive downsampling"
+    );
+}
+
+#[test]
+fn flat_signals_averaging_partial_close_and_pnl_reconciliation() {
+    let strategy = r#"
+local M = {}
+function M.init(ctx) return { n = 0 } end
+function M.on_bar(state, bar, ctx)
+    state.n = state.n + 1
+    if state.n == 1 then
+        ctx:enter_market({ side = "long", qty = 2, reason = "OPEN_2" })
+    elseif state.n == 2 then
+        -- Scale-in / average up at next bar open (110) -> pos qty=4, avg=105
+        ctx:enter_market({ side = "long", qty = 2, reason = "ADD_2" })
+    elseif state.n == 3 then
+        local pos = ctx:position()
+        assert(pos ~= nil and pos.qty == 4 and math.abs(pos.avg_price - 105.0) < 1e-9,
+            "expected qty=4 avg=105")
+        -- Partial close 50% at next bar open (120) -> qty=2, pos=2 @ 105
+        ctx:exit_market({ close_pct = 50, reason = "PARTIAL_50" })
+    elseif state.n == 4 then
+        local pos = ctx:position()
+        assert(pos ~= nil and pos.qty == 2 and math.abs(pos.avg_price - 105.0) < 1e-9,
+            "expected qty=2 avg=105 after partial close")
+        ctx:exit_market({ reason = "CLOSE_REST" })
+    end
+end
+return M
+"#;
+    let opens = [99.0, 100.0, 110.0, 120.0, 115.0, 115.0];
+    let mut bars: Vec<Bar> = opens
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(2026, 2, 10, 10, i as u32, 0).unwrap(),
+                p,
+                p + 1.0,
+                p - 1.0,
+                p,
+                100.0,
+            )
+        })
+        .collect();
+    crate::model::annotate_bars(&mut bars, 60);
+    let mut program = Program::build_strategy(
+        ArtifactResolver::new(None, None, HashMap::new()),
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let mut req = test_req("TEST", bars[0].datetime, bars.last().unwrap().datetime);
+    req.commission_pct = 0.1;
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
+    assert_eq!(outcome.signals.len(), 4);
+    assert_eq!(outcome.signals[0].action, "open");
+    assert_eq!(outcome.signals[0].position_qty, 2.0);
+    assert_eq!(outcome.signals[1].action, "add");
+    assert_eq!(outcome.signals[1].position_qty, 4.0);
+    assert!((outcome.signals[1].avg_price - 105.0).abs() < 1e-9);
+    assert_eq!(outcome.signals[2].action, "reduce");
+    assert_eq!(outcome.signals[2].side, "sell");
+    assert_eq!(outcome.signals[2].qty, 2.0);
+    assert_eq!(outcome.signals[2].position_qty, 2.0);
+    assert_eq!(outcome.signals[3].action, "close");
+    assert_eq!(outcome.signals[3].position_side, "flat");
+    assert_eq!(outcome.signals[3].position_qty, 0.0);
+
+    // Sum of realized_pnl across flat signals must match NET_PROFIT exactly!
+    let sum_realized: f64 = outcome.signals.iter().map(|s| s.realized_pnl).sum();
+    let net_profit = outcome.kpis["NET_PROFIT"].as_f64().unwrap();
+    assert!(
+        (sum_realized - net_profit).abs() < 1e-6,
+        "sum realized_pnl={sum_realized} != net_profit={net_profit}"
+    );
+}
+
+#[test]
+fn enter_opposite_side_reverses_position_in_one_signal() {
+    let strategy = r#"
+local M = {}
+function M.init(ctx) return { n = 0 } end
+function M.on_bar(state, bar, ctx)
+    state.n = state.n + 1
+    if state.n == 1 then
+        ctx:enter_market({ side = "long", qty = 2, reason = "LONG_2" })
+    elseif state.n == 2 then
+        -- Sell 5 against long 2 -> closes long 2 (+20) and opens short 3 at 110
+        ctx:enter_market({ side = "short", qty = 5, reason = "REV_SHORT_3" })
+    elseif state.n == 3 then
+        ctx:exit_market({ reason = "COVER" })
+    end
+end
+return M
+"#;
+    let opens = [99.0, 100.0, 110.0, 105.0, 105.0];
+    let mut bars: Vec<Bar> = opens
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            Bar::new(
+                Utc.with_ymd_and_hms(2026, 2, 10, 10, i as u32, 0).unwrap(),
+                p,
+                p + 1.0,
+                p - 1.0,
+                p,
+                100.0,
+            )
+        })
+        .collect();
+    crate::model::annotate_bars(&mut bars, 60);
+    let mut program = Program::build_strategy(
+        ArtifactResolver::new(None, None, HashMap::new()),
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let req = test_req("TEST", bars[0].datetime, bars.last().unwrap().datetime);
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
+    assert_eq!(outcome.signals.len(), 3);
+    assert_eq!(outcome.signals[1].action, "reverse");
+    assert_eq!(outcome.signals[1].side, "sell");
+    assert_eq!(outcome.signals[1].qty, 5.0);
+    assert_eq!(outcome.signals[1].position_side, "short");
+    assert_eq!(outcome.signals[1].position_qty, 3.0);
+    assert!((outcome.signals[1].realized_pnl - 20.0).abs() < 1e-9);
+    assert!((outcome.signals[2].realized_pnl - 15.0).abs() < 1e-9);
+    assert!((outcome.kpis["NET_PROFIT"].as_f64().unwrap() - 35.0).abs() < 1e-9);
+}
+
+#[test]
+fn risk_pct_sizing_computes_qty_from_stop_distance_and_caps_leverage() {
+    let strategy = r#"
+local M = {}
+function M.init(ctx) return { n = 0 } end
+function M.on_bar(state, bar, ctx)
+    state.n = state.n + 1
+    if state.n == 1 then
+        -- Entry at 100, SL at 96 (dist=4), capital=100_000, risk_pct=2% (2_000) -> qty=500
+        ctx:enter_market({ side = "long", stop_loss = 96.0, reason = "RISK_NORMAL" })
+    elseif state.n == 2 then
+        ctx:exit_market({ reason = "FLAT" })
+    elseif state.n == 3 then
+        -- Tight SL 99.99 (dist=0.01 -> raw 200_000) must be capped at 10x leverage (10_000)
+        ctx:enter_market({ side = "long", stop_loss = 99.99, reason = "RISK_CAPPED" })
+    elseif state.n == 4 then
+        ctx:exit_market({ reason = "FLAT2" })
+    end
+end
+return M
+"#;
+    let mut bars: Vec<Bar> = (0..6)
+        .map(|i| {
+            Bar::new(
+                Utc.with_ymd_and_hms(2026, 2, 10, 10, i as u32, 0).unwrap(),
+                100.0,
+                100.5,
+                100.0,
+                100.0,
+                100.0,
+            )
+        })
+        .collect();
+    crate::model::annotate_bars(&mut bars, 60);
+    let mut program = Program::build_strategy(
+        ArtifactResolver::new(None, None, HashMap::new()),
+        "1min",
+        strategy,
+        Map::new(),
+        Map::new(),
+        0,
+        50,
+        5000,
+    )
+    .unwrap();
+    let mut req = test_req("TEST", bars[0].datetime, bars.last().unwrap().datetime);
+    req.risk_pct = Some(2.0);
+    req.instrument.lot_size = Some(1.0);
+    let outcome =
+        crate::engine::run_backtest_bars(&mut program, &bars, &req, 60, |_, _, _| Ok(())).unwrap();
+    assert_eq!(outcome.signals[0].qty, 500.0, "2% of 100k / dist 4 = 500");
+    assert_eq!(
+        outcome.signals[2].qty, 10_000.0,
+        "10x leverage cap = 100k * 10 / 100 = 10_000"
     );
 }

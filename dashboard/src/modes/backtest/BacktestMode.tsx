@@ -11,7 +11,7 @@ import {
   type BacktestResult,
   type BacktestRun,
   type BacktestRunSummary,
-  type BacktestTrade,
+  type BacktestSignal,
   type EventFilterState,
   type EventsPage,
   type StartBacktestPayload,
@@ -61,9 +61,8 @@ import {
 import { BacktestProgress } from './BacktestProgress'
 import { BatchResultsDashboard } from './BatchResultsDashboard'
 import { BatchTradeDrill } from './BatchTradeDrill'
-import type { BatchTrade } from './batchResult'
+import type { BatchSignal } from './batchResult'
 import { ResultsDashboard } from './ResultsDashboard'
-import { TradeBreakdown } from './TradeBreakdown'
 import { NewStrategyModal } from './NewStrategyModal'
 import { EditStrategyVersionModal } from './EditStrategyVersionModal'
 import { StrategyBank } from './StrategyBank'
@@ -82,7 +81,7 @@ import {
   quoteWindowBounds,
   resultIsCurrent,
   runInProgress,
-  tradesToCsv,
+  signalsToCsv,
   type PeriodPreset,
   type QuoteWindowNotice,
 } from './backtestResult'
@@ -102,6 +101,7 @@ function summaryFromRun(run: BacktestRun): BacktestRunSummary {
   const {
     initialCapital: _initialCapital,
     positionSizePct: _positionSizePct,
+    riskPct: _riskPct,
     commissionPct: _commissionPct,
     slippagePct: _slippagePct,
     paramsSnapshot: _paramsSnapshot,
@@ -119,6 +119,7 @@ function runFromSummary(summary: BacktestRunSummary): BacktestRun {
     ...summary,
     initialCapital: 0,
     positionSizePct: 0,
+    riskPct: null,
     commissionPct: 0,
     slippagePct: 0,
     paramsSnapshot: { strategy: {}, indicators: {} },
@@ -261,6 +262,7 @@ export function BacktestMode({
     dateTo: initialRange.to,
     capital: '1000000',
     positionSize: '100',
+    riskPct: '',
     commission: '0.04',
     slippage: '0.02',
   }))
@@ -322,10 +324,9 @@ export function BacktestMode({
   const [launchError, setLaunchError] = useState<string | null>(null)
   const [pollError, setPollError] = useState<string | null>(null)
   const [focusTime, setFocusTime] = useState<string | null>(null)
-  const [selectedTradeOrdinal, setSelectedTradeOrdinal] = useState<number | null>(null)
+  const [selectedSignalOrdinal, setSelectedSignalOrdinal] = useState<number | null>(null)
   const [selectedEventOrdinal, setSelectedEventOrdinal] = useState<number | null>(null)
-  const [selectedTrade, setSelectedTrade] = useState<BacktestTrade | null>(null)
-  const [drillTrade, setDrillTrade] = useState<BatchTrade | null>(null)
+  const [drillSignal, setDrillSignal] = useState<BatchSignal | null>(null)
 
   const [filters, setFilters] = useState<BankFilters>(DEFAULT_BANK_FILTERS)
   const [tab, setTab] = useState<BankTab>('rating')
@@ -714,9 +715,8 @@ export function BacktestMode({
       setQuotesNotice(null)
       setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
       setEventFilter({ groups: [], side: 'all', query: '' })
-      setSelectedTrade(null)
-      setDrillTrade(null)
-      setSelectedTradeOrdinal(null)
+      setDrillSignal(null)
+      setSelectedSignalOrdinal(null)
       setSelectedEventOrdinal(null)
       setFocusTime(null)
       batchIdRef.current = null
@@ -817,8 +817,8 @@ export function BacktestMode({
     setLoadingMoreEvents(false)
     setLaunchError(null)
     setPollError(null)
-    setSelectedTrade(null)
-    setSelectedTradeOrdinal(null)
+    setDrillSignal(null)
+    setSelectedSignalOrdinal(null)
     setSelectedEventOrdinal(null)
     setFocusTime(null)
     clearRunParam()
@@ -866,8 +866,8 @@ export function BacktestMode({
     setQuotesNotice(null)
     setEventsPage({ items: [], total: 0, limit: 100, nextCursor: null })
     setEventFilter({ groups: [], side: 'all', query: '' })
-    setSelectedTrade(null)
-    setSelectedTradeOrdinal(null)
+    setDrillSignal(null)
+    setSelectedSignalOrdinal(null)
     setSelectedEventOrdinal(null)
     setFocusTime(null)
     batchIdRef.current = null
@@ -905,6 +905,7 @@ export function BacktestMode({
         ...summary,
         initialCapital: payload.initialCapital,
         positionSizePct: payload.positionSizePct,
+        riskPct: payload.riskPct ?? null,
         commissionPct: payload.commissionPct,
         slippagePct: payload.slippagePct,
         paramsSnapshot: {
@@ -940,6 +941,7 @@ export function BacktestMode({
   const runBacktest = async () => {
     if (running) return
     if (!form.versionHash || !launchInstruments.length) return
+    const parsedRiskPct = Number(form.riskPct)
     const payload: StartBacktestPayload = {
       versionHash: form.versionHash,
       instruments: instrumentPayload(launchInstruments),
@@ -948,6 +950,7 @@ export function BacktestMode({
       dateTo: form.dateTo,
       initialCapital: Number(form.capital) || 0,
       positionSizePct: Number(form.positionSize) || 0,
+      riskPct: Number.isFinite(parsedRiskPct) && parsedRiskPct > 0 ? parsedRiskPct : undefined,
       commissionPct: Number(form.commission) || 0,
       slippagePct: Number(form.slippage) || 0,
       strategyParams: toParamPayload(strategyParams, strategyParamKinds),
@@ -971,6 +974,7 @@ export function BacktestMode({
       dateTo: run.dateTo,
       initialCapital: run.initialCapital,
       positionSizePct: run.positionSizePct,
+      riskPct: run.riskPct && run.riskPct > 0 ? run.riskPct : undefined,
       commissionPct: run.commissionPct,
       slippagePct: run.slippagePct,
       strategyParams: run.paramsSnapshot.strategy,
@@ -1037,9 +1041,8 @@ export function BacktestMode({
       setLoadingResults(false)
       setLoadingMoreEvents(false)
       setPollError(null)
-      setSelectedTrade(null)
-      setDrillTrade(null)
-      setSelectedTradeOrdinal(null)
+      setDrillSignal(null)
+      setSelectedSignalOrdinal(null)
       setSelectedEventOrdinal(null)
       setFocusTime(null)
       clearRunParam()
@@ -1127,39 +1130,33 @@ export function BacktestMode({
     setSelectedEventOrdinal(event.ordinal)
     setFocusTime(event.time)
     if (event.tradeOrdinal !== null) {
-      setSelectedTradeOrdinal(event.tradeOrdinal)
+      setSelectedSignalOrdinal(event.tradeOrdinal)
     }
   }
 
-  const selectTradeOrdinal = (ordinal: number | null) => {
-    setSelectedTradeOrdinal(ordinal)
+  const selectSignalOrdinal = (ordinal: number | null) => {
+    setSelectedSignalOrdinal(ordinal)
     if (ordinal === null || !result) return
-    const trade = result.trades.find((item) => item.ordinal === ordinal)
-    if (trade) setFocusTime(trade.entryTime)
+    const sig = result.signals.find((item) => item.ordinal === ordinal)
+    if (sig) setFocusTime(sig.time)
   }
 
-  const openTrade = (trade: BacktestTrade) => {
-    setSelectedTrade(trade)
-    setSelectedTradeOrdinal(trade.ordinal)
-    setFocusTime(trade.entryTime)
-  }
-
-  const selectedTradeIndex = selectedTrade && result
-    ? result.trades.findIndex((trade) => trade.ordinal === selectedTrade.ordinal)
-    : -1
-
-  const stepTrade = (direction: -1 | 1) => {
-    if (!result || selectedTradeIndex < 0) return
-    const next = (selectedTradeIndex + direction + result.trades.length) % result.trades.length
-    const trade = result.trades[next]
-    setSelectedTrade(trade)
-    setSelectedTradeOrdinal(trade.ordinal)
-    setFocusTime(trade.entryTime)
+  const openSignal = (signal: BacktestSignal) => {
+    if (!result) return
+    setSelectedSignalOrdinal(signal.ordinal)
+    setFocusTime(signal.time)
+    setDrillSignal({
+      ...signal,
+      key: `${result.run.runId}:${signal.ordinal}`,
+      runId: result.run.runId,
+      symbol: signal.symbol || result.run.symbol,
+      exchange: result.run.exchange,
+    })
   }
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (selectedTrade || !result || newOpen || detailId || editTarget || showBatch) return
+      if (drillSignal || !result || newOpen || detailId || editTarget || showBatch) return
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       const target = event.target as HTMLElement | null
       if (
@@ -1171,30 +1168,30 @@ export function BacktestMode({
       ) {
         return
       }
-      if (!result.trades.length) return
-      const index = result.trades.findIndex((trade) => trade.ordinal === selectedTradeOrdinal)
+      if (!result.signals.length) return
+      const index = result.signals.findIndex((sig) => sig.ordinal === selectedSignalOrdinal)
       const next =
         index < 0
           ? event.key === 'ArrowRight'
             ? 0
-            : result.trades.length - 1
-          : (index + (event.key === 'ArrowRight' ? 1 : -1) + result.trades.length) %
-            result.trades.length
-      const trade = result.trades[next]
-      setSelectedTradeOrdinal(trade.ordinal)
-      setFocusTime(trade.entryTime)
+            : result.signals.length - 1
+          : (index + (event.key === 'ArrowRight' ? 1 : -1) + result.signals.length) %
+            result.signals.length
+      const sig = result.signals[next]
+      setSelectedSignalOrdinal(sig.ordinal)
+      setFocusTime(sig.time)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [result, selectedTrade, selectedTradeOrdinal, newOpen, detailId, editTarget, showBatch])
+  }, [result, drillSignal, selectedSignalOrdinal, newOpen, detailId, editTarget, showBatch])
 
   const exportCsv = () => {
     if (!result) return
-    const blob = new Blob([tradesToCsv(result.trades)], { type: 'text/csv;charset=utf-8' })
+    const blob = new Blob([signalsToCsv(result.signals)], { type: 'text/csv;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `backtest-${activeRun?.symbol ?? 'trades'}.csv`
+    link.download = `backtest-${activeRun?.symbol ?? 'signals'}.csv`
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
@@ -1442,13 +1439,13 @@ export function BacktestMode({
               onCancel={() => void cancelRun(activeRun as BacktestRun)}
               onRetry={() => void retryActiveRun(activeRun as BacktestRun)}
             />
-          ) : showResults && drillTrade && result ? (
+          ) : showResults && drillSignal && result ? (
             <BatchTradeDrill
-              trade={drillTrade}
+              signal={drillSignal}
               versionHash={result.run.versionHash}
               runResult={result}
               indicatorOverrides={activeRun?.paramsSnapshot?.indicators}
-              onBack={() => setDrillTrade(null)}
+              onBack={() => setDrillSignal(null)}
             />
           ) : showResults ? (
             <ResultsDashboard
@@ -1466,9 +1463,9 @@ export function BacktestMode({
               onSelectEvent={selectEvent}
               selectedEventOrdinal={selectedEventOrdinal}
               focusTime={focusTime}
-              selectedTradeOrdinal={selectedTradeOrdinal}
-              onSelectTrade={selectTradeOrdinal}
-              onOpenTrade={openTrade}
+              selectedSignalOrdinal={selectedSignalOrdinal}
+              onSelectSignal={selectSignalOrdinal}
+              onOpenSignal={openSignal}
               onExportCsv={() => exportCsv()}
               onRunLive={runLive}
               symbolActive={activeSymbolActive}
@@ -1508,27 +1505,6 @@ export function BacktestMode({
           )}
         </div>
       </div>
-
-      {selectedTrade && result ? (
-        <TradeBreakdown
-          trade={selectedTrade}
-          index={selectedTradeIndex}
-          total={result.trades.length}
-          onPrev={() => stepTrade(-1)}
-          onNext={() => stepTrade(1)}
-          onOpenCharts={() => {
-            setDrillTrade({
-              ...selectedTrade,
-              key: `${result.run.runId}:${selectedTrade.ordinal}`,
-              runId: result.run.runId,
-              symbol: selectedTrade.symbol || result.run.symbol,
-              exchange: result.run.exchange,
-            })
-            setSelectedTrade(null)
-          }}
-          onClose={() => setSelectedTrade(null)}
-        />
-      ) : null}
 
       <NewStrategyModal
         open={newOpen}

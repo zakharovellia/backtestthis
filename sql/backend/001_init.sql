@@ -620,6 +620,7 @@ CREATE TABLE IF NOT EXISTS backtestthis.backtest_runs (
     date_to timestamptz NOT NULL,
     initial_capital double precision NOT NULL CHECK (initial_capital > 0),
     position_size_pct double precision NOT NULL CHECK (position_size_pct > 0),
+    risk_pct double precision CHECK (risk_pct IS NULL OR (risk_pct > 0 AND risk_pct <= 100)),
     commission_pct double precision NOT NULL DEFAULT 0 CHECK (commission_pct >= 0),
     slippage_pct double precision NOT NULL DEFAULT 0 CHECK (slippage_pct >= 0),
     params_snapshot jsonb NOT NULL DEFAULT '{}',
@@ -673,22 +674,23 @@ CREATE TABLE IF NOT EXISTS backtestthis.backtest_reports (
     drawings_truncated boolean NOT NULL DEFAULT false
 );
 
-CREATE TABLE IF NOT EXISTS backtestthis.backtest_trades (
+CREATE TABLE IF NOT EXISTS backtestthis.backtest_signals (
     run_id uuid NOT NULL REFERENCES backtestthis.backtest_runs (id) ON DELETE CASCADE,
     ordinal integer NOT NULL,
-    side text NOT NULL CHECK (side IN ('long', 'short')),
+    "time" timestamptz NOT NULL,
+    side text NOT NULL CHECK (side IN ('buy', 'sell')),
+    action text NOT NULL CHECK (action IN ('open', 'add', 'reduce', 'close', 'reverse')),
     qty double precision NOT NULL,
-    entry_time timestamptz NOT NULL,
-    entry_price double precision NOT NULL,
-    entry_reason text NOT NULL DEFAULT '',
-    exit_time timestamptz NOT NULL,
-    exit_price double precision NOT NULL,
-    exit_reason text NOT NULL DEFAULT '',
-    pnl_abs double precision NOT NULL,
-    pnl_pct double precision NOT NULL,
-    bars integer,
-    mae_pct double precision,
-    mfe_pct double precision,
+    price double precision NOT NULL,
+    position_side text NOT NULL CHECK (position_side IN ('flat', 'long', 'short')),
+    position_qty double precision NOT NULL DEFAULT 0,
+    avg_price double precision NOT NULL DEFAULT 0,
+    stop_loss double precision,
+    take_profit double precision,
+    commission double precision NOT NULL DEFAULT 0,
+    realized_pnl double precision NOT NULL DEFAULT 0,
+    realized_pnl_pct double precision NOT NULL DEFAULT 0,
+    reason text NOT NULL DEFAULT '',
     PRIMARY KEY (run_id, ordinal)
 );
 
@@ -1321,7 +1323,10 @@ ALTER TABLE backtestthis.strategy_generations
     DROP COLUMN IF EXISTS timeframe;
 
 ALTER TABLE backtestthis.backtest_runs
-    ADD COLUMN IF NOT EXISTS timeframe text;
+    ADD COLUMN IF NOT EXISTS timeframe text,
+    ADD COLUMN IF NOT EXISTS risk_pct double precision CHECK (risk_pct IS NULL OR (risk_pct > 0 AND risk_pct <= 100));
+
+DROP TABLE IF EXISTS backtestthis.backtest_trades;
 
 ALTER TABLE backtestthis.strategy_runtime
     DROP COLUMN IF EXISTS timeframe;

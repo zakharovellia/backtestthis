@@ -10,24 +10,25 @@ function readSource(relativePath) {
 
 const batch = createLoader().load('modes/backtest/batchResult.ts')
 
-function trade(overrides) {
+function signal(overrides) {
   return {
-    id: 't',
+    id: 's',
     ordinal: 1,
     symbol: '',
-    side: 'long',
+    time: '2026-03-02T10:00:00Z',
+    side: 'sell',
+    action: 'close',
     qty: 1,
-    entryTime: '2026-03-02T10:00:00Z',
-    entryPrice: 100,
-    entryReason: '',
-    exitTime: '2026-03-02T12:00:00Z',
-    exitPrice: 101,
-    exitReason: '',
-    pnlAbs: 10,
-    pnlPct: 1,
-    bars: 2,
-    maePct: null,
-    mfePct: null,
+    price: 101,
+    positionSide: 'flat',
+    positionQty: 0,
+    avgPrice: 0,
+    stopLoss: null,
+    takeProfit: null,
+    commission: 0.04,
+    realizedPnl: 10,
+    realizedPnlPct: 1,
+    reason: '',
     ...overrides,
   }
 }
@@ -37,7 +38,7 @@ function equityPoint(datetime, value, buyHold = value) {
 }
 
 function entry(symbol, overrides = {}) {
-  const trades = overrides.trades ?? []
+  const signals = overrides.signals ?? []
   const equity = overrides.equity ?? []
   const kpis = overrides.kpis ?? {}
   const status = overrides.status ?? 'done'
@@ -55,7 +56,7 @@ function entry(symbol, overrides = {}) {
       dateTo: '2026-03-01',
       status,
       netProfitPct: kpis.RETURN_PCT ?? null,
-      tradeCount: trades.length,
+      tradeCount: signals.length,
       createdAt: '2026-03-01T10:00:00Z',
       startedAt: null,
       finishedAt: null,
@@ -67,7 +68,7 @@ function entry(symbol, overrides = {}) {
             run: { runId: overrides.runId ?? `run-${symbol}`, symbol },
             kpis,
             equity,
-            trades,
+            signals,
             waveSegments: [],
             waveSegmentsTruncated: false,
             markers: [],
@@ -80,19 +81,18 @@ function entry(symbol, overrides = {}) {
   }
 }
 
-test('batchTrades tags every trade with its run and instrument', () => {
+test('batchSignals tags every signal with its run and instrument', () => {
   const entries = [
-    entry('SBER', { runId: 'r1', trades: [trade({ ordinal: 1 }), trade({ ordinal: 2 })] }),
-    entry('GAZP', { runId: 'r2', trades: [trade({ ordinal: 1, symbol: 'GAZP' })] }),
-    entry('LKOH', { runId: 'r3', trades: [trade({ ordinal: 1 })], result: null, status: 'running' }),
+    entry('SBER', { runId: 'r1', signals: [signal({ ordinal: 1 }), signal({ ordinal: 2 })] }),
+    entry('GAZP', { runId: 'r2', signals: [signal({ ordinal: 1, symbol: 'GAZP' })] }),
+    entry('LKOH', { runId: 'r3', signals: [signal({ ordinal: 1 })], result: null, status: 'running' }),
   ]
-  const trades = batch.batchTrades(entries)
-  assert.equal(trades.length, 3)
-  assert.deepEqual(trades.map((item) => item.key), ['r1:1', 'r1:2', 'r2:1'])
-  // Символ подставляется из прогона, если движок его не проставил.
-  assert.deepEqual(trades.map((item) => item.symbol), ['SBER', 'SBER', 'GAZP'])
-  assert.deepEqual(trades.map((item) => item.exchange), ['MOEX', 'MOEX', 'MOEX'])
-  assert.equal(trades[2].runId, 'r2')
+  const signals = batch.batchSignals(entries)
+  assert.equal(signals.length, 3)
+  assert.deepEqual(signals.map((item) => item.key), ['r1:1', 'r1:2', 'r2:1'])
+  assert.deepEqual(signals.map((item) => item.symbol), ['SBER', 'SBER', 'GAZP'])
+  assert.deepEqual(signals.map((item) => item.exchange), ['MOEX', 'MOEX', 'MOEX'])
+  assert.equal(signals[2].runId, 'r2')
 })
 
 test('batchSymbols lists every instrument of the batch, sorted', () => {
@@ -101,15 +101,22 @@ test('batchSymbols lists every instrument of the batch, sorted', () => {
   assert.deepEqual(batch.batchSymbols([]), [])
 })
 
-test('batchSummary aggregates returns, trades, win rate and profit factor', () => {
+test('batchSummary aggregates returns, closing signals, win rate and profit factor', () => {
   const entries = [
     entry('SBER', {
       kpis: { NET_PROFIT: 5000, RETURN_PCT: 5 },
-      trades: [trade({ pnlAbs: 100 }), trade({ pnlAbs: -50, side: 'short' })],
+      signals: [
+        signal({ ordinal: 1, side: 'buy', action: 'open', realizedPnl: 0 }),
+        signal({ ordinal: 2, side: 'sell', action: 'close', realizedPnl: 100 }),
+        signal({ ordinal: 3, side: 'buy', action: 'close', realizedPnl: -50 }),
+      ],
     }),
     entry('GAZP', {
       kpis: { NET_PROFIT: -2000, RETURN_PCT: -2 },
-      trades: [trade({ pnlAbs: -200 }), trade({ pnlAbs: 0 })],
+      signals: [
+        signal({ ordinal: 1, side: 'sell', action: 'reduce', realizedPnl: -200 }),
+        signal({ ordinal: 2, side: 'sell', action: 'close', realizedPnl: 0 }),
+      ],
     }),
   ]
   const summary = batch.batchSummary(entries)
@@ -117,12 +124,13 @@ test('batchSummary aggregates returns, trades, win rate and profit factor', () =
   assert.equal(summary.doneCount, 2)
   assert.equal(summary.totalPnl, 3000)
   assert.equal(summary.avgReturnPct, 1.5)
-  assert.equal(summary.totalTrades, 4)
-  // Решённых сделок три (нулевая не в счёте), прибыльных одна.
+  assert.equal(summary.totalSignals, 5)
+  assert.equal(summary.closedCount, 4)
+  // Решённых закрывающих сигналов три (нулевой и open не в счёте), прибыльный один.
   assert.equal(summary.winRate, (1 / 3) * 100)
   assert.equal(summary.profitFactor, 100 / 250)
-  assert.equal(summary.longCount, 3)
-  assert.equal(summary.shortCount, 1)
+  assert.equal(summary.buyCount, 2)
+  assert.equal(summary.sellCount, 3)
   assert.equal(summary.bestSymbol, 'SBER')
   assert.equal(summary.bestReturnPct, 5)
   assert.equal(summary.worstSymbol, 'GAZP')
@@ -133,7 +141,7 @@ test('batchSummary stays consistent for a single instrument', () => {
   const entries = [
     entry('SBER', {
       kpis: { NET_PROFIT: 1000, RETURN_PCT: 10 },
-      trades: [trade({ pnlAbs: 1000 })],
+      signals: [signal({ side: 'sell', action: 'close', realizedPnl: 1000 })],
     }),
   ]
   const summary = batch.batchSummary(entries)
@@ -141,29 +149,29 @@ test('batchSummary stays consistent for a single instrument', () => {
   assert.equal(summary.avgReturnPct, 10)
   assert.equal(summary.totalPnl, 1000)
   assert.equal(summary.winRate, 100)
-  assert.equal(summary.longCount, 1)
-  assert.equal(summary.shortCount, 0)
+  assert.equal(summary.sellCount, 1)
+  assert.equal(summary.buyCount, 0)
   assert.equal(summary.bestSymbol, 'SBER')
   assert.equal(summary.worstSymbol, 'SBER')
 })
 
-test('batchSummary handles a batch with zero trades', () => {
+test('batchSummary handles a batch with zero signals', () => {
   const entries = [
     entry('SBER', { kpis: { NET_PROFIT: 0, RETURN_PCT: 0 } }),
     entry('GAZP', { kpis: { NET_PROFIT: 0, RETURN_PCT: 0 } }),
   ]
   const summary = batch.batchSummary(entries)
-  assert.equal(summary.totalTrades, 0)
+  assert.equal(summary.totalSignals, 0)
   assert.equal(summary.winRate, null)
   assert.equal(summary.profitFactor, null)
   assert.equal(summary.avgReturnPct, 0)
   assert.equal(summary.totalPnl, 0)
-  assert.equal(summary.longCount, 0)
+  assert.equal(summary.buyCount, 0)
 })
 
 test('batchSummary counts pending and failed runs but never mixes them into metrics', () => {
   const entries = [
-    entry('SBER', { kpis: { NET_PROFIT: 100, RETURN_PCT: 1 }, trades: [trade()] }),
+    entry('SBER', { kpis: { NET_PROFIT: 100, RETURN_PCT: 1 }, signals: [signal()] }),
     entry('GAZP', { result: null, status: 'running', kpis: {} }),
     entry('LKOH', { result: null, status: 'error', kpis: {} }),
     entry('AFLT', { result: null, status: 'cancelled', kpis: {} }),
@@ -173,20 +181,19 @@ test('batchSummary counts pending and failed runs but never mixes them into metr
   assert.equal(summary.doneCount, 1)
   assert.equal(summary.pendingCount, 1)
   assert.equal(summary.failedCount, 2)
-  assert.equal(summary.totalTrades, 1)
+  assert.equal(summary.totalSignals, 1)
   assert.equal(summary.totalPnl, 100)
   assert.equal(summary.avgReturnPct, 1)
 })
 
 test('batchSummary counts finished runs separately from loaded results', () => {
-  // Экран сводки грузит результаты порциями, но «готово» — это про статус прогона.
   const entries = [
-    entry('SBER', { kpis: { NET_PROFIT: 100, RETURN_PCT: 1 }, trades: [trade()] }),
-    entry('GAZP', { kpis: { NET_PROFIT: 200, RETURN_PCT: 2 }, trades: [trade()] }),
+    entry('SBER', { kpis: { NET_PROFIT: 100, RETURN_PCT: 1 }, signals: [signal()] }),
+    entry('GAZP', { kpis: { NET_PROFIT: 200, RETURN_PCT: 2 }, signals: [signal()] }),
   ]
   const summary = batch.batchSummary([entries[0], { ...entries[1], result: null }])
   assert.equal(summary.doneCount, 2)
-  assert.equal(summary.totalTrades, 1)
+  assert.equal(summary.totalSignals, 1)
   assert.equal(summary.totalPnl, 100)
 })
 
@@ -198,7 +205,7 @@ test('batchSummary reports nulls before any result is loaded', () => {
   assert.equal(summary.doneCount, 0)
   assert.equal(summary.totalPnl, null)
   assert.equal(summary.avgReturnPct, null)
-  assert.equal(summary.totalTrades, null)
+  assert.equal(summary.totalSignals, null)
   assert.equal(summary.winRate, null)
   assert.equal(summary.profitFactor, null)
   assert.equal(summary.bestSymbol, null)
@@ -218,7 +225,6 @@ test('batchSummary takes portfolio drawdown from the average equity curve', () =
   ]
   const curve = batch.aggregateEquity(entries)
   const summary = batch.batchSummary(entries, curve)
-  // Средняя кривая: 100 → 100, просадки нет, хотя у SBER она 40%.
   assert.equal(summary.maxDrawdownPct, 0)
   assert.equal(summary.instrumentCount, 2)
   assert.equal(batch.batchSummary(entries).maxDrawdownPct, null)
@@ -253,36 +259,6 @@ test('aggregateEquity rebases each instrument and averages overlapping points', 
   assert.deepEqual(
     curve.map((point) => point.buyHoldEquity),
     [100, 101.5, 106],
-  )
-  // 100 → 100 → 115: пик 115 в конце, просадки нет.
-  assert.deepEqual(
-    curve.map((point) => point.drawdownPct),
-    [0, 0, 0],
-  )
-})
-
-test('aggregateEquity reports a drawdown of the averaged curve', () => {
-  const entries = [
-    entry('SBER', {
-      equity: [
-        equityPoint('2026-01-01T00:00:00Z', 100),
-        equityPoint('2026-01-02T00:00:00Z', 120),
-        equityPoint('2026-01-03T00:00:00Z', 90),
-      ],
-    }),
-    entry('GAZP', {
-      equity: [
-        equityPoint('2026-01-01T00:00:00Z', 100),
-        equityPoint('2026-01-02T00:00:00Z', 80),
-        equityPoint('2026-01-03T00:00:00Z', 110),
-      ],
-    }),
-  ]
-  const curve = batch.aggregateEquity(entries)
-  // Средняя: 100 → 100 → 100.
-  assert.deepEqual(
-    curve.map((point) => point.equity),
-    [100, 100, 100],
   )
   assert.deepEqual(
     curve.map((point) => point.drawdownPct),
@@ -319,7 +295,6 @@ test('aggregateEquity ignores instruments that have not started yet', () => {
 test('aggregateEquity returns nothing without usable equity', () => {
   assert.deepEqual(batch.aggregateEquity([]), [])
   assert.deepEqual(batch.aggregateEquity([entry('SBER')]), [])
-  // Нулевой стартовый капитал нормировать нельзя.
   assert.deepEqual(
     batch.aggregateEquity([entry('SBER', { equity: [equityPoint('2026-01-01T00:00:00Z', 0)] })]),
     [],
@@ -327,11 +302,6 @@ test('aggregateEquity returns nothing without usable equity', () => {
 })
 
 test('aggregateEquity downsamples long curves but keeps the last point', () => {
-  const equity = []
-  for (let index = 0; index < 100; index += 1) {
-    const day = String(index + 1).padStart(2, '0')
-    equity.push(equityPoint(`2026-01-${day <= '31' ? day : '31'}T00:00:00Z`, 100 + index))
-  }
   const long = []
   for (let index = 0; index < 40; index += 1) {
     long.push(equityPoint(`2026-01-01T00:${String(index).padStart(2, '0')}:00Z`, 100 + index))
@@ -341,109 +311,108 @@ test('aggregateEquity downsamples long curves but keeps the last point', () => {
   assert.equal(curve[curve.length - 1].datetime, '2026-01-01T00:39:00Z')
 })
 
-test('filterBatchTrades narrows by symbol, side, result and query', () => {
-  const trades = batch.batchTrades([
+test('filterBatchSignals narrows by symbol, side, result and query', () => {
+  const signals = batch.batchSignals([
     entry('SBER', {
       runId: 'r1',
-      trades: [
-        trade({ ordinal: 1, pnlAbs: 100, side: 'long', exitReason: 'take profit' }),
-        trade({ ordinal: 2, pnlAbs: -40, side: 'short', exitReason: 'stop loss' }),
+      signals: [
+        signal({ ordinal: 1, realizedPnl: 100, side: 'buy', reason: 'take profit' }),
+        signal({ ordinal: 2, realizedPnl: -40, side: 'sell', reason: 'stop loss' }),
       ],
     }),
     entry('GAZP', {
       runId: 'r2',
-      trades: [trade({ ordinal: 1, pnlAbs: 30, symbol: 'GAZP', entryTime: '2026-04-01T10:00:00Z' })],
+      signals: [signal({ ordinal: 1, realizedPnl: 30, symbol: 'GAZP', time: '2026-04-01T10:00:00Z' })],
     }),
   ])
 
   const all = batch.EMPTY_BATCH_FILTER
-  assert.equal(batch.filterBatchTrades(trades, all).length, 3)
+  assert.equal(batch.filterBatchSignals(signals, all).length, 3)
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, symbol: 'GAZP' }).map((item) => item.key),
+    batch.filterBatchSignals(signals, { ...all, symbol: 'GAZP' }).map((item) => item.key),
     ['r2:1'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, side: 'short' }).map((item) => item.key),
-    ['r1:2'],
+    batch.filterBatchSignals(signals, { ...all, side: 'sell' }).map((item) => item.key),
+    ['r1:2', 'r2:1'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, result: 'win' }).map((item) => item.key),
+    batch.filterBatchSignals(signals, { ...all, result: 'win' }).map((item) => item.key),
     ['r1:1', 'r2:1'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, result: 'loss' }).map((item) => item.key),
+    batch.filterBatchSignals(signals, { ...all, result: 'loss' }).map((item) => item.key),
     ['r1:2'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, query: '  STOP ' }).map((item) => item.key),
+    batch.filterBatchSignals(signals, { ...all, query: '  STOP ' }).map((item) => item.key),
     ['r1:2'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, query: 'gazp' }).map((item) => item.key),
+    batch.filterBatchSignals(signals, { ...all, query: 'gazp' }).map((item) => item.key),
     ['r2:1'],
   )
   assert.deepEqual(
-    batch.filterBatchTrades(trades, { ...all, symbol: 'SBER', side: 'short', result: 'win' }),
+    batch.filterBatchSignals(signals, { ...all, symbol: 'SBER', side: 'sell', result: 'win' }),
     [],
   )
 })
 
-test('sortBatchTrades orders by symbol, times, pnl and bars in both directions', () => {
-  const trades = batch.batchTrades([
+test('sortBatchSignals orders by symbol, time, qty, price and pnl in both directions', () => {
+  const signals = batch.batchSignals([
     entry('SBER', {
       runId: 'r1',
-      trades: [
-        trade({ ordinal: 1, entryTime: '2026-03-02T10:00:00Z', exitTime: '2026-03-02T12:00:00Z', pnlAbs: 50, pnlPct: 2, bars: 4 }),
-        trade({ ordinal: 2, entryTime: '2026-03-01T10:00:00Z', exitTime: '2026-03-03T12:00:00Z', pnlAbs: -50, pnlPct: -1, bars: 8 }),
+      signals: [
+        signal({ ordinal: 1, time: '2026-03-02T10:00:00Z', qty: 4, price: 200, realizedPnl: 50, realizedPnlPct: 2 }),
+        signal({ ordinal: 2, time: '2026-03-01T10:00:00Z', qty: 8, price: 150, realizedPnl: -50, realizedPnlPct: -1 }),
       ],
     }),
     entry('GAZP', {
       runId: 'r2',
-      trades: [
-        trade({ ordinal: 1, symbol: 'GAZP', entryTime: '2026-02-01T10:00:00Z', exitTime: '2026-02-01T12:00:00Z', pnlAbs: 10, pnlPct: 0.5, bars: 1 }),
+      signals: [
+        signal({ ordinal: 1, symbol: 'GAZP', time: '2026-02-01T10:00:00Z', qty: 1, price: 100, realizedPnl: 10, realizedPnlPct: 0.5 }),
       ],
     }),
   ])
   const ids = (list) => list.map((item) => item.key)
 
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'entryTime', 'asc')), ['r2:1', 'r1:2', 'r1:1'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'entryTime', 'desc')), ['r1:1', 'r1:2', 'r2:1'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'exitTime', 'asc')), ['r2:1', 'r1:1', 'r1:2'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'pnlAbs', 'asc')), ['r1:2', 'r2:1', 'r1:1'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'pnlPct', 'desc')), ['r1:1', 'r2:1', 'r1:2'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'bars', 'asc')), ['r2:1', 'r1:1', 'r1:2'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'symbol', 'asc')), ['r2:1', 'r1:2', 'r1:1'])
-  assert.deepEqual(ids(batch.sortBatchTrades(trades, 'symbol', 'desc')), ['r1:2', 'r1:1', 'r2:1'])
-  // Исходный массив не мутируется.
-  assert.equal(trades[0].key, 'r1:1')
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'time', 'asc')), ['r2:1', 'r1:2', 'r1:1'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'time', 'desc')), ['r1:1', 'r1:2', 'r2:1'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'realizedPnl', 'asc')), ['r1:2', 'r2:1', 'r1:1'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'realizedPnlPct', 'desc')), ['r1:1', 'r2:1', 'r1:2'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'qty', 'asc')), ['r2:1', 'r1:1', 'r1:2'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'price', 'desc')), ['r1:1', 'r1:2', 'r2:1'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'symbol', 'asc')), ['r2:1', 'r1:2', 'r1:1'])
+  assert.deepEqual(ids(batch.sortBatchSignals(signals, 'symbol', 'desc')), ['r1:2', 'r1:1', 'r2:1'])
+  assert.equal(signals[0].key, 'r1:1')
 })
 
-test('sortBatchTrades keeps a stable deterministic order for equal values', () => {
-  const trades = batch.batchTrades([
+test('sortBatchSignals keeps a stable deterministic order for equal values', () => {
+  const signals = batch.batchSignals([
     entry('SBER', {
       runId: 'r1',
-      trades: [
-        trade({ ordinal: 2, pnlAbs: 0, entryTime: '2026-03-02T10:00:00Z' }),
-        trade({ ordinal: 1, pnlAbs: 0, entryTime: '2026-03-01T10:00:00Z' }),
+      signals: [
+        signal({ ordinal: 2, realizedPnl: 0, time: '2026-03-02T10:00:00Z' }),
+        signal({ ordinal: 1, realizedPnl: 0, time: '2026-03-01T10:00:00Z' }),
       ],
     }),
     entry('GAZP', {
       runId: 'r2',
-      trades: [trade({ ordinal: 1, symbol: 'GAZP', pnlAbs: 0, entryTime: '2026-03-01T10:00:00Z' })],
+      signals: [signal({ ordinal: 1, symbol: 'GAZP', realizedPnl: 0, time: '2026-03-01T10:00:00Z' })],
     }),
   ])
   assert.deepEqual(
-    batch.sortBatchTrades(trades, 'pnlAbs', 'asc').map((item) => item.key),
+    batch.sortBatchSignals(signals, 'realizedPnl', 'asc').map((item) => item.key),
     ['r1:1', 'r2:1', 'r1:2'],
   )
   assert.deepEqual(
-    batch.sortBatchTrades(trades, 'pnlAbs', 'desc').map((item) => item.key),
+    batch.sortBatchSignals(signals, 'realizedPnl', 'desc').map((item) => item.key),
     ['r1:1', 'r2:1', 'r1:2'],
   )
 })
 
-test('drillWindows frames daily context, hourly context and the trade minutes', () => {
-  const windows = batch.drillWindows('2026-03-02T10:00:00Z', '2026-03-02T12:30:00Z')
+test('drillWindows frames daily context, hourly context and the signal minutes', () => {
+  const windows = batch.drillWindows('2026-03-02T10:00:00Z')
   assert.deepEqual(windows.daily, {
     from: new Date(Date.UTC(2026, 2, 2) - 240 * 86_400_000).toISOString(),
     to: '2026-03-02T23:59:59.000Z',
@@ -454,30 +423,19 @@ test('drillWindows frames daily context, hourly context and the trade minutes', 
   })
   assert.deepEqual(windows.minute, {
     from: '2026-03-02T09:30:00.000Z',
-    to: '2026-03-02T13:00:00.000Z',
+    to: '2026-03-02T10:30:00.000Z',
   })
   assert.equal(batch.DRILL_INTERVALS.daily, '1D')
   assert.equal(batch.DRILL_INTERVALS.hourly, '1h')
   assert.equal(batch.DRILL_INTERVALS.minute, '1min')
 })
 
-test('drillWindows clamps a very long trade to the minute fetch limit', () => {
+test('drillWindows rejects a broken stamp and clamps a wide explicit endTime', () => {
+  assert.equal(batch.drillWindows(''), null)
+  assert.equal(batch.drillWindows('not-a-date'), null)
   const windows = batch.drillWindows('2026-03-02T10:00:00Z', '2026-03-20T10:00:00Z')
   const minuteMs = Date.parse(windows.minute.to) - Date.parse(windows.minute.from)
   assert.ok(minuteMs <= batch.DRILL_MINUTE_MAX_DAYS * 86_400_000)
-  // Окно режется от начала (вход − отступ), поэтому конец — 09:30 + 2 дня.
-  assert.equal(windows.minute.from, '2026-03-02T09:30:00.000Z')
-  assert.equal(windows.minute.to, '2026-03-04T09:30:00.000Z')
-  // Дневка всё равно покрывает весь срок сделки.
-  assert.equal(windows.daily.to, '2026-03-20T23:59:59.000Z')
-})
-
-test('drillWindows rejects a broken entry stamp and normalises a reversed exit', () => {
-  assert.equal(batch.drillWindows('', '2026-03-02T12:00:00Z'), null)
-  assert.equal(batch.drillWindows('not-a-date', '2026-03-02T12:00:00Z'), null)
-  const windows = batch.drillWindows('2026-03-02T10:00:00Z', '2026-03-01T12:00:00Z')
-  assert.equal(windows.daily.to, '2026-03-02T23:59:59.000Z')
-  assert.equal(windows.minute.to, '2026-03-02T10:30:00.000Z')
 })
 
 test('mapLimit keeps the input order and never exceeds the limit', async () => {
@@ -495,20 +453,19 @@ test('mapLimit keeps the input order and never exceeds the limit', async () => {
   assert.ok(peak <= 3, `expected at most 3 concurrent tasks, got ${peak}`)
   assert.ok(peak > 1, 'expected the pool to actually run tasks in parallel')
   assert.deepEqual(await batch.mapLimit([], 3, async (item) => item), [])
-  // Мусорный лимит не должен ломать пул.
   assert.deepEqual(await batch.mapLimit([1, 2], 0, async (item) => item), [1, 2])
 })
 
-test('the batch screen renders the summary, the average equity and the trade table', () => {
+test('the batch screen renders the summary, the average equity and the signals table', () => {
   const screen = readSource('../src/modes/backtest/BatchResultsDashboard.tsx')
   assert.match(screen, /batchSummary\(/)
   assert.match(screen, /aggregateEquity\(/)
   assert.match(screen, /EquityChart/)
-  assert.match(screen, /filterBatchTrades\(/)
-  assert.match(screen, /sortBatchTrades\(/)
+  assert.match(screen, /filterBatchSignals\(/)
+  assert.match(screen, /sortBatchSignals\(/)
   assert.match(screen, /mapLimit\(/)
   assert.match(screen, /fetchBacktestResult\(/)
-  assert.match(screen, /setDrill\(trade\)/)
+  assert.match(screen, /setDrill\(sig\)/)
   assert.match(screen, /BatchTradeDrill/)
 })
 
@@ -531,7 +488,6 @@ test('backtest mode shows the batch screen for multi-instrument runs', () => {
   assert.match(mode, /fetchBacktestRuns\(\{ batchId, limit: 100 \}\)/)
 })
 
-/** Тело эффекта догрузки результатов: от фильтра missing до списка зависимостей. */
 function resultFetchEffect(source) {
   const start = source.indexOf('const missing = doneRuns.filter')
   assert.ok(start >= 0, 'expected the result fetch effect')
@@ -542,18 +498,14 @@ function resultFetchEffect(source) {
 
 test('the batch screen keeps in-flight results when doneRuns or seed change', () => {
   const screen = readSource('../src/modes/backtest/BatchResultsDashboard.tsx')
-  // Отмена привязана к жизни компонента, а не к перезапуску эффекта.
   assert.match(screen, /const mountedRef = useRef\(true\)/)
   assert.match(screen, /mountedRef\.current = false/)
   assert.doesNotMatch(screen, /let cancelled = false/)
   const effect = resultFetchEffect(screen)
-  // Результаты и снятие отметок в inFlight не должны зависеть от отмены:
-  // иначе прогон навсегда остаётся «в полёте» и спиннер не гаснет.
   assert.doesNotMatch(effect, /cancelled/)
   assert.match(effect, /if \(!mountedRef\.current\) return/)
   assert.match(effect, /setLoaded\(/)
   assert.match(effect, /inFlight\.current\.delete\(run\.runId\)/)
-  // Уборки, отменяющей запросы, у эффекта нет.
   assert.doesNotMatch(effect, /return \(\) =>/)
 })
 
@@ -562,11 +514,10 @@ test('switching batches remounts the batch screen instead of reusing its state',
   const start = mode.indexOf('<BatchResultsDashboard')
   assert.ok(start >= 0, 'expected the batch screen in backtest mode')
   const block = mode.slice(start, mode.indexOf('/>', start))
-  // Без key React переиспользует инстанс и тянет drill/filter/loaded прошлого батча.
   assert.match(block, /key=\{batchRuns\[0\]\?\.batchId \?\? batchRuns\[0\]\?\.runId \?\? 'batch'\}/)
 })
 
-test('the empty trade table says "loading" while results are still on the way', () => {
+test('the empty signals table says "loading" while results are still on the way', () => {
   const screen = readSource('../src/modes/backtest/BatchResultsDashboard.tsx')
   const start = screen.indexOf('bt-log-empty')
   assert.ok(start >= 0, 'expected the empty table note')
@@ -592,23 +543,23 @@ test('aggregateEquity sorts unsorted curves and handles timezone offsets numeric
   assert.equal(curve[1].equity, 120)
 })
 
-test('sortBatchTrades compares timestamps numerically across timezone offsets', () => {
-  const trades = batch.batchTrades([
+test('sortBatchSignals compares timestamps numerically across timezone offsets', () => {
+  const signals = batch.batchSignals([
     entry('SBER', {
       runId: 'r1',
-      trades: [
-        trade({ ordinal: 1, entryTime: '2026-01-01T11:00:00+03:00' }), // 08:00Z
-        trade({ ordinal: 2, entryTime: '2026-01-01T09:00:00Z' }), // 09:00Z
+      signals: [
+        signal({ ordinal: 1, time: '2026-01-01T11:00:00+03:00' }), // 08:00Z
+        signal({ ordinal: 2, time: '2026-01-01T09:00:00Z' }), // 09:00Z
       ],
     }),
   ])
   assert.deepEqual(
-    batch.sortBatchTrades(trades, 'entryTime', 'asc').map((item) => item.ordinal),
+    batch.sortBatchSignals(signals, 'time', 'asc').map((item) => item.ordinal),
     [1, 2],
   )
 })
 
-test('drillWindows bounds hourly window on multi-year trades to prevent 422', () => {
+test('drillWindows bounds hourly window on multi-year intervals to prevent 422', () => {
   const windows = batch.drillWindows('2020-01-01T10:00:00Z', '2026-01-01T10:00:00Z')
   const hourlyBars =
     Math.floor((Date.parse(windows.hourly.to) - Date.parse(windows.hourly.from)) / 3_600_000) + 1

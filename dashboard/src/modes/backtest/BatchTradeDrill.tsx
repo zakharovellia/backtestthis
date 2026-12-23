@@ -1,6 +1,6 @@
-// Разбор сделки батча или одиночного прогона: дневка и часовик слева, минутка
+// Разбор сигнала батча или одиночного прогона: дневка и часовик слева, минутка
 // справа — тем же компонентом PriceChart и той же раскладкой, что и на вкладке «День».
-// Отображает маркеры и уровни входа/выхода (и SL/TP), волны и индикаторы стратегии + графика.
+// Отображает маркеры сигналов, уровни цены/средней/SL/TP, волны и индикаторы стратегии.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BacktestResult, WaveSegment } from '@/api/backtest'
 import {
@@ -44,9 +44,9 @@ import {
 } from '@/modes/day/graphIndicators'
 import { useSettings } from '@/settings/SettingsContext'
 import type { GraphIndicatorSetting, IndicatorTimeframe } from '@/settings/settings'
-import { formatPercent, formatPrice, formatUtcTime } from './backtestFormat'
-import { selectBacktestStrategyIndicators } from './backtestResult'
-import { DRILL_INTERVALS, drillWindows, type BatchTrade, type TimeWindow } from './batchResult'
+import { formatNumber, formatPercent, formatPrice, formatSignedNumber, formatUtcTime } from './backtestFormat'
+import { isClosingSignal, selectBacktestStrategyIndicators } from './backtestResult'
+import { DRILL_INTERVALS, drillWindows, type BatchSignal, type TimeWindow } from './batchResult'
 import '@/modes/day/day.css'
 
 type PaneKey = 'daily' | 'hourly' | 'minute'
@@ -74,7 +74,7 @@ const LOADING: Record<PaneKey, PaneStatus> = {
 }
 
 interface BatchTradeDrillProps {
-  trade: BatchTrade
+  signal: BatchSignal
   versionHash?: string | null
   runResult?: BacktestResult | null
   indicatorOverrides?: Record<string, Record<string, unknown>>
@@ -99,17 +99,8 @@ function waveSegmentToIndicatorSegment(seg: WaveSegment): IndicatorSeriesSegment
   }
 }
 
-function exitTag(reason: string): string {
-  const upper = reason.toUpperCase()
-  if (upper.includes('STOP_LOSS') || upper === 'SL') return 'SL'
-  if (upper.includes('TAKE_PROFIT') || upper === 'TP') return 'TP'
-  if (upper.includes('SESSION')) return 'EOD'
-  if (upper.includes('END_OF_TEST')) return 'END'
-  return 'EXIT'
-}
-
 export function BatchTradeDrill({
-  trade,
+  signal,
   versionHash,
   runResult,
   indicatorOverrides,
@@ -117,10 +108,7 @@ export function BatchTradeDrill({
 }: BatchTradeDrillProps) {
   const { t, locale } = useI18n()
   const { settings, update } = useSettings()
-  const windows = useMemo(
-    () => drillWindows(trade.entryTime, trade.exitTime),
-    [trade.entryTime, trade.exitTime],
-  )
+  const windows = useMemo(() => drillWindows(signal.time), [signal.time])
   const [quotes, setQuotes] = useState<Record<PaneKey, Quote[]>>(NO_QUOTES)
   const [status, setStatus] = useState<Record<PaneKey, PaneStatus>>(LOADING)
   const [expanded, setExpanded] = useState<Timeframe | null>(null)
@@ -184,7 +172,7 @@ export function BatchTradeDrill({
     setQuotes(NO_QUOTES)
     setStatus(LOADING)
     const load = (interval: string, window: TimeWindow) =>
-      fetchQuotes(trade.symbol, window.from, window.to, interval, trade.exchange ?? undefined)
+      fetchQuotes(signal.symbol, window.from, window.to, interval, signal.exchange ?? undefined)
     Promise.allSettled([
       load(DRILL_INTERVALS.daily, windows.daily),
       load(DRILL_INTERVALS.hourly, windows.hourly),
@@ -210,7 +198,7 @@ export function BatchTradeDrill({
     return () => {
       cancelled = true
     }
-  }, [windows, trade.symbol, trade.exchange])
+  }, [windows, signal.symbol, signal.exchange])
 
   const combinedSelections = useMemo<GraphIndicatorSetting[]>(() => {
     const extraVisible = extraIndicators.filter((entry) => entry.visible)
@@ -245,8 +233,8 @@ export function BatchTradeDrill({
       )
       const to = bars[bars.length - 1].datetime
       const base = {
-        symbol: trade.symbol,
-        exchange: trade.exchange || undefined,
+        symbol: signal.symbol,
+        exchange: signal.exchange || undefined,
         interval,
         date_from: clampSeriesFrom(from, to),
         date_to: to,
@@ -283,7 +271,7 @@ export function BatchTradeDrill({
     return () => {
       cancelled = true
     }
-  }, [definitions, combinedSelections, quotes, trade.symbol, trade.exchange])
+  }, [definitions, combinedSelections, quotes, signal.symbol, signal.exchange])
 
   const seriesInputs = useMemo(
     () => [
@@ -371,94 +359,88 @@ export function BatchTradeDrill({
     [quotes],
   )
 
-  const tradeMarkers = useMemo<PriceChartMarker[]>(() => {
+  const signalMarkers = useMemo<PriceChartMarker[]>(() => {
     const list: PriceChartMarker[] = []
-    if (trade.entryTime) {
-      const isLong = trade.side === 'long'
+    const runSignals = runResult?.signals.length ? runResult.signals : [signal]
+    for (const s of runSignals) {
+      const isBuy = s.side === 'buy'
+      const isExit = s.action === 'reduce' || s.action === 'close'
+      const isCurrent = s.ordinal === signal.ordinal
       list.push({
-        time: trade.entryTime,
-        position: isLong ? 'belowBar' : 'aboveBar',
-        shape: isLong ? 'arrowUp' : 'arrowDown',
-        color: isLong ? CHART_COLORS.green : CHART_COLORS.red,
-        text: isLong ? 'LONG' : 'SHORT',
+        time: s.time,
+        position: isExit ? 'inBar' : isBuy ? 'belowBar' : 'aboveBar',
+        shape: isExit ? 'circle' : isBuy ? 'arrowUp' : 'arrowDown',
+        color: isCurrent
+          ? CHART_COLORS.yellow
+          : isExit
+            ? s.realizedPnl >= 0
+              ? CHART_COLORS.green
+              : CHART_COLORS.red
+            : isBuy
+              ? CHART_COLORS.green
+              : CHART_COLORS.red,
+        text: `${s.side.toUpperCase()} ${s.action.toUpperCase()}`,
       })
     }
-    const runMarkers = (runResult?.markers ?? []).filter(
-      (marker) => marker.tradeOrdinal === trade.ordinal,
-    )
-    for (const marker of runMarkers) {
+    for (const marker of runResult?.markers ?? []) {
       if (marker.kind === 'move_sl_be' || marker.kind === 'trail') {
         list.push({
           time: marker.time,
-          position: trade.side === 'long' ? 'aboveBar' : 'belowBar',
+          position: marker.side === 'long' ? 'aboveBar' : 'belowBar',
           shape: 'square',
           color: marker.kind === 'move_sl_be' ? CHART_COLORS.teal : CHART_COLORS.purple,
           text: marker.kind === 'move_sl_be' ? 'BE' : 'TR',
         })
       }
     }
-    if (trade.exitTime) {
-      const tag = exitTag(trade.exitReason)
-      list.push({
-        time: trade.exitTime,
-        position: trade.side === 'long' ? 'aboveBar' : 'belowBar',
-        shape: tag === 'SL' ? 'square' : 'circle',
-        color: trade.pnlPct >= 0 ? CHART_COLORS.green : CHART_COLORS.red,
-        text: tag,
-      })
-    }
     return list
-  }, [trade, runResult?.markers])
+  }, [signal, runResult?.signals, runResult?.markers])
 
-  const tradeLevels = useMemo<TradePriceLevel[]>(() => {
+  const signalLevels = useMemo<TradePriceLevel[]>(() => {
     const list: TradePriceLevel[] = [
       {
-        id: 'entry',
-        price: trade.entryPrice,
+        id: 'fill',
+        price: signal.price,
         color: CHART_COLORS.blue,
-        title: `ENTRY ${formatPrice(trade.entryPrice, locale)}`,
+        title: `${signal.side.toUpperCase()} ${formatPrice(signal.price, locale)}`,
         lineStyle: 'solid',
       },
-      {
-        id: 'exit',
-        price: trade.exitPrice,
-        color: trade.pnlPct >= 0 ? CHART_COLORS.green : CHART_COLORS.red,
-        title: `${exitTag(trade.exitReason)} ${formatPrice(trade.exitPrice, locale)}`,
-        lineStyle: 'dashed',
-      },
     ]
-    const entryMarker = (runResult?.markers ?? []).find(
-      (marker) => marker.tradeOrdinal === trade.ordinal && marker.kind.startsWith('entry_'),
-    )
-    if (entryMarker?.stopLoss !== null && entryMarker?.stopLoss !== undefined) {
+    if (signal.positionQty > 0 && signal.avgPrice > 0 && Math.abs(signal.avgPrice - signal.price) > 1e-9) {
+      list.push({
+        id: 'avg',
+        price: signal.avgPrice,
+        color: CHART_COLORS.teal,
+        title: `AVG ${formatPrice(signal.avgPrice, locale)}`,
+        lineStyle: 'dashed',
+      })
+    }
+    if (signal.stopLoss !== null) {
       list.push({
         id: 'sl',
-        price: entryMarker.stopLoss,
+        price: signal.stopLoss,
         color: CHART_COLORS.red,
         title: 'SL',
         lineStyle: 'dotted',
       })
     }
-    if (entryMarker?.takeProfit !== null && entryMarker?.takeProfit !== undefined) {
+    if (signal.takeProfit !== null) {
       list.push({
         id: 'tp',
-        price: entryMarker.takeProfit,
+        price: signal.takeProfit,
         color: CHART_COLORS.green,
         title: 'TP',
         lineStyle: 'dotted',
       })
     }
     return list
-  }, [trade, runResult?.markers, locale])
+  }, [signal, locale])
 
-  const band =
-    trade.entryTime && trade.exitTime
-      ? { from: trade.entryTime, to: trade.exitTime }
-      : null
-  const caption = `${trade.symbol}${trade.exchange ? ` · ${trade.exchange}` : ''}`
+  const caption = `${signal.symbol}${signal.exchange ? ` · ${signal.exchange}` : ''}`
   const statusText = (pane: PaneStatus) =>
     pane === 'error' ? t('day.error') : pane === 'empty' ? t('day.noData') : t('day.loading')
   const activeIndicatorsCount = combinedSelections.length
+  const closing = isClosingSignal(signal)
 
   return (
     <section className="bt-results bt-drill">
@@ -469,18 +451,27 @@ export function BatchTradeDrill({
         <div className="bt-results-title">
           <b>
             {t('bt.batch.drillTitle', {
-              n: trade.ordinal,
-              symbol: trade.symbol,
-              side: trade.side === 'long' ? 'LONG' : 'SHORT',
+              n: signal.ordinal,
+              symbol: signal.symbol,
+              side: `${signal.side.toUpperCase()} · ${t(`bt.signal.${signal.action}` as TranslationKey)}`,
             })}
           </b>
           <small>
-            {formatUtcTime(trade.entryTime, locale)} → {formatUtcTime(trade.exitTime, locale)} ·{' '}
-            {t('bt.breakdown.entry')}: {formatPrice(trade.entryPrice, locale)} ·{' '}
-            {t('bt.breakdown.exit')}: {formatPrice(trade.exitPrice, locale)} ·{' '}
-            <span className={trade.pnlPct >= 0 ? 'pos' : 'neg'}>
-              {formatPercent(trade.pnlPct, locale)}
-            </span>
+            {formatUtcTime(signal.time, locale)} · {formatNumber(signal.qty, locale, 2)} @{' '}
+            {formatPrice(signal.price, locale)}
+            {signal.positionSide !== 'flat' && signal.positionQty > 0
+              ? ` · ${signal.positionSide.toUpperCase()} ${formatNumber(signal.positionQty, locale, 2)} @ ${formatPrice(signal.avgPrice, locale)}`
+              : ' · FLAT'}
+            {closing ? (
+              <>
+                {' · '}
+                <span className={signal.realizedPnl >= 0 ? 'pos' : 'neg'}>
+                  {formatSignedNumber(signal.realizedPnl, locale, 2)} (
+                  {formatPercent(signal.realizedPnlPct, locale)})
+                </span>
+              </>
+            ) : null}
+            {signal.reason ? ` · ${signal.reason}` : ''}
           </small>
         </div>
         <div className="bt-results-actions">
@@ -537,23 +528,23 @@ export function BatchTradeDrill({
             return (
               <ErrorBoundary
                 key={item.key}
-                resetKey={`${item.key}:${trade.key}`}
+                resetKey={`${item.key}:${signal.key}`}
                 className={`pane glass pane-${item.pane}`}
               >
                 <PriceChart
                   pane={item.pane}
                   badge={item.badge}
                   title={t(item.titleKey)}
-                  caption={item.key === 'minute' ? formatUtcTime(trade.entryTime, locale) : caption}
+                  caption={item.key === 'minute' ? formatUtcTime(signal.time, locale) : caption}
                   quotes={quotes[item.key]}
                   graphSeries={renderedByPane[item.key]}
                   priorLevels={null}
                   sharedLevels={[]}
                   drawings={EMPTY_DRAWINGS}
-                  markers={tradeMarkers}
-                  tradeLevels={tradeLevels}
+                  markers={signalMarkers}
+                  tradeLevels={signalLevels}
                   tool="cursor"
-                  band={band}
+                  band={null}
                   view={view}
                   precision={precision}
                   expanded={expanded === item.pane}

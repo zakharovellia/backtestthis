@@ -1,15 +1,16 @@
 // Агрегация результатов батча (шаблонный бэктест по многим инструментам).
 // Батч — это набор прогонов с общим batch_id; каждый прогон отдаётся
 // существующим /api/FetchBacktestResult, а сводные метрики, средняя кривая
-// капитала и объединённая таблица сделок считаются здесь на клиенте.
+// капитала и объединённая таблица сигналов считаются здесь на клиенте.
 import {
   boundQuoteWindow,
   compareTimestamps,
+  isClosingSignal,
   type BacktestResult,
   type BacktestRunSummary,
-  type BacktestSide,
-  type BacktestTrade,
+  type BacktestSignal,
   type EquityPoint,
+  type SignalSide,
 } from './backtestResult'
 
 /** Дневной батч-прогон: сводка из /api/FetchBacktestRuns + загруженный результат. */
@@ -19,11 +20,10 @@ export interface BatchRunEntry {
   error: string | null
 }
 
-/** Сделка батча: поля сделки прогона + прогон и инструмент, к которым она относится. */
-export interface BatchTrade extends BacktestTrade {
+/** Сигнал батча: поля сигнала прогона + прогон и инструмент, к которым он относится. */
+export interface BatchSignal extends BacktestSignal {
   key: string
   runId: string
-  symbol: string
   exchange: string | null
 }
 
@@ -35,33 +35,34 @@ export interface BatchSummary {
   pendingCount: number
   totalPnl: number | null
   avgReturnPct: number | null
-  totalTrades: number | null
+  totalSignals: number | null
+  closedCount: number
   winRate: number | null
   profitFactor: number | null
   maxDrawdownPct: number | null
-  longCount: number
-  shortCount: number
+  buyCount: number
+  sellCount: number
   bestSymbol: string | null
   bestReturnPct: number | null
   worstSymbol: string | null
   worstReturnPct: number | null
 }
 
-export interface BatchTradeFilter {
+export interface BatchSignalFilter {
   symbol: string
-  side: 'all' | BacktestSide
+  side: 'all' | SignalSide
   result: 'all' | 'win' | 'loss'
   query: string
 }
 
-export const EMPTY_BATCH_FILTER: BatchTradeFilter = {
+export const EMPTY_BATCH_FILTER: BatchSignalFilter = {
   symbol: 'all',
   side: 'all',
   result: 'all',
   query: '',
 }
 
-export type BatchSortKey = 'entryTime' | 'exitTime' | 'symbol' | 'pnlPct' | 'pnlAbs' | 'bars'
+export type BatchSortKey = 'time' | 'symbol' | 'qty' | 'price' | 'realizedPnl' | 'realizedPnlPct'
 
 export interface TimeWindow {
   from: string
@@ -76,13 +77,13 @@ export interface DrillWindows {
 
 const DAY_MS = 86_400_000
 const MINUTE_MS = 60_000
-/** Сколько дней дневного контекста грузим для минутного/часового разбора сделки. */
+/** Сколько дней дневного контекста грузим для минутного/часового разбора сигнала. */
 export const DRILL_DAILY_DAYS = 240
-/** Сколько дней часового контекста грузим вокруг дня входа. */
+/** Сколько дней часового контекста грузим вокруг дня сигнала. */
 export const DRILL_HOURLY_DAYS = 7
-/** Отступ минутного окна вокруг сделки. */
+/** Отступ минутного окна вокруг сигнала. */
 export const DRILL_MINUTE_PAD_MIN = 30
-/** Максимальная длительность минутного окна: длинная сделка иначе не грузится. */
+/** Максимальная длительность минутного окна: длинный отрезок иначе не грузится. */
 export const DRILL_MINUTE_MAX_DAYS = 2
 /** Сколько точек средней кривой капитала отдаём в график. */
 export const AGGREGATE_EQUITY_LIMIT = 1_500
@@ -98,22 +99,22 @@ function kpiOf(entry: BatchRunEntry, code: string): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-/** Сделки всех загруженных прогонов батча в порядке прогонов и ординалов. */
-export function batchTrades(entries: BatchRunEntry[]): BatchTrade[] {
-  const trades: BatchTrade[] = []
+/** Сигналы всех загруженных прогонов батча в порядке прогонов и ординалов. */
+export function batchSignals(entries: BatchRunEntry[]): BatchSignal[] {
+  const signals: BatchSignal[] = []
   for (const entry of entries) {
     if (!entry.result) continue
-    for (const trade of entry.result.trades) {
-      trades.push({
-        ...trade,
-        key: `${entry.run.runId}:${trade.ordinal}`,
+    for (const signal of entry.result.signals) {
+      signals.push({
+        ...signal,
+        key: `${entry.run.runId}:${signal.ordinal}`,
         runId: entry.run.runId,
-        symbol: trade.symbol || entry.run.symbol,
+        symbol: signal.symbol || entry.run.symbol,
         exchange: entry.run.exchange,
       })
     }
   }
-  return trades
+  return signals
 }
 
 /** Инструменты батча (для фильтра таблицы), включая ещё не посчитанные. */
@@ -129,12 +130,12 @@ export function batchSymbols(entries: BatchRunEntry[]): string[] {
  * Сводка по батчу. Возврат считается по каждому инструменту отдельно
  * (равные веса и одинаковый стартовый капитал), поэтому «общая» доходность —
  * среднее RETURN_PCT, а Σ P&L — сумма NET_PROFIT. Win rate и profit factor
- * считаются по фактическим сделкам, как в движке: прибыль/убыток — по pnl_abs.
+ * считаются по закрывающим сигналам (reduce/close/reverse) по realizedPnl.
  * Просадка берётся по уже посчитанной средней кривой капитала (`equity`),
  * потому что просадка портфеля — это просадка среднего, а не худшего прогона.
  */
 export function batchSummary(entries: BatchRunEntry[], equity: EquityPoint[] = []): BatchSummary {
-  const trades = batchTrades(entries)
+  const signals = batchSignals(entries)
   const loaded = entries.filter(hasResult)
 
   let totalPnl: number | null = null
@@ -164,19 +165,22 @@ export function batchSummary(entries: BatchRunEntry[], equity: EquityPoint[] = [
 
   let wins = 0
   let decided = 0
-  let longCount = 0
-  let shortCount = 0
+  let closedCount = 0
+  let buyCount = 0
+  let sellCount = 0
   let grossProfit = 0
   let grossLoss = 0
-  for (const trade of trades) {
-    if (trade.side === 'long') longCount += 1
-    else shortCount += 1
-    if (trade.pnlAbs > 0) {
+  for (const sig of signals) {
+    if (sig.side === 'buy') buyCount += 1
+    else sellCount += 1
+    if (!isClosingSignal(sig)) continue
+    closedCount += 1
+    if (sig.realizedPnl > 0) {
       wins += 1
-      grossProfit += trade.pnlAbs
+      grossProfit += sig.realizedPnl
       decided += 1
-    } else if (trade.pnlAbs < 0) {
-      grossLoss += Math.abs(trade.pnlAbs)
+    } else if (sig.realizedPnl < 0) {
+      grossLoss += Math.abs(sig.realizedPnl)
       decided += 1
     }
   }
@@ -198,12 +202,13 @@ export function batchSummary(entries: BatchRunEntry[], equity: EquityPoint[] = [
     ).length,
     totalPnl,
     avgReturnPct: returnCount ? returnSum / returnCount : null,
-    totalTrades: loaded.length ? trades.length : null,
+    totalSignals: loaded.length ? signals.length : null,
+    closedCount,
     winRate: decided ? (wins / decided) * 100 : null,
     profitFactor: grossLoss > 0 ? grossProfit / grossLoss : null,
     maxDrawdownPct,
-    longCount,
-    shortCount,
+    buyCount,
+    sellCount,
     bestSymbol,
     bestReturnPct,
     worstSymbol,
@@ -315,86 +320,80 @@ export function aggregateEquity(
   return points
 }
 
-function tradeMatchesQuery(trade: BatchTrade, query: string): boolean {
+function signalMatchesQuery(signal: BatchSignal, query: string): boolean {
   const needle = query.trim().toLowerCase()
   if (!needle) return true
-  return [
-    trade.symbol,
-    trade.side,
-    trade.entryTime,
-    trade.exitTime,
-    trade.entryReason,
-    trade.exitReason,
-  ].some((value) => value.toLowerCase().includes(needle))
+  return [signal.symbol, signal.side, signal.action, signal.time, signal.reason].some((value) =>
+    value.toLowerCase().includes(needle),
+  )
 }
 
-export function filterBatchTrades(
-  trades: BatchTrade[],
-  filter: BatchTradeFilter,
-): BatchTrade[] {
-  return trades.filter((trade) => {
-    if (filter.symbol !== 'all' && trade.symbol !== filter.symbol) return false
-    if (filter.side !== 'all' && trade.side !== filter.side) return false
-    if (filter.result === 'win' && trade.pnlAbs <= 0) return false
-    if (filter.result === 'loss' && trade.pnlAbs >= 0) return false
-    return tradeMatchesQuery(trade, filter.query)
+export function filterBatchSignals(
+  signals: BatchSignal[],
+  filter: BatchSignalFilter,
+): BatchSignal[] {
+  return signals.filter((signal) => {
+    if (filter.symbol !== 'all' && signal.symbol !== filter.symbol) return false
+    if (filter.side !== 'all' && signal.side !== filter.side) return false
+    if (filter.result === 'win' && signal.realizedPnl <= 0) return false
+    if (filter.result === 'loss' && signal.realizedPnl >= 0) return false
+    return signalMatchesQuery(signal, filter.query)
   })
 }
 
-export function sortBatchTrades(
-  trades: BatchTrade[],
+export function sortBatchSignals(
+  signals: BatchSignal[],
   key: BatchSortKey,
   direction: 'asc' | 'desc',
-): BatchTrade[] {
+): BatchSignal[] {
   const sign = direction === 'asc' ? 1 : -1
-  return trades.slice().sort((a, b) => {
+  return signals.slice().sort((a, b) => {
     let delta = 0
-    if (key === 'pnlPct') delta = a.pnlPct - b.pnlPct
-    else if (key === 'pnlAbs') delta = a.pnlAbs - b.pnlAbs
-    else if (key === 'bars') delta = (a.bars ?? 0) - (b.bars ?? 0)
+    if (key === 'realizedPnlPct') delta = a.realizedPnlPct - b.realizedPnlPct
+    else if (key === 'realizedPnl') delta = a.realizedPnl - b.realizedPnl
+    else if (key === 'qty') delta = a.qty - b.qty
+    else if (key === 'price') delta = a.price - b.price
     else if (key === 'symbol') delta = a.symbol.localeCompare(b.symbol)
-    else if (key === 'exitTime') delta = compareTimestamps(a.exitTime, b.exitTime)
-    else delta = compareTimestamps(a.entryTime, b.entryTime)
+    else delta = compareTimestamps(a.time, b.time)
     if (delta !== 0) return delta * sign
-    // Детерминированный порядок при равных значениях: сначала время входа, затем ключ сделки.
-    const byEntry = compareTimestamps(a.entryTime, b.entryTime)
-    return byEntry !== 0 ? byEntry : a.key.localeCompare(b.key)
+    // Детерминированный порядок при равных значениях: сначала время сигнала, затем ключ.
+    const byTime = compareTimestamps(a.time, b.time)
+    return byTime !== 0 ? byTime : a.key.localeCompare(b.key)
   })
 }
 
 /**
- * Окна котировок для разбора сделки: дневка (контекст), часовик вокруг дня
- * входа и минутка вокруг самой сделки. Минутка ограничена DRILL_MINUTE_MAX_DAYS:
- * иначе длинная сделка не влезает в лимит баров /api/FetchQuotes.
- * null — если штампы времени некорректны.
+ * Окна котировок для разбора сигнала: дневка (контекст), часовик вокруг дня
+ * сигнала и минутка вокруг самого сигнала (или отрезка [time, endTime]).
+ * null — если штамп времени некорректен.
  */
-export function drillWindows(entryTime: string, exitTime: string): DrillWindows | null {
-  const entry = Date.parse(entryTime)
-  if (Number.isNaN(entry)) return null
-  const parsedExit = Date.parse(exitTime)
-  const exit = Number.isNaN(parsedExit) || parsedExit < entry ? entry : parsedExit
+export function drillWindows(time: string, endTime?: string): DrillWindows | null {
+  const start = Date.parse(time)
+  if (Number.isNaN(start)) return null
+  const parsedEnd = endTime ? Date.parse(endTime) : NaN
+  const end = Number.isNaN(parsedEnd) || parsedEnd < start ? start : parsedEnd
 
-  const entryDay = Math.floor(entry / DAY_MS) * DAY_MS
-  const exitDay = Math.floor(exit / DAY_MS) * DAY_MS
-  const exitDayEnd = exitDay + DAY_MS - 1000
-  const minuteStart = entry - DRILL_MINUTE_PAD_MIN * MINUTE_MS
+  const startDay = Math.floor(start / DAY_MS) * DAY_MS
+  const endDay = Math.floor(end / DAY_MS) * DAY_MS
+  const endDayEnd = endDay + DAY_MS - 1000
+  const minuteStart = start - DRILL_MINUTE_PAD_MIN * MINUTE_MS
   const minuteEnd = Math.min(
-    exit + DRILL_MINUTE_PAD_MIN * MINUTE_MS,
+    end + DRILL_MINUTE_PAD_MIN * MINUTE_MS,
     minuteStart + DRILL_MINUTE_MAX_DAYS * DAY_MS,
   )
 
   return {
     daily: boundQuoteWindow(
       {
-        from: new Date(entryDay - DRILL_DAILY_DAYS * DAY_MS).toISOString(),
-        to: new Date(exitDayEnd).toISOString(),
+        from: new Date(startDay - DRILL_DAILY_DAYS * DAY_MS).toISOString(),
+        to: new Date(endDayEnd).toISOString(),
       },
       DRILL_INTERVALS.daily,
     ),
     hourly: boundQuoteWindow(
       {
-        from: new Date(entryDay - DRILL_HOURLY_DAYS * DAY_MS).toISOString(),
-        to: new Date(exitDayEnd).toISOString(),
+        from: new Date(startDay - DRILL_HOURLY_DAYS * DAY_MS).toISOString(),
+        to: new Date(endDayEnd).toISOString(),
       },
       DRILL_INTERVALS.hourly,
     ),

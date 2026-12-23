@@ -75,6 +75,7 @@ type StartInput struct {
 	DateTo          string            `json:"date_to"`
 	InitialCapital  float64           `json:"initial_capital"`
 	PositionSizePct float64           `json:"position_size_pct"`
+	RiskPct         *float64          `json:"risk_pct" presence:"optional"`
 	CommissionPct   float64           `json:"commission_pct"`
 	SlippagePct     float64           `json:"slippage_pct"`
 	WarmupBars      *int              `json:"warmup_bars" presence:"optional"`
@@ -140,6 +141,7 @@ type runDetail struct {
 	runSummary
 	InitialCapital    float64         `json:"initial_capital"`
 	PositionSizePct   float64         `json:"position_size_pct"`
+	RiskPct           *float64        `json:"risk_pct,omitempty"`
 	CommissionPct     float64         `json:"commission_pct"`
 	SlippagePct       float64         `json:"slippage_pct"`
 	ParamsSnapshot    json.RawMessage `json:"params_snapshot"`
@@ -233,6 +235,16 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 	}
 	if in.PositionSizePct <= 0 {
 		return startResponse{}, &ValidationError{"Размер позиции должен быть больше нуля"}
+	}
+	var riskPctPtr *float64
+	if in.RiskPct != nil && *in.RiskPct > 0 {
+		if *in.RiskPct > 100 {
+			return startResponse{}, &ValidationError{"Риск на сделку должен быть в диапазоне от 0 до 100%"}
+		}
+		v := *in.RiskPct
+		riskPctPtr = &v
+	} else if in.RiskPct != nil && *in.RiskPct < 0 {
+		return startResponse{}, &ValidationError{"Риск на сделку не может быть отрицательным"}
 	}
 	if in.CommissionPct < 0 || in.SlippagePct < 0 {
 		return startResponse{}, &ValidationError{"Комиссия и проскальзывание не могут быть отрицательными"}
@@ -333,13 +345,13 @@ func (s *Service) Start(ctx context.Context, actor auth.Actor, in StartInput) (s
 		err = tx.QueryRow(ctx, `
 			INSERT INTO backtestthis.backtest_runs
 				(batch_id, batch_ordinal, user_id, strategy_id, strategy_name, version_hash, symbol_id,
-				 timeframe, date_from, date_to, initial_capital, position_size_pct, commission_pct,
-				 slippage_pct, params_snapshot, status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending')
+				 timeframe, date_from, date_to, initial_capital, position_size_pct, risk_pct,
+				 commission_pct, slippage_pct, params_snapshot, status)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'pending')
 			RETURNING id`,
 			batchID, i, userID, strategyID, strategyName, in.VersionHash, item.symbolID,
-			tfPtr, dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, in.CommissionPct,
-			in.SlippagePct, json.RawMessage(paramsSnapshot),
+			tfPtr, dateFrom, dateTo, in.InitialCapital, in.PositionSizePct, riskPctPtr,
+			in.CommissionPct, in.SlippagePct, json.RawMessage(paramsSnapshot),
 		).Scan(&runID)
 		if err != nil {
 			return startResponse{}, err
@@ -462,7 +474,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 		SELECT r.id, r.batch_id, r.batch_ordinal, r.strategy_id, r.strategy_name,
 		       r.version_hash, s.symbol, s.exchange_code, r.timeframe, r.date_from, r.date_to,
 		       r.status, r.net_profit_pct, r.trade_count, r.created_at, r.started_at, r.finished_at,
-		       r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
+		       r.initial_capital, r.position_size_pct, r.risk_pct, r.commission_pct, r.slippage_pct,
 		       r.params_snapshot, r.progress_completed, r.progress_total, r.stage, r.error
 		FROM backtestthis.backtest_runs r
 		JOIN backtestthis.symbols s ON s.id = r.symbol_id
@@ -470,7 +482,7 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 		&out.RunID, &out.BatchID, &out.BatchOrdinal, &out.StrategyID, &out.StrategyName,
 		&out.VersionHash, &out.Symbol, &out.Exchange, &out.Timeframe, &dateFrom, &dateTo,
 		&out.Status, &out.NetProfitPct, &out.TradeCount, &createdAt, &started, &finished,
-		&out.InitialCapital, &out.PositionSizePct, &out.CommissionPct, &out.SlippagePct,
+		&out.InitialCapital, &out.PositionSizePct, &out.RiskPct, &out.CommissionPct, &out.SlippagePct,
 		&snapshot, &out.ProgressCompleted, &out.ProgressTotal, &out.Stage, &out.Error,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -507,23 +519,24 @@ func (s *Service) Run(ctx context.Context, actor auth.Actor, runID uuid.UUID) (r
 	return out, nil
 }
 
-type TradeRow struct {
-	ID          string        `json:"id"`
-	Ordinal     int           `json:"ordinal"`
-	Symbol      string        `json:"symbol"`
-	Side        string        `json:"side"`
-	Qty         float64       `json:"qty"`
-	EntryTime   web.Timestamp `json:"entry_time"`
-	EntryPrice  float64       `json:"entry_price"`
-	EntryReason string        `json:"entry_reason"`
-	ExitTime    web.Timestamp `json:"exit_time"`
-	ExitPrice   float64       `json:"exit_price"`
-	ExitReason  string        `json:"exit_reason"`
-	PnlAbs      float64       `json:"pnl_abs"`
-	PnlPct      float64       `json:"pnl_pct"`
-	Bars        *int          `json:"bars"`
-	MAEPct      *float64      `json:"mae_pct"`
-	MFEPct      *float64      `json:"mfe_pct"`
+type SignalRow struct {
+	ID             string        `json:"id"`
+	Ordinal        int           `json:"ordinal"`
+	Symbol         string        `json:"symbol"`
+	Time           web.Timestamp `json:"time"`
+	Side           string        `json:"side"`
+	Action         string        `json:"action"`
+	Qty            float64       `json:"qty"`
+	Price          float64       `json:"price"`
+	PositionSide   string        `json:"position_side"`
+	PositionQty    float64       `json:"position_qty"`
+	AvgPrice       float64       `json:"avg_price"`
+	StopLoss       *float64      `json:"stop_loss"`
+	TakeProfit     *float64      `json:"take_profit"`
+	Commission     float64       `json:"commission"`
+	RealizedPnl    float64       `json:"realized_pnl"`
+	RealizedPnlPct float64       `json:"realized_pnl_pct"`
+	Reason         string        `json:"reason"`
 }
 
 type EventFilter struct {
@@ -632,26 +645,29 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT ordinal, side, qty, entry_time, entry_price, entry_reason, exit_time, exit_price,
-		       exit_reason, pnl_abs, pnl_pct, bars, mae_pct, mfe_pct
-		FROM backtestthis.backtest_trades WHERE run_id = $1 ORDER BY ordinal`, runID)
+		SELECT ordinal, "time", side, action, qty, price, position_side, position_qty, avg_price,
+		       stop_loss, take_profit, commission, realized_pnl, realized_pnl_pct, reason
+		FROM backtestthis.backtest_signals WHERE run_id = $1 ORDER BY ordinal`, runID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	trades := []TradeRow{}
+	signals := []SignalRow{}
 	for rows.Next() {
-		var t TradeRow
-		var entryTime, exitTime time.Time
-		if err := rows.Scan(&t.Ordinal, &t.Side, &t.Qty, &entryTime, &t.EntryPrice, &t.EntryReason,
-			&exitTime, &t.ExitPrice, &t.ExitReason, &t.PnlAbs, &t.PnlPct, &t.Bars, &t.MAEPct, &t.MFEPct); err != nil {
+		var sig SignalRow
+		var at time.Time
+		if err := rows.Scan(
+			&sig.Ordinal, &at, &sig.Side, &sig.Action, &sig.Qty, &sig.Price,
+			&sig.PositionSide, &sig.PositionQty, &sig.AvgPrice,
+			&sig.StopLoss, &sig.TakeProfit, &sig.Commission,
+			&sig.RealizedPnl, &sig.RealizedPnlPct, &sig.Reason,
+		); err != nil {
 			return nil, err
 		}
-		t.EntryTime = web.Timestamp(entryTime)
-		t.ExitTime = web.Timestamp(exitTime)
-		t.Symbol = detail.Symbol
-		t.ID = fmt.Sprintf("%s-%d", runID.String()[:8], t.Ordinal)
-		trades = append(trades, t)
+		sig.Time = web.Timestamp(at)
+		sig.Symbol = detail.Symbol
+		sig.ID = fmt.Sprintf("%s-%d", runID.String()[:8], sig.Ordinal)
+		signals = append(signals, sig)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -670,7 +686,7 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 		"run":                     detail,
 		"kpis":                    defaultJSON(kpis, "{}"),
 		"equity":                  defaultJSON(equity, "[]"),
-		"trades":                  trades,
+		"signals":                 signals,
 		"wave_segments":           defaultJSON(segments, "[]"),
 		"wave_segments_truncated": segmentsTruncated,
 		"drawings":                defaultJSON(drawings, "[]"),

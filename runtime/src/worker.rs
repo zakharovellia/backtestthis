@@ -32,6 +32,7 @@ struct ClaimedRun {
     date_to: DateTime<Utc>,
     initial_capital: f64,
     position_size_pct: f64,
+    risk_pct: Option<f64>,
     commission_pct: f64,
     slippage_pct: f64,
     params_snapshot: Value,
@@ -322,8 +323,8 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
            FROM picked
            WHERE r.id = picked.id
            RETURNING r.id, r.version_hash, r.symbol_id, r.timeframe, r.date_from, r.date_to,
-                     r.initial_capital, r.position_size_pct, r.commission_pct, r.slippage_pct,
-                     r.params_snapshot"#,
+                     r.initial_capital, r.position_size_pct, r.risk_pct, r.commission_pct,
+                     r.slippage_pct, r.params_snapshot"#,
     )
     .bind(worker_id)
     .fetch_optional(pool)
@@ -337,6 +338,7 @@ async fn claim_run(pool: &PgPool, worker_id: &str) -> Result<Option<ClaimedRun>,
         date_to: r.get("date_to"),
         initial_capital: r.get("initial_capital"),
         position_size_pct: r.get("position_size_pct"),
+        risk_pct: r.get("risk_pct"),
         commission_pct: r.get("commission_pct"),
         slippage_pct: r.get("slippage_pct"),
         params_snapshot: r.get("params_snapshot"),
@@ -410,6 +412,7 @@ async fn process_run(
         date_to: run.date_to,
         initial_capital: run.initial_capital,
         position_size_pct: run.position_size_pct,
+        risk_pct: run.risk_pct,
         commission_pct: run.commission_pct,
         slippage_pct: run.slippage_pct,
         warmup_bars: snapshot_warmup_bars(&run.params_snapshot),
@@ -516,7 +519,7 @@ async fn save_outcome(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM backtestthis.backtest_trades WHERE run_id = $1")
+    sqlx::query("DELETE FROM backtestthis.backtest_signals WHERE run_id = $1")
         .bind(run_id)
         .execute(&mut *tx)
         .await?;
@@ -525,26 +528,27 @@ async fn save_outcome(
         .execute(&mut *tx)
         .await?;
 
-    for chunk in outcome.trades.chunks(200) {
+    for chunk in outcome.signals.chunks(200) {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "INSERT INTO backtestthis.backtest_trades (run_id, ordinal, side, qty, entry_time, entry_price, entry_reason, exit_time, exit_price, exit_reason, pnl_abs, pnl_pct, bars, mae_pct, mfe_pct) ",
+            "INSERT INTO backtestthis.backtest_signals (run_id, ordinal, \"time\", side, action, qty, price, position_side, position_qty, avg_price, stop_loss, take_profit, commission, realized_pnl, realized_pnl_pct, reason) ",
         );
-        qb.push_values(chunk, |mut b, t| {
+        qb.push_values(chunk, |mut b, s| {
             b.push_bind(run_id)
-                .push_bind(t.ordinal)
-                .push_bind(&t.side)
-                .push_bind(t.qty)
-                .push_bind(t.entry_time)
-                .push_bind(t.entry_price)
-                .push_bind(&t.entry_reason)
-                .push_bind(t.exit_time)
-                .push_bind(t.exit_price)
-                .push_bind(&t.exit_reason)
-                .push_bind(t.pnl_abs)
-                .push_bind(t.pnl_pct)
-                .push_bind(t.bars)
-                .push_bind(t.mae_pct)
-                .push_bind(t.mfe_pct);
+                .push_bind(s.ordinal)
+                .push_bind(s.time)
+                .push_bind(&s.side)
+                .push_bind(&s.action)
+                .push_bind(s.qty)
+                .push_bind(s.price)
+                .push_bind(&s.position_side)
+                .push_bind(s.position_qty)
+                .push_bind(s.avg_price)
+                .push_bind(s.stop_loss)
+                .push_bind(s.take_profit)
+                .push_bind(s.commission)
+                .push_bind(s.realized_pnl)
+                .push_bind(s.realized_pnl_pct)
+                .push_bind(&s.reason);
         });
         qb.build().execute(&mut *tx).await?;
     }

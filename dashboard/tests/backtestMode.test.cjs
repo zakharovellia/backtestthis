@@ -34,7 +34,7 @@ function resultPayload(overrides = {}) {
     run: runDetail(),
     kpis: { NET_PROFIT: 12500, TRADE_COUNT: 1 },
     equity: [{ datetime: '2026-01-01T00:00:00Z', equity: 100000 }],
-    trades: [],
+    signals: [],
     wave_segments: [],
     wave_segments_truncated: false,
     markers: [],

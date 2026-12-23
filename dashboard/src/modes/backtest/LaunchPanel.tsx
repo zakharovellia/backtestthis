@@ -38,6 +38,7 @@ export interface LaunchForm {
   dateTo: string
   capital: string
   positionSize: string
+  riskPct: string
   commission: string
   slippage: string
 }
@@ -614,6 +615,15 @@ export function LaunchPanel({
               step="0.1"
               disabled={running}
               onChange={(positionSize) => onFormChange({ positionSize })}
+            />
+            <NumberField
+              label={t('bt.riskPct' as TranslationKey)}
+              value={form.riskPct}
+              suffix="%"
+              min="0"
+              step="0.1"
+              disabled={running}
+              onChange={(riskPct) => onFormChange({ riskPct })}
             />
             <NumberField
               label={t('bt.commission')}

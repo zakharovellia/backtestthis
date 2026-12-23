@@ -30,7 +30,7 @@ import type {
   BacktestMarkerKind,
   BacktestMonthlyReturn,
   BacktestPnlBucket,
-  BacktestTrade,
+  BacktestSignal,
   EquityPoint,
   WaveSegment,
 } from "@/api/backtest";
@@ -367,26 +367,26 @@ interface WaveChartProps {
   quotes: Quote[];
   segments: WaveSegment[];
   markers: BacktestMarker[];
-  trades: BacktestTrade[];
+  signals: BacktestSignal[];
   graphSeries: GraphSeriesRender[];
   waveTruncated: boolean;
   markerTruncated: boolean;
   focusTime: string | null;
-  selectedTradeOrdinal: number | null;
-  onSelectTrade: (ordinal: number | null) => void;
+  selectedSignalOrdinal: number | null;
+  onSelectSignal: (ordinal: number | null) => void;
 }
 
 function WaveChartInner({
   quotes,
   segments,
   markers,
-  trades,
+  signals,
   graphSeries,
   waveTruncated,
   markerTruncated,
   focusTime,
-  selectedTradeOrdinal,
-  onSelectTrade,
+  selectedSignalOrdinal,
+  onSelectSignal,
 }: WaveChartProps) {
   const { t } = useI18n();
   const { settings } = useSettings();
@@ -642,28 +642,42 @@ function WaveChartInner({
       }
     }
     if (layers.trades) {
-      for (const trade of trades) {
-        const selected = trade.ordinal === selectedTradeOrdinal;
-        pushIfFinite({
-          time: toTimestamp(trade.entryTime),
-          position: trade.side === "long" ? "belowBar" : "aboveBar",
-          shape: trade.side === "long" ? "arrowUp" : "arrowDown",
-          color: selected
-            ? cssVar("--yellow", "#ffd60a")
-            : trade.side === "long"
+      for (const signal of signals) {
+        const selected = signal.ordinal === selectedSignalOrdinal;
+        const isBuy = signal.side === "buy";
+        const isExit = signal.action === "reduce" || signal.action === "close";
+        const color = selected
+          ? cssVar("--yellow", "#ffd60a")
+          : isExit
+            ? signal.realizedPnl >= 0
               ? cssVar("--green", "#30d158")
-              : cssVar("--red", "#ff453a"),
-          text: selected ? "*" : trade.side === "long" ? "L" : "S",
-        });
-        pushIfFinite({
-          time: toTimestamp(trade.exitTime),
-          position: "inBar",
-          shape: "circle",
-          color:
-            trade.pnlPct >= 0
+              : cssVar("--red", "#ff453a")
+            : isBuy
               ? cssVar("--green", "#30d158")
-              : cssVar("--red", "#ff453a"),
-          text: "",
+              : cssVar("--red", "#ff453a");
+        const label = selected
+          ? "*"
+          : signal.action === "add"
+            ? isBuy
+              ? "+B"
+              : "+S"
+            : signal.action === "reverse"
+              ? isBuy
+                ? "R↑"
+                : "R↓"
+              : signal.action === "reduce"
+                ? "-"
+                : signal.action === "close"
+                  ? ""
+                  : isBuy
+                    ? "B"
+                    : "S";
+        pushIfFinite({
+          time: toTimestamp(signal.time),
+          position: isExit ? "inBar" : isBuy ? "belowBar" : "aboveBar",
+          shape: isExit ? "circle" : isBuy ? "arrowUp" : "arrowDown",
+          color,
+          text: label,
         });
       }
     }
@@ -673,7 +687,7 @@ function WaveChartInner({
     } else {
       markersPluginRef.current.setMarkers(list);
     }
-  }, [chart, markers, trades, layers, selectedTradeOrdinal]);
+  }, [chart, markers, signals, layers, selectedSignalOrdinal]);
 
   useEffect(() => {
     if (!chart) return;
@@ -727,11 +741,11 @@ function WaveChartInner({
       if (!iso) return;
       const marker = nearestMarker(markers, iso);
       if (marker && marker.tradeOrdinal !== null)
-        onSelectTrade(marker.tradeOrdinal);
+        onSelectSignal(marker.tradeOrdinal);
     };
     chart.subscribeClick(handler);
     return () => chart.unsubscribeClick(handler);
-  }, [chart, markers, onSelectTrade]);
+  }, [chart, markers, onSelectSignal]);
 
   useEffect(() => {
     if (!chart || !focusTime || !quotes.length) return;

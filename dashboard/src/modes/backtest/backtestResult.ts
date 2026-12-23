@@ -1,5 +1,8 @@
 export type BacktestStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled'
 export type BacktestSide = 'long' | 'short'
+export type SignalSide = 'buy' | 'sell'
+export type SignalAction = 'open' | 'add' | 'reduce' | 'close' | 'reverse'
+export type PositionSide = 'flat' | 'long' | 'short'
 
 export type BacktestMarkerKind =
   | 'entry_market'
@@ -81,6 +84,7 @@ export interface BacktestParamsSnapshot {
 export interface BacktestRun extends BacktestRunSummary {
   initialCapital: number
   positionSizePct: number
+  riskPct: number | null
   commissionPct: number
   slippagePct: number
   paramsSnapshot: BacktestParamsSnapshot
@@ -97,23 +101,24 @@ export interface EquityPoint {
   drawdownPct: number | null
 }
 
-export interface BacktestTrade {
+export interface BacktestSignal {
   id: string
   ordinal: number
   symbol: string
-  side: BacktestSide
+  time: string
+  side: SignalSide
+  action: SignalAction
   qty: number
-  entryTime: string
-  entryPrice: number
-  entryReason: string
-  exitTime: string
-  exitPrice: number
-  exitReason: string
-  pnlAbs: number
-  pnlPct: number
-  bars: number | null
-  maePct: number | null
-  mfePct: number | null
+  price: number
+  positionSide: PositionSide
+  positionQty: number
+  avgPrice: number
+  stopLoss: number | null
+  takeProfit: number | null
+  commission: number
+  realizedPnl: number
+  realizedPnlPct: number
+  reason: string
 }
 
 export interface WavePoint {
@@ -196,7 +201,7 @@ export interface BacktestResult {
   run: BacktestRunSummary
   kpis: BacktestKpis
   equity: EquityPoint[]
-  trades: BacktestTrade[]
+  signals: BacktestSignal[]
   waveSegments: WaveSegment[]
   waveSegmentsTruncated: boolean
   drawings?: Record<string, unknown>[]
@@ -208,8 +213,8 @@ export interface BacktestResult {
   pnlHistogram: BacktestPnlBucket[]
 }
 
-export interface TradeFilterState {
-  side: 'all' | BacktestSide
+export interface SignalFilterState {
+  side: 'all' | SignalSide
   result: 'all' | 'win' | 'loss'
 }
 
@@ -263,6 +268,27 @@ export function parseBacktestStatus(value: unknown): BacktestStatus {
 
 export function parseSide(value: unknown, fallback: BacktestSide = 'long'): BacktestSide {
   return value === 'short' ? 'short' : value === 'long' ? 'long' : fallback
+}
+
+export function parseSignalSide(value: unknown): SignalSide {
+  return value === 'sell' ? 'sell' : 'buy'
+}
+
+export function parseSignalAction(value: unknown): SignalAction {
+  switch (value) {
+    case 'open':
+    case 'add':
+    case 'reduce':
+    case 'close':
+    case 'reverse':
+      return value
+    default:
+      return 'open'
+  }
+}
+
+export function parsePositionSide(value: unknown): PositionSide {
+  return value === 'long' || value === 'short' ? value : 'flat'
 }
 
 export function parseMarkerKind(value: unknown): BacktestMarkerKind {
@@ -346,6 +372,7 @@ export function parseBacktestRun(raw: unknown): BacktestRun {
     ...parseRunSummary(raw),
     initialCapital: numberOr(record.initial_capital, 0),
     positionSizePct: numberOr(record.position_size_pct, 0),
+    riskPct: numberValue(record.risk_pct),
     commissionPct: numberOr(record.commission_pct, 0),
     slippagePct: numberOr(record.slippage_pct, 0),
     paramsSnapshot: parseParamsSnapshot(record.params_snapshot),
@@ -397,34 +424,35 @@ export function parseEquity(raw: unknown): EquityPoint[] {
   return points
 }
 
-export function parseTrades(raw: unknown): BacktestTrade[] {
+export function parseSignals(raw: unknown): BacktestSignal[] {
   const list = Array.isArray(raw) ? raw : []
-  const trades: BacktestTrade[] = []
+  const signals: BacktestSignal[] = []
   for (const item of list) {
     if (!isRecord(item)) continue
+    const time = text(item.time)
     const id = text(item.id)
-    const entryTime = text(item.entry_time)
-    if (!id && !entryTime) continue
-    trades.push({
+    if (!id && !time) continue
+    signals.push({
       id,
-      ordinal: numberValue(item.ordinal) ?? trades.length + 1,
+      ordinal: numberValue(item.ordinal) ?? signals.length + 1,
       symbol: text(item.symbol),
-      side: parseSide(item.side),
+      time,
+      side: parseSignalSide(item.side),
+      action: parseSignalAction(item.action),
       qty: numberOr(item.qty, 0),
-      entryTime,
-      entryPrice: numberOr(item.entry_price, 0),
-      entryReason: text(item.entry_reason),
-      exitTime: text(item.exit_time),
-      exitPrice: numberOr(item.exit_price, 0),
-      exitReason: text(item.exit_reason),
-      pnlAbs: numberOr(item.pnl_abs, 0),
-      pnlPct: numberOr(item.pnl_pct, 0),
-      bars: numberValue(item.bars),
-      maePct: numberValue(item.mae_pct),
-      mfePct: numberValue(item.mfe_pct),
+      price: numberOr(item.price, 0),
+      positionSide: parsePositionSide(item.position_side),
+      positionQty: numberOr(item.position_qty, 0),
+      avgPrice: numberOr(item.avg_price, 0),
+      stopLoss: numberValue(item.stop_loss),
+      takeProfit: numberValue(item.take_profit),
+      commission: numberOr(item.commission, 0),
+      realizedPnl: numberOr(item.realized_pnl, 0),
+      realizedPnlPct: numberOr(item.realized_pnl_pct, 0),
+      reason: text(item.reason),
     })
   }
-  return trades
+  return signals
 }
 
 export function parseWaveSegments(raw: unknown): WaveSegment[] {
@@ -542,7 +570,7 @@ export function parseBacktestResult(raw: unknown): BacktestResult {
     run: parseRunSummary(record.run),
     kpis: parseKpis(record.kpis),
     equity: parseEquity(record.equity),
-    trades: parseTrades(record.trades),
+    signals: parseSignals(record.signals),
     waveSegments: parseWaveSegments(record.wave_segments),
     waveSegmentsTruncated: record.wave_segments_truncated === true,
     drawings: Array.isArray(record.drawings)
@@ -642,11 +670,18 @@ export function filterEvents(events: BacktestEvent[], filter: EventFilterState):
   })
 }
 
-export function filterTrades(trades: BacktestTrade[], filter: TradeFilterState): BacktestTrade[] {
-  return trades.filter((trade) => {
-    if (filter.side !== 'all' && trade.side !== filter.side) return false
-    if (filter.result === 'win' && trade.pnlPct <= 0) return false
-    if (filter.result === 'loss' && trade.pnlPct >= 0) return false
+export function isClosingSignal(signal: Pick<BacktestSignal, 'action'>): boolean {
+  return signal.action === 'reduce' || signal.action === 'close' || signal.action === 'reverse'
+}
+
+export function filterSignals(
+  signals: BacktestSignal[],
+  filter: SignalFilterState,
+): BacktestSignal[] {
+  return signals.filter((signal) => {
+    if (filter.side !== 'all' && signal.side !== filter.side) return false
+    if (filter.result === 'win' && signal.realizedPnl <= 0) return false
+    if (filter.result === 'loss' && signal.realizedPnl >= 0) return false
     return true
   })
 }
@@ -658,19 +693,20 @@ export function compareTimestamps(a: string, b: string): number {
   return a.localeCompare(b)
 }
 
-export type TradeSortKey = 'ordinal' | 'entryTime' | 'exitTime' | 'pnlPct' | 'bars'
+export type SignalSortKey = 'ordinal' | 'time' | 'price' | 'qty' | 'realizedPnl' | 'realizedPnlPct'
 
-export function sortTrades(
-  trades: BacktestTrade[],
-  key: TradeSortKey,
+export function sortSignals(
+  signals: BacktestSignal[],
+  key: SignalSortKey,
   direction: 'asc' | 'desc',
-): BacktestTrade[] {
+): BacktestSignal[] {
   const sign = direction === 'asc' ? 1 : -1
-  return trades.slice().sort((a, b) => {
-    if (key === 'pnlPct') return (a.pnlPct - b.pnlPct) * sign
-    if (key === 'bars') return ((a.bars ?? 0) - (b.bars ?? 0)) * sign
-    if (key === 'entryTime') return compareTimestamps(a.entryTime, b.entryTime) * sign
-    if (key === 'exitTime') return compareTimestamps(a.exitTime, b.exitTime) * sign
+  return signals.slice().sort((a, b) => {
+    if (key === 'time') return compareTimestamps(a.time, b.time) * sign
+    if (key === 'price') return (a.price - b.price) * sign
+    if (key === 'qty') return (a.qty - b.qty) * sign
+    if (key === 'realizedPnl') return (a.realizedPnl - b.realizedPnl) * sign
+    if (key === 'realizedPnlPct') return (a.realizedPnlPct - b.realizedPnlPct) * sign
     return (a.ordinal - b.ordinal) * sign
   })
 }
@@ -863,41 +899,43 @@ export function periodRange(preset: PeriodPreset, today: string): { from: string
   }
 }
 
-export function tradesToCsv(trades: BacktestTrade[]): string {
+export function signalsToCsv(signals: BacktestSignal[]): string {
   const header = [
     'ordinal',
     'symbol',
+    'time',
     'side',
+    'action',
     'qty',
-    'entry_time',
-    'entry_price',
-    'entry_reason',
-    'exit_time',
-    'exit_price',
-    'exit_reason',
-    'pnl_abs',
-    'pnl_pct',
-    'bars',
-    'mae_pct',
-    'mfe_pct',
+    'price',
+    'position_side',
+    'position_qty',
+    'avg_price',
+    'stop_loss',
+    'take_profit',
+    'commission',
+    'realized_pnl',
+    'realized_pnl_pct',
+    'reason',
   ]
-  const rows = trades.map((trade) =>
+  const rows = signals.map((sig) =>
     [
-      trade.ordinal,
-      trade.symbol,
-      trade.side,
-      trade.qty,
-      trade.entryTime,
-      trade.entryPrice,
-      trade.entryReason,
-      trade.exitTime,
-      trade.exitPrice,
-      trade.exitReason,
-      trade.pnlAbs,
-      trade.pnlPct,
-      trade.bars,
-      trade.maePct,
-      trade.mfePct,
+      sig.ordinal,
+      sig.symbol,
+      sig.time,
+      sig.side,
+      sig.action,
+      sig.qty,
+      sig.price,
+      sig.positionSide,
+      sig.positionQty,
+      sig.avgPrice,
+      sig.stopLoss,
+      sig.takeProfit,
+      sig.commission,
+      sig.realizedPnl,
+      sig.realizedPnlPct,
+      sig.reason,
     ]
       .map(csvCell)
       .join(','),
@@ -937,96 +975,6 @@ export function resultIsCurrent(
   activeRunId: string | null,
 ): boolean {
   return token === currentToken && loadedRunId === activeRunId
-}
-
-export interface BacktestSignalRow {
-  ordinal: number
-  time: string
-  symbol: string
-  side: BacktestSide
-  action: 'BUY' | 'SELL' | 'TP' | 'SL' | 'EXIT' | 'BE'
-  price: number
-  stopLoss: number | null
-  takeProfit: number | null
-  qty: number | null
-  reason: string
-  pnlPct: number | null
-  tradeOrdinal: number | null
-}
-
-/// Builds a clean, flat Python-style signals table (entry + exit + BE rows)
-/// from trades and markers, sorted chronologically.
-export function buildBacktestSignals(
-  trades: BacktestTrade[],
-  markers: BacktestMarker[],
-  fallbackSymbol: string,
-): BacktestSignalRow[] {
-  const rows: BacktestSignalRow[] = []
-  const entryMarkersByTrade = new Map<number, BacktestMarker>()
-  for (const m of markers) {
-    if (m.tradeOrdinal !== null && m.kind.startsWith('entry_')) {
-      entryMarkersByTrade.set(m.tradeOrdinal, m)
-    }
-  }
-  for (const trade of trades) {
-    const symbol = trade.symbol || fallbackSymbol
-    const entryMarker = entryMarkersByTrade.get(trade.ordinal)
-    rows.push({
-      ordinal: 0,
-      time: trade.entryTime,
-      symbol,
-      side: trade.side,
-      action: trade.side === 'long' ? 'BUY' : 'SELL',
-      price: trade.entryPrice,
-      stopLoss: entryMarker?.stopLoss ?? null,
-      takeProfit: entryMarker?.takeProfit ?? null,
-      qty: trade.qty,
-      reason: trade.entryReason || (trade.side === 'long' ? 'ENTRY_LONG' : 'ENTRY_SHORT'),
-      pnlPct: null,
-      tradeOrdinal: trade.ordinal,
-    })
-    const upper = (trade.exitReason || '').toUpperCase()
-    const exitAction: BacktestSignalRow['action'] =
-      upper.includes('TAKE_PROFIT') || upper === 'TP'
-        ? 'TP'
-        : upper.includes('STOP_LOSS') || upper === 'SL'
-          ? 'SL'
-          : 'EXIT'
-    rows.push({
-      ordinal: 0,
-      time: trade.exitTime,
-      symbol,
-      side: trade.side,
-      action: exitAction,
-      price: trade.exitPrice,
-      stopLoss: null,
-      takeProfit: null,
-      qty: trade.qty,
-      reason: trade.exitReason || 'EXIT',
-      pnlPct: trade.pnlPct,
-      tradeOrdinal: trade.ordinal,
-    })
-  }
-  for (const m of markers) {
-    if (m.kind === 'move_sl_be') {
-      rows.push({
-        ordinal: 0,
-        time: m.time,
-        symbol: fallbackSymbol,
-        side: m.side,
-        action: 'BE',
-        price: m.price,
-        stopLoss: m.stopLoss,
-        takeProfit: m.takeProfit,
-        qty: m.qty,
-        reason: m.message || 'BREAKEVEN',
-        pnlPct: null,
-        tradeOrdinal: m.tradeOrdinal,
-      })
-    }
-  }
-  rows.sort((a, b) => compareTimestamps(a.time, b.time))
-  return rows.map((row, idx) => ({ ...row, ordinal: idx + 1 }))
 }
 
 const INTERNAL_HELPER_INDICATORS = new Set(['swings', 'donchian'])

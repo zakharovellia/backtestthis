@@ -1,5 +1,5 @@
 // Экран результатов батча: сводка по всем инструментам, средняя кривая капитала
-// и объединённая таблица сделок. Данные — существующие эндпоинты бэктеста:
+// и объединённая таблица сигналов. Данные — существующие эндпоинты бэктеста:
 // /api/FetchBacktestRuns для списка прогонов батча и /api/FetchBacktestResult
 // по каждому завершённому прогону (с ограничением параллелизма на клиенте).
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -10,7 +10,6 @@ import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { EquityChart } from './BacktestCharts'
 import {
-  formatBars,
   formatNumber,
   formatPercent,
   formatPrice,
@@ -18,19 +17,20 @@ import {
   formatSignedNumber,
   formatUtcTime,
 } from './backtestFormat'
+import { isClosingSignal } from './backtestResult'
 import {
   EMPTY_BATCH_FILTER,
   aggregateEquity,
+  batchSignals,
   batchSummary,
   batchSymbols,
-  batchTrades,
-  filterBatchTrades,
+  filterBatchSignals,
   mapLimit,
-  sortBatchTrades,
+  sortBatchSignals,
   type BatchRunEntry,
+  type BatchSignal,
+  type BatchSignalFilter,
   type BatchSortKey,
-  type BatchTrade,
-  type BatchTradeFilter,
 } from './batchResult'
 import { BatchTradeDrill } from './BatchTradeDrill'
 
@@ -38,25 +38,25 @@ import { BatchTradeDrill } from './BatchTradeDrill'
 const LOAD_CONCURRENCY = 6
 /** Пока батч не досчитан, обновляем список прогонов с этим интервалом. */
 const REFRESH_MS = 4000
-/** Сколько строк таблицы рисуем: на батче из 40 инструментов сделок тысячи. */
+/** Сколько строк таблицы рисуем: на батче из 40 инструментов сигналов тысячи. */
 const RENDER_LIMIT = 500
 
 const SORT_LABELS: Record<BatchSortKey, TranslationKey> = {
-  entryTime: 'bt.table.entry',
-  exitTime: 'bt.table.exit',
+  time: 'bt.table.time' as TranslationKey,
   symbol: 'bt.table.symbol',
-  pnlPct: 'bt.table.pnl',
-  pnlAbs: 'bt.table.pnlAbs',
-  bars: 'bt.table.bars',
+  qty: 'bt.table.qty' as TranslationKey,
+  price: 'bt.table.price' as TranslationKey,
+  realizedPnl: 'bt.table.pnlAbs',
+  realizedPnlPct: 'bt.table.pnl',
 }
 
-const SIDE_FILTERS: Array<{ id: BatchTradeFilter['side']; labelKey: TranslationKey }> = [
+const SIDE_FILTERS: Array<{ id: BatchSignalFilter['side']; labelKey: TranslationKey }> = [
   { id: 'all', labelKey: 'bt.filter.all' },
-  { id: 'long', labelKey: 'bt.filter.long' },
-  { id: 'short', labelKey: 'bt.filter.short' },
+  { id: 'buy', labelKey: 'bt.filter.buy' as TranslationKey },
+  { id: 'sell', labelKey: 'bt.filter.sell' as TranslationKey },
 ]
 
-const RESULT_FILTERS: Array<{ id: BatchTradeFilter['result']; labelKey: TranslationKey }> = [
+const RESULT_FILTERS: Array<{ id: BatchSignalFilter['result']; labelKey: TranslationKey }> = [
   { id: 'all', labelKey: 'bt.filter.all' },
   { id: 'win', labelKey: 'bt.filter.win' },
   { id: 'loss', labelKey: 'bt.filter.loss' },
@@ -89,14 +89,11 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   const [loaded, setLoaded] = useState<Record<string, LoadedResult>>(() =>
     seed ? { [seed.run.runId]: { result: seed, error: null } } : {},
   )
-  const [filter, setFilter] = useState<BatchTradeFilter>(EMPTY_BATCH_FILTER)
-  const [sortKey, setSortKey] = useState<BatchSortKey>('entryTime')
+  const [filter, setFilter] = useState<BatchSignalFilter>(EMPTY_BATCH_FILTER)
+  const [sortKey, setSortKey] = useState<BatchSortKey>('time')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
-  const [drill, setDrill] = useState<BatchTrade | null>(null)
+  const [drill, setDrill] = useState<BatchSignal | null>(null)
   const inFlight = useRef(new Set<string>())
-  // Флаг жизни компонента, а не текущего эффекта: результаты, полученные
-  // во время смены seed/doneRuns, нельзя выбрасывать — иначе прогоны навсегда
-  // остаются в inFlight и экран висит со спиннером.
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -165,8 +162,6 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
         })
       })
       .finally(() => {
-        // Снимаем отметки в любом случае: пока запросы летели, эффект мог
-        // перезапуститься, и новые прогоны не должны ждать эти вечно.
         for (const run of missing) inFlight.current.delete(run.runId)
       })
   }, [doneRuns, loaded])
@@ -193,11 +188,11 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
 
   const equity = useMemo(() => aggregateEquity(entries), [entries])
   const summary = useMemo(() => batchSummary(entries, equity), [entries, equity])
-  const allTrades = useMemo(() => batchTrades(entries), [entries])
+  const allSignals = useMemo(() => batchSignals(entries), [entries])
   const symbols = useMemo(() => batchSymbols(entries), [entries])
-  const visibleTrades = useMemo(
-    () => sortBatchTrades(filterBatchTrades(allTrades, filter), sortKey, sortDir),
-    [allTrades, filter, sortKey, sortDir],
+  const visibleSignals = useMemo(
+    () => sortBatchSignals(filterBatchSignals(allSignals, filter), sortKey, sortDir),
+    [allSignals, filter, sortKey, sortDir],
   )
   const failed = entries.filter((entry) => entry.error)
   const loadingResults = doneRuns.some((run) => !loaded[run.runId])
@@ -208,7 +203,7 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
       return
     }
     setSortKey(key)
-    setSortDir(key === 'entryTime' || key === 'exitTime' ? 'desc' : 'asc')
+    setSortDir(key === 'time' ? 'desc' : 'asc')
   }
 
   const sortLabel = (key: BatchSortKey): string => {
@@ -223,7 +218,7 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   if (drill) {
     return (
       <BatchTradeDrill
-        trade={drill}
+        signal={drill}
         versionHash={batchRuns[0]?.versionHash ?? null}
         runResult={loaded[drill.runId]?.result ?? null}
         onBack={() => setDrill(null)}
@@ -272,15 +267,13 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
           </div>
         </div>
         <div className="glass bt-kpi">
-          <small>{kpi('TRADE_COUNT')}</small>
+          <small>{t('bt.trades.title')}</small>
           <div className="v">
-            {summary.totalTrades === null ? '—' : formatNumber(summary.totalTrades, locale, 0)}
+            {summary.totalSignals === null ? '—' : formatNumber(summary.totalSignals, locale, 0)}
           </div>
           <div className="s">
-            {t('bt.kpi.longShort', {
-              longs: formatNumber(summary.longCount, locale, 0),
-              shorts: formatNumber(summary.shortCount, locale, 0),
-            })}
+            B {formatNumber(summary.buyCount, locale, 0)} · S{' '}
+            {formatNumber(summary.sellCount, locale, 0)}
           </div>
         </div>
         <div className="glass bt-kpi">
@@ -351,7 +344,7 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
         <div className="bt-card-head bt-batch-head">
           <span className="bt-card-title">{t('bt.batch.trades')}</span>
           <span className="bt-card-sub">
-            {t('bt.trades.count', { shown: visibleTrades.length, total: allTrades.length })}
+            {t('bt.trades.count', { shown: visibleSignals.length, total: allSignals.length })}
           </span>
           <div className="grow" />
           <div className="bt-batch-tools">
@@ -408,55 +401,74 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
             />
           </div>
         </div>
-        {visibleTrades.length ? (
+        {visibleSignals.length ? (
           <div className="bt-table-wrap">
             <table className="bt-table">
               <thead>
                 <tr>
                   <th onClick={() => toggleSort('symbol')}>{sortLabel('symbol')}</th>
                   <th>{t('bt.table.side')}</th>
-                  <th onClick={() => toggleSort('entryTime')}>{sortLabel('entryTime')}</th>
-                  <th>{t('bt.table.entryPrice')}</th>
-                  <th onClick={() => toggleSort('exitTime')}>{sortLabel('exitTime')}</th>
-                  <th>{t('bt.table.exitPrice')}</th>
-                  <th onClick={() => toggleSort('pnlAbs')}>{sortLabel('pnlAbs')}</th>
-                  <th onClick={() => toggleSort('pnlPct')}>{sortLabel('pnlPct')}</th>
-                  <th onClick={() => toggleSort('bars')}>{sortLabel('bars')}</th>
+                  <th>{t('bt.table.action' as TranslationKey)}</th>
+                  <th onClick={() => toggleSort('time')}>{sortLabel('time')}</th>
+                  <th onClick={() => toggleSort('qty')}>{sortLabel('qty')}</th>
+                  <th onClick={() => toggleSort('price')}>{sortLabel('price')}</th>
+                  <th>{t('bt.table.position' as TranslationKey)}</th>
+                  <th onClick={() => toggleSort('realizedPnl')}>{sortLabel('realizedPnl')}</th>
+                  <th onClick={() => toggleSort('realizedPnlPct')}>
+                    {sortLabel('realizedPnlPct')}
+                  </th>
+                  <th>{t('bt.table.reason' as TranslationKey)}</th>
                 </tr>
               </thead>
               <tbody>
-                {visibleTrades.slice(0, RENDER_LIMIT).map((trade) => (
-                  <tr key={trade.key} onClick={() => setDrill(trade)}>
-                    <td>{trade.symbol}</td>
-                    <td>
-                      <span className={`bt-side ${trade.side}`}>
-                        {trade.side === 'long' ? 'LONG' : 'SHORT'}
-                      </span>
-                    </td>
-                    <td className="tnum">{formatUtcTime(trade.entryTime, locale)}</td>
-                    <td className="tnum">{formatPrice(trade.entryPrice, locale)}</td>
-                    <td className="tnum">{formatUtcTime(trade.exitTime, locale)}</td>
-                    <td className="tnum">{formatPrice(trade.exitPrice, locale)}</td>
-                    <td className={`tnum ${trade.pnlAbs >= 0 ? 'pos' : 'neg'}`}>
-                      {formatSignedNumber(trade.pnlAbs, locale, 2)}
-                    </td>
-                    <td className={`tnum ${trade.pnlPct >= 0 ? 'pos' : 'neg'}`}>
-                      {formatPercent(trade.pnlPct, locale)}
-                    </td>
-                    <td className="tnum">{formatBars(trade.bars)}</td>
-                  </tr>
-                ))}
+                {visibleSignals.slice(0, RENDER_LIMIT).map((sig) => {
+                  const closing = isClosingSignal(sig)
+                  const posLabel =
+                    sig.positionSide === 'flat' || sig.positionQty <= 0
+                      ? 'FLAT'
+                      : `${sig.positionSide.toUpperCase()} ${formatNumber(sig.positionQty, locale, 2)} @ ${formatPrice(sig.avgPrice, locale)}`
+                  return (
+                    <tr key={sig.key} onClick={() => setDrill(sig)}>
+                      <td>{sig.symbol}</td>
+                      <td>
+                        <span className={`bt-side ${sig.side === 'buy' ? 'long' : 'short'}`}>
+                          {sig.side === 'buy' ? 'BUY' : 'SELL'}
+                        </span>
+                      </td>
+                      <td>{t(`bt.signal.${sig.action}` as TranslationKey)}</td>
+                      <td className="tnum">{formatUtcTime(sig.time, locale)}</td>
+                      <td className="tnum">{formatNumber(sig.qty, locale, 2)}</td>
+                      <td className="tnum">{formatPrice(sig.price, locale)}</td>
+                      <td className="tnum">{posLabel}</td>
+                      <td
+                        className={`tnum ${
+                          !closing ? '' : sig.realizedPnl >= 0 ? 'pos' : 'neg'
+                        }`}
+                      >
+                        {closing ? formatSignedNumber(sig.realizedPnl, locale, 2) : '—'}
+                      </td>
+                      <td
+                        className={`tnum ${
+                          !closing ? '' : sig.realizedPnlPct >= 0 ? 'pos' : 'neg'
+                        }`}
+                      >
+                        {closing ? formatPercent(sig.realizedPnlPct, locale) : '—'}
+                      </td>
+                      <td>{sig.reason || '—'}</td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
-            {visibleTrades.length > RENDER_LIMIT ? (
+            {visibleSignals.length > RENDER_LIMIT ? (
               <p className="bt-note bt-batch-truncated">
-                {t('bt.batch.truncated', { shown: RENDER_LIMIT, total: visibleTrades.length })}
+                {t('bt.batch.truncated', { shown: RENDER_LIMIT, total: visibleSignals.length })}
               </p>
             ) : null}
           </div>
         ) : (
           <p className="bt-note bt-log-empty">
-            {allTrades.length
+            {allSignals.length
               ? t('bt.batch.filterEmpty')
               : summary.pendingCount || loadingResults
                 ? t('bt.batch.loading')

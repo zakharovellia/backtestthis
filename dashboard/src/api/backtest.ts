@@ -28,13 +28,16 @@ export type {
   BacktestRun,
   BacktestRunSummary,
   BacktestSide,
+  BacktestSignal,
   BacktestStatus,
-  BacktestTrade,
   EquityPoint,
   EventFilterState,
   EventsPage,
-  TradeFilterState,
-  TradeSortKey,
+  PositionSide,
+  SignalAction,
+  SignalFilterState,
+  SignalSide,
+  SignalSortKey,
   WaveLines,
   WavePoint,
   WaveSegment,
@@ -53,6 +56,7 @@ export interface StartBacktestPayload {
   dateTo: string
   initialCapital: number
   positionSizePct: number
+  riskPct?: number
   commissionPct: number
   slippagePct: number
   warmupBars?: number
@@ -108,6 +112,7 @@ export async function startBacktest(payload: StartBacktestPayload): Promise<Star
     slippage_pct: payload.slippagePct,
   }
   if (payload.timeframe) body.timeframe = payload.timeframe
+  if (payload.riskPct !== undefined && payload.riskPct > 0) body.risk_pct = payload.riskPct
   if (payload.warmupBars !== undefined) body.warmup_bars = payload.warmupBars
   if (payload.contextBars && Object.keys(payload.contextBars).length) {
     body.context_bars = payload.contextBars
