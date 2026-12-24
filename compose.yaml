@@ -152,6 +152,27 @@ services:
       - "50051"
     restart: unless-stopped
 
+  # Асинхронный воркер бектестов (1 процесс = 1 прогон, таймаут 15 мин).
+  # Масштабируется горизонтально: `docker compose up -d --scale backtest-runtime=N`.
+  backtest-runtime:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backtest-runtime:${TAG:-latest}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      indicator-runtime:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
+      RUN_TIMEOUT_SECS: ${BACKTEST_RUN_TIMEOUT_SECS:-900}
+      RUST_LOG: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
   # Агент-координатор code418: генерирует Luau-стратегии по задаче из бэкенда.
   # Образ собирается отдельным релизным workflow code418 и тянется из GHCR;
   # данные (SQLite, ключи, настройки) живут в сохранённом volume code418_code418-data,

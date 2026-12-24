@@ -1028,7 +1028,7 @@ export function PnlHistogram({
   average,
 }: {
   buckets: BacktestPnlBucket[];
-  average: number;
+  average?: number;
 }) {
   if (!buckets.length) return <div className="bt-empty">—</div>;
   const max = Math.max(...buckets.map((bucket) => bucket.count), 1);
@@ -1056,9 +1056,11 @@ export function PnlHistogram({
           </span>
         ))}
       </div>
-      <div className="bt-hist-stats">
-        <span>{`${average >= 0 ? "+" : ""}${average.toFixed(2)}%`}</span>
-      </div>
+      {average !== undefined && Number.isFinite(average) && (
+        <div className="bt-hist-stats">
+          <span>{`${average >= 0 ? "+" : ""}${average.toFixed(2)}%`}</span>
+        </div>
+      )}
     </div>
   );
 }

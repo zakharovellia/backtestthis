@@ -67,8 +67,8 @@ const SECONDARY_GROUPS: Array<{ id: string; title: TranslationKey; items: Second
     id: 'risk',
     title: 'bt.kpi.group.risk',
     items: [
-      { code: 'SHARPE', kind: 'ratio' },
-      { code: 'SORTINO', kind: 'ratio' },
+      { code: 'RECOVERY_FACTOR', kind: 'ratio' },
+      { code: 'TOTAL_COMMISSION', kind: 'money' },
       { code: 'EXPOSURE_PCT', kind: 'pct' },
     ],
   },
@@ -77,8 +77,7 @@ const SECONDARY_GROUPS: Array<{ id: string; title: TranslationKey; items: Second
     title: 'bt.kpi.group.trades',
     items: [
       { code: 'PAYOFF', kind: 'ratio' },
-      { code: 'AVG_TRADE_PCT', kind: 'pct' },
-      { code: 'AVG_BARS', kind: 'int' },
+      { code: 'SIGNAL_COUNT', kind: 'int' },
     ],
   },
 ]
@@ -386,7 +385,10 @@ export function ResultsDashboard({
               {group.items.map((item) => {
                 const value = result.kpis[item.code] ?? null
                 const tone =
-                  item.kind === 'ratio' || item.kind === 'int'
+                  item.kind === 'ratio' ||
+                  item.kind === 'int' ||
+                  item.code === 'TOTAL_COMMISSION' ||
+                  item.code === 'EXPOSURE_PCT'
                     ? ''
                     : value === null
                       ? ''
@@ -475,10 +477,7 @@ export function ResultsDashboard({
             <span className="bt-card-sub">{t('bt.chart.distributionSub')}</span>
           </div>
           <div className="bt-card-body">
-            <PnlHistogram
-              buckets={result.pnlHistogram}
-              average={result.kpis.AVG_TRADE_PCT ?? 0}
-            />
+            <PnlHistogram buckets={result.pnlHistogram} />
           </div>
         </div>
       </div>

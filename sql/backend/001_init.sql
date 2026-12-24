@@ -409,6 +409,90 @@ INSERT INTO backtestthis.trading_sessions (exchange_code, weekday, start_time, e
     ('NYSE', 5, '09:30', '16:00')
 ON CONFLICT (exchange_code, weekday, start_time) DO NOTHING;
 
+-- Праздничные неторговые дни бирж (2024–2027). Конфликты не перезаписываются.
+INSERT INTO backtestthis.market_holidays (exchange_code, holiday_date, holiday_name) VALUES
+    -- MOEX (основные официальные неторговые праздники РФ)
+    ('MOEX', '2024-01-01', 'New Year'), ('MOEX', '2024-01-02', 'New Year Holiday'),
+    ('MOEX', '2024-01-08', 'Orthodox Christmas Holiday'), ('MOEX', '2024-02-23', 'Defender of the Fatherland Day'),
+    ('MOEX', '2024-03-08', 'International Women''s Day'), ('MOEX', '2024-05-01', 'Spring and Labour Day'),
+    ('MOEX', '2024-05-09', 'Victory Day'), ('MOEX', '2024-06-12', 'Russia Day'),
+    ('MOEX', '2024-11-04', 'Unity Day'),
+    ('MOEX', '2025-01-01', 'New Year'), ('MOEX', '2025-01-02', 'New Year Holiday'),
+    ('MOEX', '2025-01-07', 'Orthodox Christmas'), ('MOEX', '2025-05-01', 'Spring and Labour Day'),
+    ('MOEX', '2025-05-09', 'Victory Day'), ('MOEX', '2025-06-12', 'Russia Day'),
+    ('MOEX', '2025-11-04', 'Unity Day'),
+    ('MOEX', '2026-01-01', 'New Year'), ('MOEX', '2026-01-02', 'New Year Holiday'),
+    ('MOEX', '2026-01-07', 'Orthodox Christmas'), ('MOEX', '2026-02-23', 'Defender of the Fatherland Day'),
+    ('MOEX', '2026-03-09', 'International Women''s Day Observed'), ('MOEX', '2026-05-01', 'Spring and Labour Day'),
+    ('MOEX', '2026-05-11', 'Victory Day Observed'), ('MOEX', '2026-06-12', 'Russia Day'),
+    ('MOEX', '2026-11-04', 'Unity Day'), ('MOEX', '2026-12-31', 'New Year''s Eve'),
+    ('MOEX', '2027-01-01', 'New Year'), ('MOEX', '2027-01-04', 'New Year Holiday'),
+    ('MOEX', '2027-01-07', 'Orthodox Christmas'), ('MOEX', '2027-02-23', 'Defender of the Fatherland Day'),
+    ('MOEX', '2027-03-08', 'International Women''s Day'), ('MOEX', '2027-05-03', 'Spring and Labour Day Observed'),
+    ('MOEX', '2027-05-10', 'Victory Day Observed'), ('MOEX', '2027-06-14', 'Russia Day Observed'),
+    ('MOEX', '2027-11-04', 'Unity Day'),
+    -- NYSE (2024–2027)
+    ('NYSE', '2024-01-01', 'New Year''s Day'), ('NYSE', '2024-01-15', 'MLK Day'),
+    ('NYSE', '2024-02-19', 'Presidents'' Day'), ('NYSE', '2024-03-29', 'Good Friday'),
+    ('NYSE', '2024-05-27', 'Memorial Day'), ('NYSE', '2024-06-19', 'Juneteenth'),
+    ('NYSE', '2024-07-04', 'Independence Day'), ('NYSE', '2024-09-02', 'Labor Day'),
+    ('NYSE', '2024-11-28', 'Thanksgiving'), ('NYSE', '2024-12-25', 'Christmas'),
+    ('NYSE', '2025-01-01', 'New Year''s Day'), ('NYSE', '2025-01-09', 'National Day of Mourning'),
+    ('NYSE', '2025-01-20', 'MLK Day'), ('NYSE', '2025-02-17', 'Presidents'' Day'),
+    ('NYSE', '2025-04-18', 'Good Friday'), ('NYSE', '2025-05-26', 'Memorial Day'),
+    ('NYSE', '2025-06-19', 'Juneteenth'), ('NYSE', '2025-07-04', 'Independence Day'),
+    ('NYSE', '2025-09-01', 'Labor Day'), ('NYSE', '2025-11-27', 'Thanksgiving'),
+    ('NYSE', '2025-12-25', 'Christmas'),
+    ('NYSE', '2026-01-01', 'New Year''s Day'), ('NYSE', '2026-01-19', 'MLK Day'),
+    ('NYSE', '2026-02-16', 'Presidents'' Day'), ('NYSE', '2026-04-03', 'Good Friday'),
+    ('NYSE', '2026-05-25', 'Memorial Day'), ('NYSE', '2026-06-19', 'Juneteenth'),
+    ('NYSE', '2026-07-03', 'Independence Day Observed'), ('NYSE', '2026-09-07', 'Labor Day'),
+    ('NYSE', '2026-11-26', 'Thanksgiving'), ('NYSE', '2026-12-25', 'Christmas'),
+    ('NYSE', '2027-01-01', 'New Year''s Day'), ('NYSE', '2027-01-18', 'MLK Day'),
+    ('NYSE', '2027-02-15', 'Presidents'' Day'), ('NYSE', '2027-03-26', 'Good Friday'),
+    ('NYSE', '2027-05-31', 'Memorial Day'), ('NYSE', '2027-06-18', 'Juneteenth Observed'),
+    ('NYSE', '2027-07-05', 'Independence Day Observed'), ('NYSE', '2027-09-06', 'Labor Day'),
+    ('NYSE', '2027-11-25', 'Thanksgiving'), ('NYSE', '2027-12-24', 'Christmas Observed'),
+    -- NASDAQ (2024–2027, совпадает с NYSE)
+    ('NASDAQ', '2024-01-01', 'New Year''s Day'), ('NASDAQ', '2024-01-15', 'MLK Day'),
+    ('NASDAQ', '2024-02-19', 'Presidents'' Day'), ('NASDAQ', '2024-03-29', 'Good Friday'),
+    ('NASDAQ', '2024-05-27', 'Memorial Day'), ('NASDAQ', '2024-06-19', 'Juneteenth'),
+    ('NASDAQ', '2024-07-04', 'Independence Day'), ('NASDAQ', '2024-09-02', 'Labor Day'),
+    ('NASDAQ', '2024-11-28', 'Thanksgiving'), ('NASDAQ', '2024-12-25', 'Christmas'),
+    ('NASDAQ', '2025-01-01', 'New Year''s Day'), ('NASDAQ', '2025-01-09', 'National Day of Mourning'),
+    ('NASDAQ', '2025-01-20', 'MLK Day'), ('NASDAQ', '2025-02-17', 'Presidents'' Day'),
+    ('NASDAQ', '2025-04-18', 'Good Friday'), ('NASDAQ', '2025-05-26', 'Memorial Day'),
+    ('NASDAQ', '2025-06-19', 'Juneteenth'), ('NASDAQ', '2025-07-04', 'Independence Day'),
+    ('NASDAQ', '2025-09-01', 'Labor Day'), ('NASDAQ', '2025-11-27', 'Thanksgiving'),
+    ('NASDAQ', '2025-12-25', 'Christmas'),
+    ('NASDAQ', '2026-01-01', 'New Year''s Day'), ('NASDAQ', '2026-01-19', 'MLK Day'),
+    ('NASDAQ', '2026-02-16', 'Presidents'' Day'), ('NASDAQ', '2026-04-03', 'Good Friday'),
+    ('NASDAQ', '2026-05-25', 'Memorial Day'), ('NASDAQ', '2026-06-19', 'Juneteenth'),
+    ('NASDAQ', '2026-07-03', 'Independence Day Observed'), ('NASDAQ', '2026-09-07', 'Labor Day'),
+    ('NASDAQ', '2026-11-26', 'Thanksgiving'), ('NASDAQ', '2026-12-25', 'Christmas'),
+    ('NASDAQ', '2027-01-01', 'New Year''s Day'), ('NASDAQ', '2027-01-18', 'MLK Day'),
+    ('NASDAQ', '2027-02-15', 'Presidents'' Day'), ('NASDAQ', '2027-03-26', 'Good Friday'),
+    ('NASDAQ', '2027-05-31', 'Memorial Day'), ('NASDAQ', '2027-06-18', 'Juneteenth Observed'),
+    ('NASDAQ', '2027-07-05', 'Independence Day Observed'), ('NASDAQ', '2027-09-06', 'Labor Day'),
+    ('NASDAQ', '2027-11-25', 'Thanksgiving'), ('NASDAQ', '2027-12-24', 'Christmas Observed')
+ON CONFLICT (exchange_code, holiday_date) DO NOTHING;
+
+-- Укороченные торговые сессии США (закрытие в 13:00 ET).
+INSERT INTO backtestthis.special_sessions (exchange_code, session_date, start_time, end_time, is_closed) VALUES
+    ('NYSE', '2024-07-03', '09:30', '13:00', false), ('NYSE', '2024-11-29', '09:30', '13:00', false),
+    ('NYSE', '2024-12-24', '09:30', '13:00', false),
+    ('NYSE', '2025-07-03', '09:30', '13:00', false), ('NYSE', '2025-11-28', '09:30', '13:00', false),
+    ('NYSE', '2025-12-24', '09:30', '13:00', false),
+    ('NYSE', '2026-11-27', '09:30', '13:00', false), ('NYSE', '2026-12-24', '09:30', '13:00', false),
+    ('NYSE', '2027-11-26', '09:30', '13:00', false),
+    ('NASDAQ', '2024-07-03', '09:30', '13:00', false), ('NASDAQ', '2024-11-29', '09:30', '13:00', false),
+    ('NASDAQ', '2024-12-24', '09:30', '13:00', false),
+    ('NASDAQ', '2025-07-03', '09:30', '13:00', false), ('NASDAQ', '2025-11-28', '09:30', '13:00', false),
+    ('NASDAQ', '2025-12-24', '09:30', '13:00', false),
+    ('NASDAQ', '2026-11-27', '09:30', '13:00', false), ('NASDAQ', '2026-12-24', '09:30', '13:00', false),
+    ('NASDAQ', '2027-11-26', '09:30', '13:00', false)
+ON CONFLICT (exchange_code, session_date) DO NOTHING;
+
 -- Адреса провайдеров. backend использует quotes как поток, history как базу
 -- для догрузки, trading как базу для REST-проб и чтения состояния счёта:
 -- клиенты сами добавляют путь, например /info или /v1/sessions.
