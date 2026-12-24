@@ -10,6 +10,7 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/backtests"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicatorclient"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
@@ -25,22 +26,23 @@ import (
 
 // Deps carries every module service the route table dispatches to.
 type Deps struct {
-	Auth        *auth.Service
-	Scheduler   *scheduler.Service
-	Market      *market.Service
-	Templates   *templates.Service
-	Notes       *notes.Service
-	Providers   *providers.Service
-	Account     *account.Service
-	Live        *live.Service
-	Indicators  *indicators.Handlers
-	Strategies  *strategies.Handlers
-	Backtests   *backtests.Handlers
-	LiveControl *live.ControlHandlers
-	Runtime     *runtimeclient.Client
+	Auth             *auth.Service
+	Scheduler        *scheduler.Service
+	Market           *market.Service
+	Templates        *templates.Service
+	Notes            *notes.Service
+	Providers        *providers.Service
+	Account          *account.Service
+	Live             *live.Service
+	Indicators       *indicators.Handlers
+	Strategies       *strategies.Handlers
+	Backtests        *backtests.Handlers
+	LiveControl      *live.ControlHandlers
+	Runtime          *runtimeclient.Client
+	IndicatorRuntime *indicatorclient.Client
 }
 
-func healthHandler(runtime *runtimeclient.Client) http.HandlerFunc {
+func healthHandler(runtime *runtimeclient.Client, ind *indicatorclient.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		info := buildinfo.Snapshot()
 		payload := map[string]any{
@@ -68,6 +70,22 @@ func healthHandler(runtime *runtimeclient.Client) http.HandlerFunc {
 				}
 			}
 		}
+		if ind != nil {
+			probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if h, err := ind.Health(probeCtx); err == nil {
+				payload["indicator_runtime"] = map[string]any{
+					"status":   h.GetStatus(),
+					"version":  h.GetVersion(),
+					"commit":   h.GetCommit(),
+					"built_at": h.GetBuiltAt(),
+				}
+			} else {
+				payload["indicator_runtime"] = map[string]any{
+					"status": "unavailable",
+				}
+			}
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		web.WriteJSON(w, http.StatusOK, payload)
 	}
@@ -84,7 +102,7 @@ func New(deps Deps) http.Handler {
 	a := &account.Handlers{Svc: deps.Account}
 	l := &live.Handlers{Svc: deps.Live}
 	routes := []web.Route{
-		{Method: http.MethodGet, Pattern: "/health", Handler: healthHandler(deps.Runtime)},
+		{Method: http.MethodGet, Pattern: "/health", Handler: healthHandler(deps.Runtime, deps.IndicatorRuntime)},
 		{Method: http.MethodGet, Pattern: "/api/AuthLogin", Handler: h.Login},
 		{Method: http.MethodGet, Pattern: "/api/AuthCallback", Handler: h.Callback},
 		{Method: http.MethodGet, Pattern: "/api/AuthMe", Handler: auth.Authenticate(deps.Auth, h.Me)},

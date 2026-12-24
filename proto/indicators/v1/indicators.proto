@@ -1,0 +1,151 @@
+syntax = "proto3";
+
+package backtestthis.indicators.v1;
+
+option go_package = "github.com/zakharovellia/backtestthis/backend/gen/indicators/v1;indicatorsv1";
+
+service IndicatorService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc ListBuiltin(ListBuiltinRequest) returns (ListBuiltinResponse);
+  rpc Compute(ComputeRequest) returns (ComputeResponse);
+  rpc ValidateCustom(ValidateCustomRequest) returns (ValidateCustomResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  string version = 2;
+  string commit = 3;
+  string built_at = 4;
+}
+
+message ListBuiltinRequest {}
+
+message ListBuiltinResponse {
+  repeated IndicatorMeta indicators = 1;
+}
+
+enum Scale {
+  SCALE_UNSPECIFIED = 0;
+  SCALE_PRICE = 1;
+  SCALE_SEPARATE = 2;
+}
+
+enum ParamType {
+  PARAM_TYPE_UNSPECIFIED = 0;
+  PARAM_TYPE_FLOAT = 1;
+  PARAM_TYPE_INT = 2;
+  PARAM_TYPE_BOOL = 3;
+  PARAM_TYPE_STRING = 4;
+}
+
+message ParamValue {
+  oneof kind {
+    double float_value = 1;
+    int64 int_value = 2;
+    bool bool_value = 3;
+    string string_value = 4;
+  }
+}
+
+message OutputMeta {
+  string key = 1;
+  string name = 2;
+  string kind = 3; // "line" | "histogram"
+}
+
+message ParamMeta {
+  string name = 1;
+  ParamType type = 2;
+  ParamValue default_value = 3;
+  optional double min = 4;
+  optional double max = 5;
+  repeated string enum_values = 6;
+}
+
+message IndicatorMeta {
+  string code = 1;
+  string name = 2;
+  string description = 3;
+  Scale scale = 4;
+  repeated OutputMeta outputs = 5;
+  repeated ParamMeta params = 6;
+  uint32 min_bars = 7;
+}
+
+// Columnar OHLCV bars (Struct of Arrays) for zero-overhead passing into Rust/kand.
+message Bars {
+  repeated int64 ts_ms = 1;
+  repeated double open = 2;
+  repeated double high = 3;
+  repeated double low = 4;
+  repeated double close = 5;
+  repeated double volume = 6;
+  // Bar indices where a new trading session starts (used e.g. for session VWAP reset).
+  repeated uint32 session_starts = 7;
+}
+
+message CustomIndicator {
+  string code = 1;
+  string luau_source = 2;
+}
+
+message IndicatorRequest {
+  string id = 1;
+  map<string, ParamValue> params = 2;
+  oneof source {
+    string builtin_code = 3;
+    CustomIndicator custom = 4;
+  }
+}
+
+message ComputeRequest {
+  Bars bars = 1;
+  repeated IndicatorRequest indicators = 2;
+}
+
+message Series {
+  string key = 1;
+  // Length always matches len(bars.ts_ms); NaN marks warmup / missing values.
+  repeated double values = 2;
+}
+
+message Drawing {
+  string id = 1;
+  string kind = 2; // "line" | "level" | "box" | "marker"
+  int64 t1_ms = 3;
+  double p1 = 4;
+  int64 t2_ms = 5;
+  double p2 = 6;
+  string color = 7;
+  string label = 8;
+  string style = 9; // "solid" | "dashed" | "dotted"
+}
+
+message IndicatorResult {
+  string id = 1;
+  string code = 2;
+  repeated Series outputs = 3;
+  repeated Drawing drawings = 4;
+  string error = 5;
+}
+
+message ComputeResponse {
+  repeated IndicatorResult results = 1;
+}
+
+message ValidateCustomRequest {
+  string code = 1;
+  string luau_source = 2;
+  map<string, ParamValue> params = 3;
+  Bars sample_bars = 4;
+}
+
+message ValidateCustomResponse {
+  bool ok = 1;
+  string error = 2;
+  IndicatorMeta meta = 3;
+  uint32 output_count = 4;
+  uint32 drawing_count = 5;
+}

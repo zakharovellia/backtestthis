@@ -34,6 +34,7 @@ type Config struct {
 	GitHubAPIURL            string
 	LogLevel                string
 	RuntimeURL              string
+	IndicatorRuntimeAddr    string
 	Code418URL              string
 	Code418Token            string
 	Code418Repo             string
@@ -63,6 +64,7 @@ func Load(getenv func(string) string) (Config, error) {
 		GitHubAPIURL:          value(getenv, "GITHUB_API_URL", "https://api.github.com"),
 		LogLevel:              value(getenv, "LOG_LEVEL", "info"),
 		RuntimeURL:            value(getenv, "RUNTIME_URL", "http://runtime:8095"),
+		IndicatorRuntimeAddr:  value(getenv, "INDICATOR_RUNTIME_ADDR", "indicator-runtime:50051"),
 		Code418URL:            getenv("CODE418_URL"),
 		Code418Token:          getenv("CODE418_TOKEN"),
 		Code418Repo:           value(getenv, "CODE418_REPO", "backtestthis"),

@@ -332,7 +332,7 @@ export function setIndicatorTimeframe(
   );
 }
 
-const INTRADAY_ONLY_CODES = new Set(["session_vwap"]);
+const INTRADAY_ONLY_CODES = new Set(["session_vwap", "vwap"]);
 
 export function isIntradayOnly(
   code: string,

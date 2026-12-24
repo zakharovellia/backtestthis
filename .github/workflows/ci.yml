@@ -67,7 +67,7 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
-  runtime:
+  indicator-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -78,7 +78,7 @@ jobs:
       - name: Сборка Luau и системные пакеты
         run: sudo apt-get update && sudo apt-get install -y g++ cmake pkg-config
       - name: Формат, анализ и тесты
-        working-directory: runtime
+        working-directory: indicator-runtime
         run: |
           cargo fmt --check
           cargo clippy --all-targets

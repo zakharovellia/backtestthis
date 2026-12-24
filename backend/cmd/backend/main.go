@@ -18,6 +18,7 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/account"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/backtests"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicatorclient"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicators"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/live"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
@@ -156,10 +157,15 @@ func run() error {
 	)
 
 	runtimeClient := runtimeclient.New(cfg.RuntimeURL)
+	indicatorClient, err := indicatorclient.New(cfg.IndicatorRuntimeAddr)
+	if err != nil {
+		return err
+	}
+	defer indicatorClient.Close()
 	indicatorsHandlers := &indicators.Handlers{
-		Runtime: runtimeClient,
-		Scope:   indicators.NewPgScope(pool),
-		Store:   indicators.NewStore(pool),
+		Client: indicatorClient,
+		Quotes: marketSvc,
+		Store:  indicators.NewStore(pool),
 	}
 	strategiesSvc := strategies.NewService(pool, strategies.Code418Config{
 		URL: cfg.Code418URL, Token: cfg.Code418Token, Repo: cfg.Code418Repo,
@@ -184,9 +190,10 @@ func run() error {
 		Templates: templatesSvc, Notes: notesSvc, Providers: providerSvc,
 		Account: accountSvc, Live: liveSvc,
 		Indicators: indicatorsHandlers, Strategies: strategiesHandlers,
-		Backtests:   backtestsHandlers,
-		LiveControl: &live.ControlHandlers{Svc: liveControl},
-		Runtime:     runtimeClient,
+		Backtests:        backtestsHandlers,
+		LiveControl:      &live.ControlHandlers{Svc: liveControl},
+		Runtime:          runtimeClient,
+		IndicatorRuntime: indicatorClient,
 	}))
 
 	serveErr := make(chan error, 1)

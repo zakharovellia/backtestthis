@@ -98,6 +98,7 @@ services:
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       RUNTIME_URL: http://runtime:8095
+      INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
       CODE418_URL: ${CODE418_URL:-}
       CODE418_TOKEN: ${CODE418_TOKEN:-}
       CODE418_REPO: ${CODE418_REPO:-backtestthis}
@@ -137,53 +138,18 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 
-  # Внутренний API расчёта: индикаторы для графиков, smoke-проверки для code418
-  # и шаги onBar для Live-стратегий. Наружу не публикуется, доступен только
-  # сервисам Docker-сети по http://runtime:8095.
-  runtime:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+  # Pure stateless gRPC сервис расчёта индикаторов (встроенные через kand +
+  # песочница Luau). Без БД; доступен только внутри Docker-сети по h2c :50051.
+  indicator-runtime:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/indicator-runtime:${TAG:-latest}
     environment:
-      RUNTIME_ROLE: api
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
-      REDIS_URL: redis://redis:6379/0
-      RUNTIME_LISTEN_ADDR: 0.0.0.0:8095
-      RUNTIME_DB_MAX_CONNECTIONS: ${RUNTIME_DB_MAX_CONNECTIONS:-16}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
+      GRPC_ADDR: 0.0.0.0:50051
+      MAX_MSG_MB: ${INDICATOR_MAX_MSG_MB:-64}
+      LUAU_MEMORY_MB: ${INDICATOR_LUAU_MEMORY_MB:-16}
+      LUAU_TIMEOUT_MS: ${INDICATOR_LUAU_TIMEOUT_MS:-10000}
+      RUST_LOG: ${LOG_LEVEL:-info}
     expose:
-      - "8095"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8095/health"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
-
-  # Фоновые воркеры бектестов: без открытых портов, поэтому масштабируются
-  # командой `docker compose up -d --scale runtime-worker=N`; для внешнего
-  # сервера используется отдельный compose.worker.yaml.
-  runtime-worker:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      RUNTIME_ROLE: worker
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
-      REDIS_URL: redis://redis:6379/0
-      WORKER_CONCURRENCY: ${RUNTIME_WORKER_CONCURRENCY:-8}
-      RUNTIME_DB_MAX_CONNECTIONS: ${RUNTIME_DB_MAX_CONNECTIONS:-8}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
+      - "50051"
     restart: unless-stopped
 
   # Агент-координатор code418: генерирует Luau-стратегии по задаче из бэкенда.

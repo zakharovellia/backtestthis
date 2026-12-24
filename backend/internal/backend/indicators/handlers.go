@@ -1,26 +1,55 @@
-// Package indicators proxies indicator definitions and series requests to
-// the Rust runtime.
+// Package indicators serves indicator definitions and series over gRPC
+// to indicator-runtime, combining market quotes and custom Luau indicators.
 package indicators
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	indicatorsv1 "github.com/zakharovellia/backtestthis/backend/gen/indicators/v1"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/auth"
-	"github.com/zakharovellia/backtestthis/backend/internal/backend/runtimeclient"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/indicatorclient"
+	"github.com/zakharovellia/backtestthis/backend/internal/backend/market"
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/web"
 )
 
-// Handlers serves indicator endpoints over the runtime client and custom store.
+// QuotesLoader reads OHLCV candles for an instrument and interval.
+type QuotesLoader interface {
+	Quotes(ctx context.Context, symbol, exchange string, from, to time.Time, interval string) (market.QuoteSeries, error)
+}
+
+// CustomStore reads and manages custom Luau indicator definitions.
+type CustomStore interface {
+	ListVisible(ctx context.Context, actor auth.Actor) ([]CustomIndicatorView, error)
+	FetchVersion(ctx context.Context, actor auth.Actor, code, versionHash string) (CustomIndicatorView, error)
+}
+
+// Handlers serves indicator endpoints over the gRPC indicatorclient,
+// market quotes loader, and PostgreSQL custom indicator store.
 type Handlers struct {
-	Runtime *runtimeclient.Client
-	Scope   Scope
-	Store   *Store
+	Client *indicatorclient.Client
+	Quotes QuotesLoader
+	Store  *Store
+	Custom CustomStore
+}
+
+func (h *Handlers) customStore() CustomStore {
+	if h.Custom != nil {
+		return h.Custom
+	}
+	if h.Store != nil {
+		return h.Store
+	}
+	return nil
 }
 
 type seriesIndicator struct {
@@ -38,21 +67,23 @@ type seriesRequest struct {
 	Indicators []seriesIndicator `json:"indicators"`
 }
 
-func upstreamError(w http.ResponseWriter, err error) {
-	var up *runtimeclient.UpstreamError
-	switch {
-	case errors.As(err, &up):
-		if up.Status >= 400 && up.Status < 500 {
-			web.Error(w, http.StatusUnprocessableEntity, up.Detail)
+func grpcError(w http.ResponseWriter, err error) {
+	if errors.Is(err, indicatorclient.ErrNotConfigured) {
+		web.Error(w, http.StatusServiceUnavailable, "Сервис индикаторов не настроен")
+		return
+	}
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.InvalidArgument:
+			web.Error(w, http.StatusUnprocessableEntity, st.Message())
 			return
 		}
-		web.Error(w, http.StatusServiceUnavailable, up.Detail)
-	case errors.Is(err, runtimeclient.ErrNotConfigured):
-		web.Error(w, http.StatusServiceUnavailable, "Расчётный runtime не настроен")
-	default:
-		slog.Error("runtime indicators request failed", "error", err)
-		web.Error(w, http.StatusServiceUnavailable, "Расчётный runtime недоступен")
+		slog.Error("indicator-runtime gRPC error", "code", st.Code().String(), "message", st.Message())
+		web.Error(w, http.StatusServiceUnavailable, "Сервис индикаторов недоступен")
+		return
 	}
+	slog.Error("indicator-runtime request failed", "error", err)
+	web.Error(w, http.StatusServiceUnavailable, "Сервис индикаторов недоступен")
 }
 
 func normalizeOutputs(raw any) []map[string]any {
@@ -119,75 +150,154 @@ func normalizeParameters(raw any) []map[string]any {
 	return out
 }
 
-func normalizeDefinition(raw json.RawMessage, forceKind string) (map[string]any, bool) {
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, false
+func builtinOutputType(meta *indicatorsv1.IndicatorMeta) string {
+	for _, o := range meta.GetOutputs() {
+		if o.GetKind() == "histogram" {
+			return "histogram"
+		}
 	}
-	code, _ := m["code"].(string)
-	if code == "" {
-		return nil, false
+	switch meta.GetCode() {
+	case "bbands", "donchian":
+		return "band"
 	}
-	kind, _ := m["kind"].(string)
-	if kind == "" {
-		kind = forceKind
+	if len(meta.GetOutputs()) > 1 {
+		return "composite"
 	}
-	if forceKind != "" {
-		kind = forceKind
+	return "line"
+}
+
+func builtinScale(s indicatorsv1.Scale) string {
+	if s == indicatorsv1.Scale_SCALE_PRICE {
+		return "price"
 	}
-	name, _ := m["name"].(string)
-	if name == "" {
-		name = code
+	return "separate"
+}
+
+func paramValueToAny(v *indicatorsv1.ParamValue) any {
+	if v == nil || v.Kind == nil {
+		return nil
 	}
-	description, _ := m["description"].(string)
-	outputType, _ := m["output_type"].(string)
-	if outputType == "" {
-		outputType = "line"
+	switch k := v.Kind.(type) {
+	case *indicatorsv1.ParamValue_FloatValue:
+		return k.FloatValue
+	case *indicatorsv1.ParamValue_IntValue:
+		return k.IntValue
+	case *indicatorsv1.ParamValue_BoolValue:
+		return k.BoolValue
+	case *indicatorsv1.ParamValue_StringValue:
+		return k.StringValue
+	default:
+		return nil
 	}
-	scale, _ := m["scale"].(string)
-	if scale == "" {
-		scale = "separate"
+}
+
+func anyToParamValue(v any) *indicatorsv1.ParamValue {
+	switch x := v.(type) {
+	case float64:
+		if math.Trunc(x) == x && !math.IsInf(x, 0) && !math.IsNaN(x) &&
+			x >= -9e15 && x <= 9e15 {
+			return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_IntValue{IntValue: int64(x)}}
+		}
+		return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_FloatValue{FloatValue: x}}
+	case int:
+		return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_IntValue{IntValue: int64(x)}}
+	case int64:
+		return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_IntValue{IntValue: x}}
+	case bool:
+		return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_BoolValue{BoolValue: x}}
+	case string:
+		return &indicatorsv1.ParamValue{Kind: &indicatorsv1.ParamValue_StringValue{StringValue: x}}
+	default:
+		return nil
 	}
-	outputs := normalizeOutputs(m["outputs"])
+}
+
+func builtinDefinition(meta *indicatorsv1.IndicatorMeta) map[string]any {
+	outputs := make([]map[string]any, 0, len(meta.GetOutputs()))
+	for _, o := range meta.GetOutputs() {
+		outputs = append(outputs, map[string]any{
+			"key":  o.GetKey(),
+			"name": o.GetName(),
+		})
+	}
 	if len(outputs) == 0 {
 		outputs = []map[string]any{{"key": "value", "name": "value"}}
 	}
-	paramsRaw := m["parameters"]
-	if paramsRaw == nil {
-		paramsRaw = m["params_schema"]
-	}
-	params := normalizeParameters(paramsRaw)
-	published := true
-	if v, ok := m["is_published"].(bool); ok {
-		published = v
-	}
-	minBars := 0
-	switch v := m["min_bars"].(type) {
-	case float64:
-		minBars = int(v)
-	case json.Number:
-		n, _ := v.Int64()
-		minBars = int(n)
+	params := make([]map[string]any, 0, len(meta.GetParams()))
+	for _, p := range meta.GetParams() {
+		ptype := "float"
+		switch p.GetType() {
+		case indicatorsv1.ParamType_PARAM_TYPE_INT:
+			ptype = "int"
+		case indicatorsv1.ParamType_PARAM_TYPE_FLOAT:
+			ptype = "float"
+		case indicatorsv1.ParamType_PARAM_TYPE_STRING:
+			if p.GetName() == "source" {
+				ptype = "source"
+			} else if len(p.GetEnumValues()) > 0 {
+				ptype = "enum"
+			} else {
+				ptype = "enum"
+			}
+		}
+		item := map[string]any{
+			"name":    p.GetName(),
+			"type":    ptype,
+			"default": paramValueToAny(p.GetDefaultValue()),
+		}
+		if p.Min != nil {
+			item["min"] = *p.Min
+		}
+		if p.Max != nil {
+			item["max"] = *p.Max
+		}
+		if len(p.GetEnumValues()) > 0 {
+			item["enum"] = p.GetEnumValues()
+		}
+		params = append(params, item)
 	}
 	return map[string]any{
-		"code":         code,
-		"kind":         kind,
-		"name":         name,
-		"description":  description,
-		"output_type":  outputType,
-		"scale":        scale,
+		"code":         meta.GetCode(),
+		"kind":         "system",
+		"name":         meta.GetName(),
+		"description":  meta.GetDescription(),
+		"output_type":  builtinOutputType(meta),
+		"scale":        builtinScale(meta.GetScale()),
 		"outputs":      outputs,
 		"parameters":   params,
-		"min_bars":     minBars,
-		"is_published": published,
-		"version":      m["version"],
-	}, true
+		"min_bars":     int(meta.GetMinBars()),
+		"is_published": true,
+		"version":      nil,
+	}
 }
 
-// FetchDefinitions answers GET /api/FetchIndicatorDefinitions. The
-// runtime catalog lists every custom indicator; the backend keeps only
-// the public ones and the caller's own, so another user's private
-// indicator never reaches the response.
+func customDefinition(v CustomIndicatorView) map[string]any {
+	outputs := v.Outputs
+	if len(outputs) == 0 {
+		outputs = []map[string]any{{"key": "value", "name": "value"}}
+	}
+	params := v.ParamsSchema
+	if params == nil {
+		params = []map[string]any{}
+	}
+	return map[string]any{
+		"code":         v.Code,
+		"kind":         "user",
+		"name":         v.Name,
+		"description":  v.Description,
+		"output_type":  v.OutputType,
+		"scale":        v.Scale,
+		"outputs":      outputs,
+		"parameters":   params,
+		"min_bars":     v.MinBars,
+		"is_published": v.IsPublic,
+		"version":      v.VersionHash,
+	}
+}
+
+// FetchDefinitions answers GET /api/FetchIndicatorDefinitions.
+// Built-in indicators come from indicator-runtime over gRPC; visible custom
+// Luau indicators come directly from PostgreSQL.
 func (h *Handlers) FetchDefinitions(w http.ResponseWriter, r *http.Request) {
 	actor, ok := auth.ActorFromContext(r.Context())
 	if !ok {
@@ -203,63 +313,80 @@ func (h *Handlers) FetchDefinitions(w http.ResponseWriter, r *http.Request) {
 		}
 		includeUser = parsed
 	}
-	raw, err := h.Runtime.Catalog(r.Context())
+	builtins, err := h.Client.ListBuiltin(r.Context())
 	if err != nil {
-		upstreamError(w, err)
+		grpcError(w, err)
 		return
 	}
-	var catalog struct {
-		SystemIndicators []json.RawMessage `json:"system_indicators"`
-		UserIndicators   []json.RawMessage `json:"user_indicators"`
+	definitions := make([]map[string]any, 0, len(builtins))
+	for _, meta := range builtins {
+		definitions = append(definitions, builtinDefinition(meta))
 	}
-	if err := json.Unmarshal(raw, &catalog); err != nil {
-		upstreamError(w, err)
-		return
-	}
-	definitions := make([]map[string]any, 0, len(catalog.SystemIndicators)+len(catalog.UserIndicators))
-	for _, item := range catalog.SystemIndicators {
-		if def, ok := normalizeDefinition(item, "system"); ok {
-			definitions = append(definitions, def)
-		}
-	}
-	if includeUser && len(catalog.UserIndicators) > 0 && h.Scope != nil {
-		visible, err := h.visibleIndicators(r.Context(), actor)
-		if err != nil {
-			slog.Error("indicator visibility lookup failed", "error", err)
-			web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
-			return
-		}
-		isAdmin := actor.Kind == auth.KindSession && actor.User != nil && actor.User.Role == "admin"
-		for _, item := range catalog.UserIndicators {
-			def, ok := normalizeDefinition(item, "user")
-			if !ok {
-				continue
+	if includeUser {
+		if cs := h.customStore(); cs != nil {
+			customs, err := cs.ListVisible(r.Context(), actor)
+			if err != nil {
+				slog.Error("custom indicators lookup failed", "error", err)
+				web.Error(w, http.StatusServiceUnavailable, "Сервис недоступен")
+				return
 			}
-			if code, _ := def["code"].(string); isAdmin || visible[code] {
-				definitions = append(definitions, def)
+			for _, v := range customs {
+				definitions = append(definitions, customDefinition(v))
 			}
 		}
 	}
 	web.WriteJSON(w, http.StatusOK, map[string]any{"indicators": definitions})
 }
 
-// visibleIndicators lists the custom indicator codes the actor may read:
-// the public rows plus the caller's own for a session user, and only the
-// public rows for a service actor. A nil scope hides every custom
-// indicator, so a misconfigured server leaks nothing.
-func (h *Handlers) visibleIndicators(ctx context.Context, actor auth.Actor) (map[string]bool, error) {
-	if h.Scope == nil {
-		return map[string]bool{}, nil
+func parseDateBound(raw string, endOfDay bool) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), nil
+		}
 	}
-	if actor.Kind != auth.KindSession || actor.User == nil {
-		return h.Scope.VisibleIndicators(ctx, nil)
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		if endOfDay {
+			return t.Add(24*time.Hour - time.Second).UTC(), nil
+		}
+		return t.UTC(), nil
 	}
-	id := actor.User.ID
-	return h.Scope.VisibleIndicators(ctx, &id)
+	return time.Time{}, errors.New("неверный формат даты: " + raw)
+}
+
+func barsToProto(bars []market.Bar) *indicatorsv1.Bars {
+	n := len(bars)
+	out := &indicatorsv1.Bars{
+		TsMs:   make([]int64, n),
+		Open:   make([]float64, n),
+		High:   make([]float64, n),
+		Low:    make([]float64, n),
+		Close:  make([]float64, n),
+		Volume: make([]float64, n),
+	}
+	var prevDay string
+	for i, b := range bars {
+		ts := b.Datetime.UTC()
+		out.TsMs[i] = ts.UnixMilli()
+		out.Open[i] = b.Open
+		out.High[i] = b.High
+		out.Low[i] = b.Low
+		out.Close[i] = b.Close
+		out.Volume[i] = b.Volume
+		day := ts.Format("2006-01-02")
+		if i == 0 || day != prevDay {
+			out.SessionStarts = append(out.SessionStarts, uint32(i))
+			prevDay = day
+		}
+	}
+	return out
 }
 
 // FetchSeries answers POST /api/FetchIndicatorSeries.
+// Loads candles from market.Service, sends columnar Bars + indicator specs to
+// indicator-runtime over gRPC, and returns series JSON for the chart.
 func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
+	actor, _ := auth.ActorFromContext(r.Context())
 	var in seriesRequest
 	if !web.ReadJSON(w, r, &in) {
 		return
@@ -268,24 +395,176 @@ func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
 		web.Error(w, http.StatusUnprocessableEntity, "Нужны symbol, interval и хотя бы один индикатор")
 		return
 	}
-	payload := map[string]any{
-		"symbol":     in.Symbol,
-		"interval":   in.Interval,
-		"date_from":  in.DateFrom,
-		"date_to":    in.DateTo,
-		"indicators": in.Indicators,
-	}
-	if in.Exchange != nil && *in.Exchange != "" {
-		payload["exchange"] = *in.Exchange
-	}
-	raw, err := h.Runtime.ComputeSeries(r.Context(), payload)
-	if err != nil {
-		upstreamError(w, err)
+	if h.Quotes == nil {
+		web.Error(w, http.StatusServiceUnavailable, "Сервис котировок не настроен")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	from, err := parseDateBound(in.DateFrom, false)
+	if err != nil {
+		web.Error(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	to, err := parseDateBound(in.DateTo, true)
+	if err != nil {
+		web.Error(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	exchange := ""
+	if in.Exchange != nil {
+		exchange = strings.TrimSpace(*in.Exchange)
+	}
+	qs, err := h.Quotes.Quotes(r.Context(), strings.TrimSpace(in.Symbol), exchange, from, to, strings.TrimSpace(in.Interval))
+	if err != nil {
+		if errors.Is(err, market.ErrUnknownInterval) {
+			web.Error(w, http.StatusUnprocessableEntity, "Неизвестный интервал: "+in.Interval)
+			return
+		}
+		slog.Error("load quotes for indicators failed", "symbol", in.Symbol, "error", err)
+		web.Error(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	type reqMeta struct {
+		kind       string
+		outputType string
+		scale      string
+		params     map[string]any
+	}
+	metaByID := make(map[string]reqMeta, len(in.Indicators))
+	pbReqs := make([]*indicatorsv1.IndicatorRequest, 0, len(in.Indicators))
+	cs := h.customStore()
+
+	for _, item := range in.Indicators {
+		code := strings.TrimSpace(strings.ToLower(item.Code))
+		pbParams := make(map[string]*indicatorsv1.ParamValue, len(item.Params))
+		for k, v := range item.Params {
+			if pv := anyToParamValue(v); pv != nil {
+				pbParams[k] = pv
+			}
+		}
+		pbReq := &indicatorsv1.IndicatorRequest{
+			Id:     item.InstanceID,
+			Params: pbParams,
+		}
+		if !isSystemCode(code) && cs != nil {
+			if custom, err := cs.FetchVersion(r.Context(), actor, code, ""); err == nil {
+				pbReq.Source = &indicatorsv1.IndicatorRequest_Custom{
+					Custom: &indicatorsv1.CustomIndicator{
+						Code:       custom.Code,
+						LuauSource: custom.Source,
+					},
+				}
+				metaByID[item.InstanceID] = reqMeta{
+					kind:       "user",
+					outputType: custom.OutputType,
+					scale:      custom.Scale,
+					params:     item.Params,
+				}
+				pbReqs = append(pbReqs, pbReq)
+				continue
+			}
+		}
+		pbReq.Source = &indicatorsv1.IndicatorRequest_BuiltinCode{BuiltinCode: code}
+		metaByID[item.InstanceID] = reqMeta{
+			kind:       "system",
+			outputType: "line",
+			scale:      "separate",
+			params:     item.Params,
+		}
+		pbReqs = append(pbReqs, pbReq)
+	}
+
+	resp, err := h.Client.Compute(r.Context(), &indicatorsv1.ComputeRequest{
+		Bars:       barsToProto(qs.Bars),
+		Indicators: pbReqs,
+	})
+	if err != nil {
+		grpcError(w, err)
+		return
+	}
+
+	// Enrich system output_type/scale from builtin catalog metadata when available.
+	builtinByCode := map[string]*indicatorsv1.IndicatorMeta{}
+	if builtins, err := h.Client.ListBuiltin(r.Context()); err == nil {
+		for _, m := range builtins {
+			builtinByCode[m.GetCode()] = m
+		}
+	}
+
+	barTimes := make([]string, len(qs.Bars))
+	for i, b := range qs.Bars {
+		barTimes[i] = b.Datetime.UTC().Format(time.RFC3339)
+	}
+
+	warnings := []string{}
+	results := make([]map[string]any, 0, len(resp.GetResults()))
+	for _, res := range resp.GetResults() {
+		if res.GetError() != "" {
+			warnings = append(warnings, res.GetId()+": "+res.GetError())
+			continue
+		}
+		rm := metaByID[res.GetId()]
+		if rm.kind == "system" {
+			if bm := builtinByCode[res.GetCode()]; bm != nil {
+				rm.outputType = builtinOutputType(bm)
+				rm.scale = builtinScale(bm.GetScale())
+			}
+		}
+		outputs := res.GetOutputs()
+		outputKeys := make([]string, 0, len(outputs))
+		for _, s := range outputs {
+			outputKeys = append(outputKeys, s.GetKey())
+		}
+		points := make([]map[string]any, 0, len(barTimes))
+		for i, dt := range barTimes {
+			vals := make(map[string]any, len(outputs))
+			hasFinite := false
+			for _, s := range outputs {
+				vs := s.GetValues()
+				if i < len(vs) && !math.IsNaN(vs[i]) && !math.IsInf(vs[i], 0) {
+					vals[s.GetKey()] = vs[i]
+					hasFinite = true
+				} else {
+					vals[s.GetKey()] = nil
+				}
+			}
+			if hasFinite {
+				points = append(points, map[string]any{
+					"datetime": dt,
+					"values":   vals,
+				})
+			}
+		}
+		paramsOut := rm.params
+		if paramsOut == nil {
+			paramsOut = map[string]any{}
+		}
+		results = append(results, map[string]any{
+			"instance_id": res.GetId(),
+			"code":        res.GetCode(),
+			"kind":        rm.kind,
+			"output_type": rm.outputType,
+			"scale":       rm.scale,
+			"outputs":     outputKeys,
+			"params":      paramsOut,
+			"points":      points,
+		})
+	}
+
+	var exPtr *string
+	if qs.Exchange != "" {
+		ex := qs.Exchange
+		exPtr = &ex
+	}
+	web.WriteJSON(w, http.StatusOK, map[string]any{
+		"symbol":      qs.Symbol,
+		"exchange":    exPtr,
+		"interval":    qs.Interval,
+		"indicators":  results,
+		"warnings":    warnings,
+		"cached":      false,
+		"computed_at": time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func failIndicator(w http.ResponseWriter, err error) {

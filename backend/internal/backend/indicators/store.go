@@ -31,10 +31,11 @@ type ValidationError struct{ Detail string }
 func (e *ValidationError) Error() string { return e.Detail }
 
 func isSystemCode(code string) bool {
-	switch code {
-	case "sma", "ema", "smma", "wma", "rsi", "macd", "bollinger", "atr", "williams_r",
-		"stochastic", "cci", "mfi", "obv", "session_vwap", "vwap", "swings", "donchian",
-		"keltner", "adx", "supertrend":
+	switch strings.TrimSpace(strings.ToLower(code)) {
+	case "sma", "ema", "wma", "rma", "smma", "dema", "tema",
+		"vwap", "session_vwap", "bbands", "bollinger", "donchian", "sar", "supertrend",
+		"rsi", "macd", "atr", "adx", "cci", "mfi", "obv",
+		"stoch", "stochastic", "willr", "williams_r", "aroon", "roc", "mom":
 		return true
 	}
 	return false
@@ -312,6 +313,53 @@ func (s *Store) FetchVersion(ctx context.Context, actor auth.Actor, code, versio
 	v.ParamsSchema = normalizeParameters(paramsAny)
 	v.CreatedAt = web.Timestamp(created)
 	return v, nil
+}
+
+// ListVisible returns active versions of every custom indicator readable by actor.
+func (s *Store) ListVisible(ctx context.Context, actor auth.Actor) ([]CustomIndicatorView, error) {
+	if s == nil || s.pool == nil {
+		return nil, nil
+	}
+	isAdmin := actor.Kind == auth.KindSession && actor.User != nil && actor.User.Role == "admin"
+	var userID *uuid.UUID
+	if actor.Kind == auth.KindSession && actor.User != nil {
+		id := actor.User.ID
+		userID = &id
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT i.id, i.code, i.name, i.description, i.is_public,
+		       iv.version_hash, iv.source, iv.language, iv.scale, iv.output_type,
+		       iv.outputs, iv.params_schema, iv.min_bars, iv.created_at
+		FROM backtestthis.indicators i
+		JOIN backtestthis.indicator_versions iv ON iv.version_hash = i.active_version_hash
+		WHERE $1::bool OR i.is_public OR ($2::uuid IS NOT NULL AND i.owner_user_id = $2)
+		ORDER BY i.code`, isAdmin, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CustomIndicatorView{}
+	for rows.Next() {
+		var v CustomIndicatorView
+		var outputsRaw, paramsRaw json.RawMessage
+		var created time.Time
+		if err := rows.Scan(
+			&v.ID, &v.Code, &v.Name, &v.Description, &v.IsPublic,
+			&v.VersionHash, &v.Source, &v.Language, &v.Scale, &v.OutputType,
+			&outputsRaw, &paramsRaw, &v.MinBars, &created,
+		); err != nil {
+			return nil, err
+		}
+		var outAny any
+		_ = json.Unmarshal(outputsRaw, &outAny)
+		v.Outputs = normalizeOutputs(outAny)
+		var paramsAny any
+		_ = json.Unmarshal(paramsRaw, &paramsAny)
+		v.ParamsSchema = normalizeParameters(paramsAny)
+		v.CreatedAt = web.Timestamp(created)
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 // Delete removes a custom indicator owned by user (or any for admin).
