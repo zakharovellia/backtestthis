@@ -683,14 +683,14 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 		return raw
 	}
 	return map[string]any{
-		"run":                     detail,
-		"kpis":                    defaultJSON(kpis, "{}"),
-		"equity":                  defaultJSON(equity, "[]"),
-		"signals":                 signals,
-		"drawings":                defaultJSON(drawings, "[]"),
-		"drawings_truncated":      drawingsTruncated,
-		"markers":                 defaultJSON(markers, "[]"),
-		"markers_truncated":       markersTruncated,
+		"run":                detail,
+		"kpis":               defaultJSON(kpis, "{}"),
+		"equity":             defaultJSON(equity, "[]"),
+		"signals":            signals,
+		"drawings":           defaultJSON(drawings, "[]"),
+		"drawings_truncated": drawingsTruncated,
+		"markers":            defaultJSON(markers, "[]"),
+		"markers_truncated":  markersTruncated,
 		"events_page": map[string]any{
 			"items": events, "total": total, "limit": 100, "next_cursor": nextCursor,
 		},
