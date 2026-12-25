@@ -58,6 +58,53 @@ func TestPushOpenSnapshot(t *testing.T) {
 	}
 }
 
+func TestPushPublishesTickChannel(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx := context.Background()
+	sub := client.Subscribe(ctx, model.TickChannel("SBER"))
+	t.Cleanup(func() { _ = sub.Close() })
+	if _, err := sub.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	p := New(client)
+	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
+	p.now = func() time.Time { return now }
+	start := now.Add(-time.Minute)
+
+	if err := p.Push(ctx, "SBER", model.Tick{Bar: bar(start), Closed: false}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := sub.ReceiveMessage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap model.OpenSnapshot
+	if err := json.Unmarshal([]byte(msg.Payload), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Closed || snap.Bar.Close != 11 {
+		t.Fatalf("ожидали открытый тик, получили %+v", snap)
+	}
+
+	if err := p.Push(ctx, "SBER", model.Tick{Bar: bar(start), Closed: true}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err = sub.ReceiveMessage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(msg.Payload), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Closed {
+		t.Fatalf("ожидали закрытый тик, получили %+v", snap)
+	}
+}
+
 func TestPushClosedBarAppendsWindow(t *testing.T) {
 	now := time.Date(2026, 12, 3, 10, 20, 0, 0, time.UTC)
 	pipeline, server := newTestPipelineAt(t, now)

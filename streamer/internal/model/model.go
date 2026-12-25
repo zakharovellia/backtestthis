@@ -72,6 +72,12 @@ func BarsKey(symbol string) string {
 	return "live:bars:" + symbol + ":1min"
 }
 
+// TickChannel — Redis Pub/Sub канал мгновенных обновлений свечи символа
+// (подписан live-runtime).
+func TickChannel(symbol string) string {
+	return "live:ticks:" + symbol
+}
+
 // MinuteStart — начало минуты UTC.
 func MinuteStart(at time.Time) time.Time {
 	return at.UTC().Truncate(time.Minute)

@@ -37,6 +37,8 @@ jobs:
             dockerfile: indicator-runtime/Dockerfile
           - name: backtest-runtime
             dockerfile: backtest-runtime/Dockerfile
+          - name: live-runtime
+            dockerfile: live-runtime/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

@@ -327,9 +327,15 @@ impl StrategyVm {
             .exec()
             .map_err(map_lua_err)?;
 
-        let on_bar: Function = lua.globals().get("on_bar").map_err(|_| {
-            StrategyError::Luau("function on_bar(state, bar, ind, ctx) is required".into())
-        })?;
+        let on_bar: Function = lua
+            .globals()
+            .get::<Function>("on_tick")
+            .or_else(|_| lua.globals().get::<Function>("on_bar"))
+            .map_err(|_| {
+                StrategyError::Luau(
+                    "function on_tick(state, bar, ind, ctx) or on_bar(...) is required".into(),
+                )
+            })?;
 
         let params_tbl = lua.create_table().map_err(map_lua_err)?;
         for (k, v) in &meta.params {
@@ -411,6 +417,7 @@ impl StrategyVm {
         self.bar_tbl
             .set("in_session", bar.in_session)
             .map_err(map_lua_err)?;
+        self.bar_tbl.set("is_closed", true).map_err(map_lua_err)?;
 
         for &(tf, maybe_bar) in htf {
             match maybe_bar {

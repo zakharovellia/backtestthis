@@ -97,6 +97,14 @@ func (r *RedisLive) DropQuotaSlot(ctx context.Context, user, slot string) error 
 	return r.rdb.ZRem(ctx, quotaKeyPrefix+user, slot).Err()
 }
 
+// NotifyControl pings live-runtime to immediately reload strategy state.
+func (r *RedisLive) NotifyControl(ctx context.Context, runtimeID string) {
+	if r == nil || r.rdb == nil {
+		return
+	}
+	_ = r.rdb.Publish(ctx, liveControlChannel, runtimeID).Err()
+}
+
 // logRedisFailure degrades a mid-stream Redis hiccup to a log line: the
 // streamer simply sees stale marks and the quota slot stays one TTL.
 func logRedisFailure(op string, err error) {

@@ -97,7 +97,7 @@ services:
       # Secure-кука; включите при работе за TLS.
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      RUNTIME_URL: http://runtime:8095
+      RUNTIME_URL: http://live-runtime:8093
       INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
       CODE418_URL: ${CODE418_URL:-}
       CODE418_TOKEN: ${CODE418_TOKEN:-}
@@ -171,6 +171,34 @@ services:
       INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
       RUN_TIMEOUT_SECS: ${BACKTEST_RUN_TIMEOUT_SECS:-900}
       RUST_LOG: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
+  # Событийный live-воркер: держит тёплые Luau VM и state стратегий в памяти,
+  # принимает мгновенные тики из Redis Pub/Sub (live:ticks:*) и шлёт сигналы
+  # в Redis Stream (backtestthis:live:signals) для Telegram/брокера в backend.
+  live-runtime:
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/live-runtime:${TAG:-latest}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      indicator-runtime:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
+      HEALTH_ADDR: 0.0.0.0:8093
+      SHARD_THREADS: ${LIVE_SHARD_THREADS:-2}
+      SHARD_ID: ${LIVE_SHARD_ID:-0}
+      SHARD_COUNT: ${LIVE_SHARD_COUNT:-1}
+      TICK_TIMEOUT_MS: ${LIVE_TICK_TIMEOUT_MS:-200}
+      RUST_LOG: ${LOG_LEVEL:-info}
+    expose:
+      - "8093"
     restart: unless-stopped
 
   # Агент-координатор code418: генерирует Luau-стратегии по задаче из бэкенда.

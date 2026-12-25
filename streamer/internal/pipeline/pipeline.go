@@ -54,8 +54,12 @@ func (p *Pipeline) Push(ctx context.Context, symbol string, tick model.Tick) err
 		return fmt.Errorf("pipeline: снапшот %s: %w", symbol, err)
 	}
 	openKey := model.OpenKey(symbol)
+	tickCh := model.TickChannel(symbol)
 	if !tick.Closed {
-		if err := p.redis.Set(ctx, openKey, snapshot, FormingTTL).Err(); err != nil {
+		pipe := p.redis.TxPipeline()
+		pipe.Set(ctx, openKey, snapshot, FormingTTL)
+		pipe.Publish(ctx, tickCh, snapshot)
+		if _, err := pipe.Exec(ctx); err != nil {
 			return fmt.Errorf("pipeline: live:open %s: %w", symbol, err)
 		}
 		return nil
@@ -67,6 +71,7 @@ func (p *Pipeline) Push(ctx context.Context, symbol string, tick model.Tick) err
 	pipe := p.redis.TxPipeline()
 	pipe.Set(ctx, openKey, snapshot, ClosedTTL)
 	replaceBarAndTrim(ctx, pipe, model.BarsKey(symbol), entry)
+	pipe.Publish(ctx, tickCh, snapshot)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("pipeline: закрытая минута %s: %w", symbol, err)
 	}

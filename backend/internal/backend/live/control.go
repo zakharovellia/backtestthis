@@ -139,8 +139,11 @@ func (s *ControlService) WithBroker(b Broker) *ControlService {
 	return s
 }
 
-// Run ticks the live coordinator until ctx ends.
+// Run ticks the live coordinator and consumes instant signals from live-runtime until ctx ends.
 func (s *ControlService) Run(ctx context.Context) {
+	if s.redis != nil {
+		go s.consumeSignals(ctx)
+	}
 	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
 	for {
@@ -311,6 +314,7 @@ func (s *ControlService) StartLive(ctx context.Context, actor auth.Actor, in Sta
 	if err != nil {
 		return liveCard{}, err
 	}
+	s.notifyControl(ctx, id)
 	return s.card(ctx, id)
 }
 
@@ -377,6 +381,7 @@ func (s *ControlService) StopLive(ctx context.Context, actor auth.Actor, id uuid
 	if err != nil {
 		return liveCard{}, err
 	}
+	s.notifyControl(ctx, id)
 	return s.card(ctx, id)
 }
 
@@ -396,6 +401,7 @@ func (s *ControlService) UpdateMode(ctx context.Context, actor auth.Actor, id uu
 	if err != nil {
 		return liveCard{}, err
 	}
+	s.notifyControl(ctx, id)
 	return s.card(ctx, id)
 }
 
@@ -978,6 +984,11 @@ func abs(v float64) float64 {
 func (s *ControlService) Tick(ctx context.Context) error {
 	s.expireSignals(ctx)
 	s.keepWatch(ctx)
+	if s.runtime == nil {
+		// Live strategy evaluation is handled event-driven by live-runtime
+		// (signals arrive immediately via backtestthis:live:signals stream).
+		return nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT sr.id, sr.user_id, sr.name, sr.version_hash, sr.account_id, sr.execution_mode,
 		       sr.params, sr.instruments, sr.last_bar_at,

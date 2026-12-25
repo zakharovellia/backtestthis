@@ -297,20 +297,40 @@ func (s *Service) Journal(ctx context.Context, actor auth.Actor, filter JournalF
 	return &view, nil
 }
 
+func (s *Service) notifyControl(ctx context.Context, id uuid.UUID) {
+	if n, ok := s.redis.(interface {
+		NotifyControl(context.Context, string)
+	}); ok {
+		n.NotifyControl(ctx, id.String())
+	}
+}
+
 // Pause flags one owned strategy paused.
 func (s *Service) Pause(ctx context.Context, actor auth.Actor, id uuid.UUID) (Strategy, error) {
-	return s.store.PauseStrategy(ctx, actor.User.ID, id)
+	st, err := s.store.PauseStrategy(ctx, actor.User.ID, id)
+	if err == nil {
+		s.notifyControl(ctx, id)
+	}
+	return st, err
 }
 
 // Resume clears the pause of one owned strategy.
 func (s *Service) Resume(ctx context.Context, actor auth.Actor, id uuid.UUID) (Strategy, error) {
-	return s.store.ResumeStrategy(ctx, actor.User.ID, id)
+	st, err := s.store.ResumeStrategy(ctx, actor.User.ID, id)
+	if err == nil {
+		s.notifyControl(ctx, id)
+	}
+	return st, err
 }
 
 // Restart clears the error, refreshes the heartbeat, and resumes one
 // owned strategy.
 func (s *Service) Restart(ctx context.Context, actor auth.Actor, id uuid.UUID) (Strategy, error) {
-	return s.store.RestartStrategy(ctx, actor.User.ID, id)
+	st, err := s.store.RestartStrategy(ctx, actor.User.ID, id)
+	if err == nil {
+		s.notifyControl(ctx, id)
+	}
+	return st, err
 }
 
 // SetInstruments validates and replaces the instrument set of one owned
@@ -320,7 +340,11 @@ func (s *Service) SetInstruments(ctx context.Context, actor auth.Actor, id uuid.
 	if err != nil {
 		return Strategy{}, err
 	}
-	return s.store.SetInstruments(ctx, actor.User.ID, id, instruments)
+	st, err := s.store.SetInstruments(ctx, actor.User.ID, id, instruments)
+	if err == nil {
+		s.notifyControl(ctx, id)
+	}
+	return st, err
 }
 
 // card renders the strategy card with its pnl history.

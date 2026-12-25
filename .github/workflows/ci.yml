@@ -101,6 +101,23 @@ jobs:
           cargo clippy --all-targets
           cargo test --locked
 
+  live-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Сборка Luau и системные пакеты
+        run: sudo apt-get update && sudo apt-get install -y g++ cmake pkg-config
+      - name: Формат, анализ и тесты
+        working-directory: live-runtime
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets
+          cargo test --locked
+
   dashboard:
     runs-on: ubuntu-latest
     timeout-minutes: 20
