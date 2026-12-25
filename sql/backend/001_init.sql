@@ -752,8 +752,6 @@ CREATE TABLE IF NOT EXISTS backtestthis.backtest_reports (
     pnl_histogram jsonb NOT NULL DEFAULT '[]',
     markers jsonb NOT NULL DEFAULT '[]',
     markers_truncated boolean NOT NULL DEFAULT false,
-    wave_segments jsonb NOT NULL DEFAULT '[]',
-    wave_segments_truncated boolean NOT NULL DEFAULT false,
     drawings jsonb NOT NULL DEFAULT '[]',
     drawings_truncated boolean NOT NULL DEFAULT false
 );
@@ -1422,7 +1420,9 @@ ALTER TABLE backtestthis.symbols
 
 ALTER TABLE backtestthis.backtest_reports
     ADD COLUMN IF NOT EXISTS drawings jsonb NOT NULL DEFAULT '[]',
-    ADD COLUMN IF NOT EXISTS drawings_truncated boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS drawings_truncated boolean NOT NULL DEFAULT false,
+    DROP COLUMN IF EXISTS wave_segments,
+    DROP COLUMN IF EXISTS wave_segments_truncated;
 
 -- В журнале остаётся только единственная миграция 001_init.
 DELETE FROM backtestthis.schema_migrations

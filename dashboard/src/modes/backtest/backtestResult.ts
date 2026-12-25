@@ -202,8 +202,6 @@ export interface BacktestResult {
   kpis: BacktestKpis
   equity: EquityPoint[]
   signals: BacktestSignal[]
-  waveSegments: WaveSegment[]
-  waveSegmentsTruncated: boolean
   drawings?: Record<string, unknown>[]
   drawingsTruncated?: boolean
   markers: BacktestMarker[]
@@ -571,8 +569,6 @@ export function parseBacktestResult(raw: unknown): BacktestResult {
     kpis: parseKpis(record.kpis),
     equity: parseEquity(record.equity),
     signals: parseSignals(record.signals),
-    waveSegments: parseWaveSegments(record.wave_segments),
-    waveSegmentsTruncated: record.wave_segments_truncated === true,
     drawings: Array.isArray(record.drawings)
       ? record.drawings.filter((item): item is Record<string, unknown> => isRecord(item))
       : [],

@@ -630,14 +630,14 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 	if err != nil {
 		return nil, err
 	}
-	var kpis, equity, monthly, histogram, markers, segments, drawings json.RawMessage
-	var markersTruncated, segmentsTruncated, drawingsTruncated bool
+	var kpis, equity, monthly, histogram, markers, drawings json.RawMessage
+	var markersTruncated, drawingsTruncated bool
 	err = s.pool.QueryRow(ctx, `
-		SELECT kpis, equity, monthly_returns, pnl_histogram, markers, wave_segments,
-		       markers_truncated, wave_segments_truncated, drawings, drawings_truncated
+		SELECT kpis, equity, monthly_returns, pnl_histogram, markers,
+		       markers_truncated, drawings, drawings_truncated
 		FROM backtestthis.backtest_reports WHERE run_id = $1`, runID).Scan(
-		&kpis, &equity, &monthly, &histogram, &markers, &segments,
-		&markersTruncated, &segmentsTruncated, &drawings, &drawingsTruncated)
+		&kpis, &equity, &monthly, &histogram, &markers,
+		&markersTruncated, &drawings, &drawingsTruncated)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, &ValidationError{"Результат прогона ещё не готов"}
 	}
@@ -687,8 +687,6 @@ func (s *Service) Result(ctx context.Context, actor auth.Actor, runID uuid.UUID)
 		"kpis":                    defaultJSON(kpis, "{}"),
 		"equity":                  defaultJSON(equity, "[]"),
 		"signals":                 signals,
-		"wave_segments":           defaultJSON(segments, "[]"),
-		"wave_segments_truncated": segmentsTruncated,
 		"drawings":                defaultJSON(drawings, "[]"),
 		"drawings_truncated":      drawingsTruncated,
 		"markers":                 defaultJSON(markers, "[]"),

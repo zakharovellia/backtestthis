@@ -2,13 +2,12 @@
 // справа — тем же компонентом PriceChart и той же раскладкой, что и на вкладке «День».
 // Отображает маркеры сигналов, уровни цены/средней/SL/TP, волны и индикаторы стратегии.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { BacktestResult, WaveSegment } from '@/api/backtest'
+import type { BacktestResult } from '@/api/backtest'
 import {
   fetchIndicatorDefinitions,
   fetchIndicatorSeries,
   type IndicatorDefinition,
   type IndicatorSeriesResult,
-  type IndicatorSeriesSegment,
 } from '@/api/indicators'
 import { fetchQuotes, type Quote } from '@/api/quotes'
 import { fetchStrategyIndicators, type StrategyIndicator } from '@/api/strategies'
@@ -79,24 +78,6 @@ interface BatchTradeDrillProps {
   runResult?: BacktestResult | null
   indicatorOverrides?: Record<string, Record<string, unknown>>
   onBack: () => void
-}
-
-function waveSegmentToIndicatorSegment(seg: WaveSegment): IndicatorSeriesSegment {
-  return {
-    ordinal: seg.ordinal,
-    side: seg.side,
-    status: seg.status,
-    armed_at: seg.armedAt,
-    ended_at: seg.endedAt,
-    p1: seg.p1,
-    n1: seg.n1,
-    p2: seg.p2,
-    n2: seg.n2,
-    wave_end_price: seg.waveEndPrice,
-    neck_end_price: seg.neckEndPrice,
-    trigger_price: seg.triggerPrice,
-    invalidation_reason: seg.invalidationReason,
-  }
 }
 
 export function BatchTradeDrill({
@@ -282,43 +263,14 @@ export function BatchTradeDrill({
     [paneSeries],
   )
 
-  const waveOverlay = useMemo<GraphSeriesRender | null>(() => {
-    const segments = runResult?.waveSegments ?? []
-    if (!segments.length) return null
-    return {
-      instanceId: 'run:waves',
-      code: 'waves',
-      label: t('bt.wave.waves' as TranslationKey),
-      scale: 'price',
-      outputType: 'segments',
-      lines: [],
-      histogram: null,
-      segments: segments.map(waveSegmentToIndicatorSegment),
-    }
-  }, [runResult?.waveSegments, t])
-
-  const renderedByPane = useMemo(() => {
-    const build = (interval: ChartInterval, bars: Quote[]) => {
-      const list = selectChartRenders(combinedSelections, seriesInputs, bars, interval, '1min')
-      if (!waveOverlay) return list
-      const alreadyHasSegments = list.some((item) => item.segments.length > 0)
-      if (alreadyHasSegments) return list
-      if (interval === '1D') {
-        const dailySegments = waveOverlay.segments.filter((seg) => {
-          const p1 = typeof seg.p1?.time === 'string' ? Date.parse(seg.p1.time) : NaN
-          const end = typeof seg.ended_at === 'string' ? Date.parse(seg.ended_at) : NaN
-          return Number.isFinite(p1) && Number.isFinite(end) && end - p1 >= 2 * 86400 * 1000
-        })
-        return dailySegments.length ? [...list, { ...waveOverlay, segments: dailySegments }] : list
-      }
-      return [...list, waveOverlay]
-    }
-    return {
-      daily: build('1D', quotes.daily),
-      hourly: build('1h', quotes.hourly),
-      minute: build('1min', quotes.minute),
-    }
-  }, [combinedSelections, seriesInputs, quotes, waveOverlay])
+  const renderedByPane = useMemo(
+    () => ({
+      daily: selectChartRenders(combinedSelections, seriesInputs, quotes.daily, '1D', '1min'),
+      hourly: selectChartRenders(combinedSelections, seriesInputs, quotes.hourly, '1h', '1min'),
+      minute: selectChartRenders(combinedSelections, seriesInputs, quotes.minute, '1min', '1min'),
+    }),
+    [combinedSelections, seriesInputs, quotes],
+  )
 
   const statuses = useMemo(
     () =>

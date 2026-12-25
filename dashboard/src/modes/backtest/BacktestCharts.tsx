@@ -369,7 +369,7 @@ interface WaveChartProps {
   markers: BacktestMarker[];
   signals: BacktestSignal[];
   graphSeries: GraphSeriesRender[];
-  waveTruncated: boolean;
+  waveTruncated?: boolean;
   markerTruncated: boolean;
   focusTime: string | null;
   selectedSignalOrdinal: number | null;

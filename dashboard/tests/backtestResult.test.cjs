@@ -93,23 +93,6 @@ const payload = {
       reason: 'exit_tp',
     },
   ],
-  wave_segments: [
-    {
-      ordinal: 1,
-      side: 'long',
-      status: 'armed',
-      armed_at: '2026-01-02T00:00:00Z',
-      ended_at: '2026-01-03T00:00:00Z',
-      p1: { time: '2026-01-01T00:00:00Z', price: 1 },
-      n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
-      p2: { time: '2026-01-02T00:00:00Z', price: 1.4 },
-      n2: { time: '2026-01-02T12:00:00Z', price: 0.9 },
-      wave_end_price: 1.6,
-      neck_end_price: 0.95,
-      trigger_price: 1.45,
-    },
-  ],
-  wave_segments_truncated: true,
   markers: [
     {
       ordinal: 1,
@@ -191,9 +174,6 @@ test('parseBacktestResult normalizes the snake_case payload', () => {
   assert.equal(parsed.signals[0].reason, 'entry_break')
   assert.equal(parsed.signals[1].action, 'close')
   assert.equal(parsed.signals[1].realizedPnl, 9.916)
-  assert.equal(parsed.waveSegments[0].p2.price, 1.4)
-  assert.equal(parsed.waveSegments[0].waveEndPrice, 1.6)
-  assert.equal(parsed.waveSegmentsTruncated, true)
   assert.equal(parsed.markers[1].kind, 'move_sl_be')
   assert.equal(parsed.markersTruncated, false)
   assert.equal(parsed.eventsPage.total, 250)
@@ -208,7 +188,6 @@ test('parseBacktestResult accepts kpi lists and empty payloads honestly', () => 
   assert.equal(list.kpis.SHARPE, 1.4)
   const empty = result.parseBacktestResult(null)
   assert.deepEqual(empty.signals, [])
-  assert.deepEqual(empty.waveSegments, [])
   assert.deepEqual(empty.markers, [])
   assert.equal(empty.eventsPage.nextCursor, null)
   assert.equal(empty.eventsPage.total, 0)
@@ -229,8 +208,23 @@ test('runIsTerminal and progressPercent report status and progress', () => {
   assert.equal(result.progressPercent({ progressCompleted: 1, progressTotal: 0 }), null)
 })
 
+const sampleSegment = {
+  ordinal: 1,
+  side: 'long',
+  status: 'armed',
+  armed_at: '2026-01-02T00:00:00Z',
+  ended_at: '2026-01-03T00:00:00Z',
+  p1: { time: '2026-01-01T00:00:00Z', price: 1 },
+  n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
+  p2: { time: '2026-01-02T00:00:00Z', price: 1.4 },
+  n2: { time: '2026-01-02T12:00:00Z', price: 0.9 },
+  wave_end_price: 1.6,
+  neck_end_price: 0.95,
+  trigger_price: 1.45,
+}
+
 test('waveLines builds the zigzag, wave, neck and trigger lines', () => {
-  const seg = result.parseBacktestResult(payload).waveSegments[0]
+  const seg = result.parseWaveSegments([sampleSegment])[0]
   const lines = result.waveLines(seg)
   assert.equal(lines.zigzag.length, 4)
   assert.equal(lines.zigzag[0].price, 1)
@@ -396,25 +390,23 @@ test('formatPercent and formatUtcTime keep the sign and the UTC suffix', () => {
 })
 
 test('waveLines deduplicates repeated timestamps into a strictly increasing series', () => {
-  const parsed = result.parseBacktestResult({
-    wave_segments: [
-      {
-        ordinal: 1,
-        side: 'long',
-        status: 'armed',
-        armed_at: '2026-01-02T00:00:00Z',
-        ended_at: '2026-01-02T00:00:00Z',
-        p1: { time: '2026-01-01T00:00:00Z', price: 1 },
-        n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
-        p2: { time: '2026-01-01T00:00:00Z', price: 1.4 },
-        n2: { time: '2026-01-01T06:00:00Z', price: 0.9 },
-        wave_end_price: 1.6,
-        neck_end_price: 0.95,
-        trigger_price: 1.45,
-      },
-    ],
-  })
-  const lines = result.waveLines(parsed.waveSegments[0])
+  const seg = result.parseWaveSegments([
+    {
+      ordinal: 1,
+      side: 'long',
+      status: 'armed',
+      armed_at: '2026-01-02T00:00:00Z',
+      ended_at: '2026-01-02T00:00:00Z',
+      p1: { time: '2026-01-01T00:00:00Z', price: 1 },
+      n1: { time: '2026-01-01T06:00:00Z', price: 0.5 },
+      p2: { time: '2026-01-01T00:00:00Z', price: 1.4 },
+      n2: { time: '2026-01-01T06:00:00Z', price: 0.9 },
+      wave_end_price: 1.6,
+      neck_end_price: 0.95,
+      trigger_price: 1.45,
+    },
+  ])[0]
+  const lines = result.waveLines(seg)
   const times = lines.zigzag.map((point) => point.time)
   assert.deepEqual(times, ['2026-01-01T00:00:00Z', '2026-01-01T06:00:00Z'])
   assert.equal(lines.zigzag[0].price, 1.4)
@@ -592,7 +584,7 @@ test('periodRange clamps end-of-month dates cleanly', () => {
 })
 
 test('segmentCoversTime and sortSignals compare timestamps numerically', () => {
-  const seg = result.parseBacktestResult(payload).waveSegments[0]
+  const seg = result.parseWaveSegments([sampleSegment])[0]
   assert.equal(result.segmentCoversTime(seg, '2026-01-02T03:00:00+03:00'), true)
   assert.equal(result.segmentCoversTime(seg, '2026-01-02T02:59:59+03:00'), false)
   const signals = result.parseSignals([

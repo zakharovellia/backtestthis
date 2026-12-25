@@ -69,8 +69,6 @@ function entry(symbol, overrides = {}) {
             kpis,
             equity,
             signals,
-            waveSegments: [],
-            waveSegmentsTruncated: false,
             markers: [],
             markersTruncated: false,
             eventsPage: { items: [], total: 0, limit: 100, nextCursor: null },

@@ -154,12 +154,13 @@ export function ResultsDashboard({
     () => sortSignals(filterSignals(result.signals, filter), sortKey, sortDir),
     [result.signals, filter, sortKey, sortDir],
   )
-  const effectiveWaveSegments = useMemo(() => {
-    if (result.waveSegments.length) return result.waveSegments
-    return graphSeries.flatMap((render) =>
-      render.segments.length ? parseWaveSegments(render.segments) : [],
-    )
-  }, [result.waveSegments, graphSeries])
+  const effectiveWaveSegments = useMemo(
+    () =>
+      graphSeries.flatMap((render) =>
+        render.segments.length ? parseWaveSegments(render.segments) : [],
+      ),
+    [graphSeries],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -441,7 +442,6 @@ export function ResultsDashboard({
               markers={result.markers}
               signals={result.signals}
               graphSeries={graphSeries}
-              waveTruncated={result.waveSegmentsTruncated}
               markerTruncated={result.markersTruncated}
               focusTime={focusTime}
               selectedSignalOrdinal={selectedSignalOrdinal}
