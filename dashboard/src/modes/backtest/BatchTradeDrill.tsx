@@ -7,6 +7,7 @@ import {
   fetchIndicatorDefinitions,
   fetchIndicatorSeries,
   type IndicatorDefinition,
+  type IndicatorDrawing,
   type IndicatorSeriesResult,
 } from '@/api/indicators'
 import { fetchQuotes, type Quote } from '@/api/quotes'
@@ -77,6 +78,8 @@ interface BatchTradeDrillProps {
   versionHash?: string | null
   runResult?: BacktestResult | null
   indicatorOverrides?: Record<string, Record<string, unknown>>
+  onPrev?: () => void
+  onNext?: () => void
   onBack: () => void
 }
 
@@ -85,6 +88,8 @@ export function BatchTradeDrill({
   versionHash,
   runResult,
   indicatorOverrides,
+  onPrev,
+  onNext,
   onBack,
 }: BatchTradeDrillProps) {
   const { t, locale } = useI18n()
@@ -263,14 +268,67 @@ export function BatchTradeDrill({
     [paneSeries],
   )
 
-  const renderedByPane = useMemo(
-    () => ({
+  const runDrawings = useMemo<IndicatorDrawing[]>(() => {
+    const out: IndicatorDrawing[] = []
+    for (const raw of runResult?.drawings ?? []) {
+      const t1 = Number(raw.t1_ms)
+      const p1 = Number(raw.p1)
+      const t2 = Number(raw.t2_ms)
+      const p2 = Number(raw.p2)
+      if (!Number.isFinite(t1) || !Number.isFinite(p1) || !Number.isFinite(t2) || !Number.isFinite(p2)) {
+        continue
+      }
+      out.push({
+        id: typeof raw.id === 'string' ? raw.id : '',
+        kind: typeof raw.kind === 'string' ? raw.kind : 'line',
+        t1_ms: t1,
+        p1,
+        t2_ms: t2,
+        p2,
+        color: typeof raw.color === 'string' ? raw.color : '#64d2ff',
+        label: typeof raw.label === 'string' ? raw.label : '',
+        style: typeof raw.style === 'string' ? raw.style : 'solid',
+      })
+    }
+    return out
+  }, [runResult?.drawings])
+
+  const renderedByPane = useMemo(() => {
+    const attachRunDrawings = (list: GraphSeriesRender[]): GraphSeriesRender[] => {
+      if (!runDrawings.length) return list
+      const existingIds = new Set<string>()
+      for (const render of list) {
+        for (const d of render.drawings ?? []) {
+          if (d.id) existingIds.add(d.id)
+        }
+      }
+      const extra = runDrawings.filter((d) => !d.id || !existingIds.has(d.id))
+      if (!extra.length) return list
+      return [
+        ...list,
+        {
+          instanceId: '__run_drawings__',
+          code: '__run_drawings__',
+          label: '',
+          scale: 'price',
+          outputType: 'segments',
+          lines: [],
+          histogram: null,
+          segments: [],
+          drawings: extra,
+        },
+      ]
+    }
+    return {
       daily: selectChartRenders(combinedSelections, seriesInputs, quotes.daily, '1D', '1min'),
-      hourly: selectChartRenders(combinedSelections, seriesInputs, quotes.hourly, '1h', '1min'),
-      minute: selectChartRenders(combinedSelections, seriesInputs, quotes.minute, '1min', '1min'),
-    }),
-    [combinedSelections, seriesInputs, quotes],
-  )
+      hourly: attachRunDrawings(
+        selectChartRenders(combinedSelections, seriesInputs, quotes.hourly, '1h', '1min'),
+      ),
+      minute: attachRunDrawings(
+        selectChartRenders(combinedSelections, seriesInputs, quotes.minute, '1min', '1min'),
+      ),
+    }
+  }, [combinedSelections, seriesInputs, quotes, runDrawings])
 
   const statuses = useMemo(
     () =>
@@ -427,6 +485,16 @@ export function BatchTradeDrill({
           </small>
         </div>
         <div className="bt-results-actions">
+          {onPrev || onNext ? (
+            <div className="segmented" role="group">
+              <button type="button" disabled={!onPrev} onClick={onPrev}>
+                {t('bt.batch.drillPrev' as TranslationKey)}
+              </button>
+              <button type="button" disabled={!onNext} onClick={onNext}>
+                {t('bt.batch.drillNext' as TranslationKey)}
+              </button>
+            </div>
+          ) : null}
           <button
             type="button"
             className={`btn sm${popoverOpen ? ' tinted' : ''}`}

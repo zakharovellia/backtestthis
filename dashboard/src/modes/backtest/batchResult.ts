@@ -53,6 +53,8 @@ export interface BatchSignalFilter {
   side: 'all' | SignalSide
   result: 'all' | 'win' | 'loss'
   query: string
+  dateFrom?: string
+  dateTo?: string
 }
 
 export const EMPTY_BATCH_FILTER: BatchSignalFilter = {
@@ -60,6 +62,17 @@ export const EMPTY_BATCH_FILTER: BatchSignalFilter = {
   side: 'all',
   result: 'all',
   query: '',
+  dateFrom: '',
+  dateTo: '',
+}
+
+export interface RunGroup {
+  key: string
+  batchId: string | null
+  lead: BacktestRunSummary
+  runs: BacktestRunSummary[]
+  symbolCount: number
+  totalTrades: number
 }
 
 export type BatchSortKey = 'time' | 'symbol' | 'qty' | 'price' | 'realizedPnl' | 'realizedPnlPct'
@@ -320,6 +333,232 @@ export function aggregateEquity(
   return points
 }
 
+function parseFilterBound(raw: string | undefined, endOfDay: boolean): number | null {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return null
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
+    : trimmed
+  const ms = Date.parse(iso)
+  return Number.isNaN(ms) ? null : ms
+}
+
+export function isBatchFilterActive(filter: BatchSignalFilter): boolean {
+  return (
+    filter.symbol !== 'all' ||
+    filter.side !== 'all' ||
+    filter.result !== 'all' ||
+    filter.query.trim() !== '' ||
+    (filter.dateFrom ?? '').trim() !== '' ||
+    (filter.dateTo ?? '').trim() !== ''
+  )
+}
+
+function hasTradeLevelFilter(filter: BatchSignalFilter): boolean {
+  return filter.side !== 'all' || filter.result !== 'all' || filter.query.trim() !== ''
+}
+
+/**
+ * Кривая капитала по текущему фильтру:
+ * - без фильтра: полная средняя кривая портфеля (`aggregateEquity`);
+ * - фильтр только по инструменту и/или датам: обрезаем и перебазируем кривые
+ *   соответствующих инструментов на окно `[dateFrom, dateTo]`;
+ * - фильтр по стороне/исходу/поиску: кумулятивная кривая по закрывающим сигналам
+ *   отфильтрованной выборки (от базы 100).
+ */
+export function filteredEquity(
+  entries: BatchRunEntry[],
+  visibleSignals: BatchSignal[],
+  filter: BatchSignalFilter,
+  limit = AGGREGATE_EQUITY_LIMIT,
+): EquityPoint[] {
+  if (!isBatchFilterActive(filter)) {
+    return aggregateEquity(entries, limit)
+  }
+  if (!hasTradeLevelFilter(filter)) {
+    const fromMs = parseFilterBound(filter.dateFrom, false)
+    const toMs = parseFilterBound(filter.dateTo, true)
+    const matchingEntries: BatchRunEntry[] = []
+    for (const entry of entries) {
+      if (filter.symbol !== 'all' && entry.run.symbol !== filter.symbol) continue
+      if (!entry.result) continue
+      const sliced = entry.result.equity.filter((point) => {
+        const ms = Date.parse(point.datetime)
+        if (Number.isNaN(ms)) return true
+        if (fromMs !== null && ms < fromMs) return false
+        if (toMs !== null && ms > toMs) return false
+        return true
+      })
+      if (!sliced.length) continue
+      matchingEntries.push({
+        ...entry,
+        result: { ...entry.result, equity: sliced },
+      })
+    }
+    return aggregateEquity(matchingEntries, limit)
+  }
+
+  const closing = visibleSignals
+    .filter((sig) => isClosingSignal(sig))
+    .slice()
+    .sort((a, b) => compareTimestamps(a.time, b.time))
+  if (!closing.length) return []
+
+  const points: EquityPoint[] = []
+  let eq = 100
+  let peak = 100
+  for (const sig of closing) {
+    eq = Math.max(0.01, eq * (1 + sig.realizedPnlPct / 100))
+    peak = Math.max(peak, eq)
+    points.push({
+      datetime: sig.time,
+      equity: eq,
+      buyHoldEquity: null,
+      drawdownPct: peak > 0 ? ((peak - eq) / peak) * 100 : 0,
+    })
+  }
+  return points
+}
+
+/**
+ * Сводные метрики по текущему фильтру: при пустом фильтре идентичны `batchSummary`,
+ * при активном фильтре пересчитываются ровно по `visibleSignals` и `equity`.
+ */
+export function filteredBatchSummary(
+  entries: BatchRunEntry[],
+  visibleSignals: BatchSignal[],
+  equity: EquityPoint[],
+  filter: BatchSignalFilter,
+): BatchSummary {
+  if (!isBatchFilterActive(filter)) {
+    return batchSummary(entries, equity)
+  }
+  const base = batchSummary(entries, equity)
+  let totalPnl = 0
+  let closedCount = 0
+  let wins = 0
+  let decided = 0
+  let buyCount = 0
+  let sellCount = 0
+  let grossProfit = 0
+  let grossLoss = 0
+  const symbolReturn = new Map<string, number>()
+  const visibleSymbols = new Set<string>()
+
+  for (const sig of visibleSignals) {
+    if (sig.symbol) visibleSymbols.add(sig.symbol)
+    if (sig.side === 'buy') buyCount += 1
+    else sellCount += 1
+    if (!isClosingSignal(sig)) continue
+    closedCount += 1
+    totalPnl += sig.realizedPnl
+    symbolReturn.set(sig.symbol, (symbolReturn.get(sig.symbol) ?? 0) + sig.realizedPnlPct)
+    if (sig.realizedPnl > 0) {
+      wins += 1
+      grossProfit += sig.realizedPnl
+      decided += 1
+    } else if (sig.realizedPnl < 0) {
+      grossLoss += Math.abs(sig.realizedPnl)
+      decided += 1
+    }
+  }
+
+  let bestSymbol: string | null = null
+  let bestReturnPct: number | null = null
+  let worstSymbol: string | null = null
+  let worstReturnPct: number | null = null
+  let returnSum = 0
+  let returnCount = 0
+
+  for (const [sym, ret] of symbolReturn) {
+    returnSum += ret
+    returnCount += 1
+    if (bestReturnPct === null || ret > bestReturnPct) {
+      bestReturnPct = ret
+      bestSymbol = sym
+    }
+    if (worstReturnPct === null || ret < worstReturnPct) {
+      worstReturnPct = ret
+      worstSymbol = sym
+    }
+  }
+
+  // Если фильтр только по инструменту/датам и есть перебазированная кривая эквити,
+  // берём доходность прямо по кривой (точнее отражает сложный процент).
+  let avgReturnPct: number | null = returnCount ? returnSum / returnCount : null
+  if (!hasTradeLevelFilter(filter) && equity.length >= 2) {
+    const first = equity[0].equity
+    const last = equity[equity.length - 1].equity
+    if (first > 0) avgReturnPct = ((last - first) / first) * 100
+  }
+
+  let maxDrawdownPct: number | null = null
+  for (const point of equity) {
+    if (point.drawdownPct === null) continue
+    maxDrawdownPct = Math.max(maxDrawdownPct ?? 0, point.drawdownPct)
+  }
+
+  const instrumentCount =
+    filter.symbol !== 'all'
+      ? 1
+      : visibleSymbols.size || entries.filter((e) => e.run.status === 'done').length
+
+  return {
+    ...base,
+    instrumentCount,
+    totalPnl: closedCount > 0 ? totalPnl : visibleSignals.length > 0 ? 0 : null,
+    avgReturnPct,
+    totalSignals: visibleSignals.length,
+    closedCount,
+    winRate: decided ? (wins / decided) * 100 : null,
+    profitFactor: grossLoss > 0 ? grossProfit / grossLoss : null,
+    maxDrawdownPct,
+    buyCount,
+    sellCount,
+    bestSymbol,
+    bestReturnPct,
+    worstSymbol,
+    worstReturnPct,
+  }
+}
+
+/** Группирует список прогонов по batchId (для компактного селекта в шапке). */
+export function groupRunBatches(runs: BacktestRunSummary[]): RunGroup[] {
+  const groups: RunGroup[] = []
+  const byBatch = new Map<string, RunGroup>()
+  for (const run of runs) {
+    if (run.batchId) {
+      const existing = byBatch.get(run.batchId)
+      if (existing) {
+        existing.runs.push(run)
+        existing.symbolCount = existing.runs.length
+        existing.totalTrades += run.tradeCount ?? 0
+        continue
+      }
+      const group: RunGroup = {
+        key: `batch:${run.batchId}`,
+        batchId: run.batchId,
+        lead: run,
+        runs: [run],
+        symbolCount: 1,
+        totalTrades: run.tradeCount ?? 0,
+      }
+      byBatch.set(run.batchId, group)
+      groups.push(group)
+    } else {
+      groups.push({
+        key: `run:${run.runId}`,
+        batchId: null,
+        lead: run,
+        runs: [run],
+        symbolCount: 1,
+        totalTrades: run.tradeCount ?? 0,
+      })
+    }
+  }
+  return groups
+}
+
 function signalMatchesQuery(signal: BatchSignal, query: string): boolean {
   const needle = query.trim().toLowerCase()
   if (!needle) return true
@@ -332,11 +571,20 @@ export function filterBatchSignals(
   signals: BatchSignal[],
   filter: BatchSignalFilter,
 ): BatchSignal[] {
+  const fromMs = parseFilterBound(filter.dateFrom, false)
+  const toMs = parseFilterBound(filter.dateTo, true)
   return signals.filter((signal) => {
     if (filter.symbol !== 'all' && signal.symbol !== filter.symbol) return false
     if (filter.side !== 'all' && signal.side !== filter.side) return false
     if (filter.result === 'win' && signal.realizedPnl <= 0) return false
     if (filter.result === 'loss' && signal.realizedPnl >= 0) return false
+    if (fromMs !== null || toMs !== null) {
+      const ms = Date.parse(signal.time)
+      if (!Number.isNaN(ms)) {
+        if (fromMs !== null && ms < fromMs) return false
+        if (toMs !== null && ms > toMs) return false
+      }
+    }
     return signalMatchesQuery(signal, filter.query)
   })
 }

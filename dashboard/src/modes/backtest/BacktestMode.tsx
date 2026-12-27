@@ -61,7 +61,7 @@ import {
 import { BacktestProgress } from './BacktestProgress'
 import { BatchResultsDashboard } from './BatchResultsDashboard'
 import { BatchTradeDrill } from './BatchTradeDrill'
-import type { BatchSignal } from './batchResult'
+import { groupRunBatches, type BatchSignal } from './batchResult'
 import { ResultsDashboard } from './ResultsDashboard'
 import { NewStrategyModal } from './NewStrategyModal'
 import { EditStrategyVersionModal } from './EditStrategyVersionModal'
@@ -1055,10 +1055,18 @@ export function BacktestMode({
     activeRun && !result && (activeRun.status === 'error' || activeRun.status === 'cancelled'),
   )
   const showResults = Boolean(activeRun && result)
-  // Батч (шаблон из нескольких инструментов) всегда показываем сводным экраном:
-  // у него свои прогресс/ошибки по инструментам, и один упавший прогон не
-  // должен подменять сводку. Одиночный прогон — прежний дашборд с волнами.
-  const showBatch = batchRuns.length > 1
+  // Единый экран результатов (сводные метрики + эквити + таблица сделок с фильтрами
+  // и провалом в 3 графика D1/H1/M1) для батча и для любого завершённого прогона.
+  const showBatch = batchRuns.length > 1 || Boolean(activeRun && result)
+  const unifiedRuns = useMemo(
+    () => (batchRuns.length > 0 ? batchRuns : activeRun ? [activeRun] : []),
+    [batchRuns, activeRun],
+  )
+  const runGroups = useMemo(() => groupRunBatches(runs), [runs])
+  const activeGroupKey = useMemo(() => {
+    if (!activeRun) return ''
+    return activeRun.batchId ? `batch:${activeRun.batchId}` : `run:${activeRun.runId}`
+  }, [activeRun])
 
   const loadMoreEvents = async () => {
     if (!activeRun || eventsPage.nextCursor === null || loadingMoreEvents) return
@@ -1346,13 +1354,6 @@ export function BacktestMode({
             ),
           )
         }
-        runs={runs}
-        activeRunId={activeRun?.runId ?? null}
-        onOpenRun={(run) => void openRun(run)}
-        onCancelRun={(run) => void cancelRun(run)}
-        onDeleteRun={(runId) => void removeRun(runId)}
-        cancellingRunIds={cancellingRunIds}
-        deletingRunIds={deletingRunIds}
         running={running}
         launchError={launchError}
         onRun={() => void runBacktest()}
@@ -1388,11 +1389,51 @@ export function BacktestMode({
             <>
               <ChevronRightIcon size={11} />
               <span className="bt-crumb-cur">
-                {activeRun.strategyName || activeRun.versionHash.slice(0, 12)} · {activeRun.symbol}
+                {activeRun.strategyName || activeRun.versionHash.slice(0, 12)} ·{' '}
+                {batchRuns.length > 1
+                  ? t('bt.batch.runsCount' as TranslationKey, { count: batchRuns.length })
+                  : activeRun.symbol}
               </span>
             </>
           ) : null}
           <span className="bt-grow" />
+          {runGroups.length ? (
+            <select
+              className="select bt-crumb-runs"
+              aria-label={t('bt.batch.runsPick' as TranslationKey)}
+              value={activeGroupKey}
+              onChange={(event) => {
+                const picked = runGroups.find((item) => item.key === event.target.value)
+                if (picked) void openRun(picked.lead)
+              }}
+            >
+              <option value="">{t('bt.batch.runsPick' as TranslationKey)}…</option>
+              {runGroups.map((group) => {
+                const name = group.lead.strategyName || group.lead.versionHash.slice(0, 8)
+                const scope =
+                  group.symbolCount > 1
+                    ? t('bt.batch.runsCount' as TranslationKey, { count: group.symbolCount })
+                    : group.lead.symbol
+                return (
+                  <option key={group.key} value={group.key}>
+                    {name} · {scope} ({group.lead.dateFrom}–{group.lead.dateTo})
+                  </option>
+                )
+              })}
+            </select>
+          ) : null}
+          {activeRun && !runInProgress(activeRun.status) ? (
+            <button
+              type="button"
+              className="btn sm bt-crumb-del"
+              title={t('bt.deleteRun')}
+              aria-label={t('bt.deleteRun')}
+              disabled={deletingRunIds.has(activeRun.runId)}
+              onClick={() => void removeRun(activeRun.runId)}
+            >
+              ×
+            </button>
+          ) : null}
           {activeRun ? (
             <button
               type="button"
@@ -1426,9 +1467,10 @@ export function BacktestMode({
             />
           ) : showBatch ? (
             <BatchResultsDashboard
-              key={batchRuns[0]?.batchId ?? batchRuns[0]?.runId ?? 'batch'}
-              runs={batchRuns}
+              key={unifiedRuns[0]?.batchId ?? unifiedRuns[0]?.runId ?? 'batch'}
+              runs={unifiedRuns}
               seed={result}
+              indicatorOverrides={activeRun?.paramsSnapshot?.indicators}
               refreshRuns={refreshBatch}
             />
           ) : showProgress || showTerminal ? (

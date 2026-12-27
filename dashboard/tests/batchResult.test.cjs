@@ -456,8 +456,8 @@ test('mapLimit keeps the input order and never exceeds the limit', async () => {
 
 test('the batch screen renders the summary, the average equity and the signals table', () => {
   const screen = readSource('../src/modes/backtest/BatchResultsDashboard.tsx')
-  assert.match(screen, /batchSummary\(/)
-  assert.match(screen, /aggregateEquity\(/)
+  assert.match(screen, /filteredBatchSummary\(/)
+  assert.match(screen, /filteredEquity\(/)
   assert.match(screen, /EquityChart/)
   assert.match(screen, /filterBatchSignals\(/)
   assert.match(screen, /sortBatchSignals\(/)
@@ -479,9 +479,9 @@ test('the drill-down reuses the day-mode PriceChart layout', () => {
   assert.match(drill, /DRILL_INTERVALS/)
 })
 
-test('backtest mode shows the batch screen for multi-instrument runs', () => {
+test('backtest mode shows the unified results screen for finished and multi-instrument runs', () => {
   const mode = readSource('../src/modes/backtest/BacktestMode.tsx')
-  assert.match(mode, /const showBatch = batchRuns\.length > 1/)
+  assert.match(mode, /const showBatch = batchRuns\.length > 1 \|\| Boolean\(activeRun && result\)/)
   assert.match(mode, /<BatchResultsDashboard/)
   assert.match(mode, /fetchBacktestRuns\(\{ batchId, limit: 100 \}\)/)
 })
@@ -512,7 +512,7 @@ test('switching batches remounts the batch screen instead of reusing its state',
   const start = mode.indexOf('<BatchResultsDashboard')
   assert.ok(start >= 0, 'expected the batch screen in backtest mode')
   const block = mode.slice(start, mode.indexOf('/>', start))
-  assert.match(block, /key=\{batchRuns\[0\]\?\.batchId \?\? batchRuns\[0\]\?\.runId \?\? 'batch'\}/)
+  assert.match(block, /key=\{unifiedRuns\[0\]\?\.batchId \?\? unifiedRuns\[0\]\?\.runId \?\? 'batch'\}/)
 })
 
 test('the empty signals table says "loading" while results are still on the way', () => {
@@ -565,4 +565,59 @@ test('drillWindows bounds hourly window on multi-year intervals to prevent 422',
   const dailyBars =
     Math.floor((Date.parse(windows.daily.to) - Date.parse(windows.daily.from)) / 86_400_000) + 1
   assert.ok(dailyBars <= 10000, `daily window had ${dailyBars} bars`)
+})
+
+test('filterBatchSignals and filteredBatchSummary recompute KPIs and equity for date and symbol filters', () => {
+  const entries = [
+    entry('BTCUSDT', {
+      runId: 'r1',
+      kpis: { NET_PROFIT: 150, RETURN_PCT: 15 },
+      equity: [
+        equityPoint('2026-10-01T00:00:00Z', 1000),
+        equityPoint('2026-10-15T00:00:00Z', 1100),
+        equityPoint('2026-10-28T13:00:00Z', 1150),
+      ],
+      signals: [
+        signal({ ordinal: 1, symbol: 'BTCUSDT', time: '2026-10-10T10:00:00Z', action: 'close', side: 'sell', realizedPnl: -50, realizedPnlPct: -5 }),
+        signal({ ordinal: 2, symbol: 'BTCUSDT', time: '2026-10-28T13:20:00Z', action: 'close', side: 'buy', realizedPnl: 200, realizedPnlPct: 20 }),
+      ],
+    }),
+    entry('ETHUSDT', {
+      runId: 'r2',
+      kpis: { NET_PROFIT: -20, RETURN_PCT: -2 },
+      equity: [
+        equityPoint('2026-10-01T00:00:00Z', 1000),
+        equityPoint('2026-10-28T13:00:00Z', 980),
+      ],
+      signals: [
+        signal({ ordinal: 1, symbol: 'ETHUSDT', time: '2026-10-20T10:00:00Z', action: 'close', side: 'sell', realizedPnl: -20, realizedPnlPct: -2 }),
+      ],
+    }),
+  ]
+  const all = batch.batchSignals(entries)
+  const filter = { ...batch.EMPTY_BATCH_FILTER, symbol: 'BTCUSDT', dateFrom: '2026-10-15', dateTo: '2026-10-31' }
+  const visible = batch.filterBatchSignals(all, filter)
+  assert.deepEqual(visible.map((s) => s.key), ['r1:2'])
+
+  const eq = batch.filteredEquity(entries, visible, filter)
+  assert.equal(eq.length, 2)
+  const sum = batch.filteredBatchSummary(entries, visible, eq, filter)
+  assert.equal(sum.instrumentCount, 1)
+  assert.equal(sum.totalPnl, 200)
+  assert.equal(sum.winRate, 100)
+  assert.equal(sum.totalSignals, 1)
+  assert.equal(sum.bestSymbol, 'BTCUSDT')
+})
+
+test('groupRunBatches collapses multi-instrument batches into one topbar option', () => {
+  const groups = batch.groupRunBatches([
+    { ...entry('BTCUSDT', { runId: 'r1' }).run, batchId: 'b1', tradeCount: 3 },
+    { ...entry('ETHUSDT', { runId: 'r2' }).run, batchId: 'b1', tradeCount: 2 },
+    { ...entry('SBER', { runId: 'r3' }).run, batchId: null, tradeCount: 4 },
+  ])
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0].symbolCount, 2)
+  assert.equal(groups[0].totalTrades, 5)
+  assert.equal(groups[1].symbolCount, 1)
+  assert.equal(groups[1].lead.symbol, 'SBER')
 })

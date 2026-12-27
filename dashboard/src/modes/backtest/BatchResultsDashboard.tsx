@@ -17,14 +17,15 @@ import {
   formatSignedNumber,
   formatUtcTime,
 } from './backtestFormat'
-import { isClosingSignal } from './backtestResult'
+import { isClosingSignal, signalsToCsv } from './backtestResult'
 import {
   EMPTY_BATCH_FILTER,
-  aggregateEquity,
   batchSignals,
-  batchSummary,
   batchSymbols,
   filterBatchSignals,
+  filteredBatchSummary,
+  filteredEquity,
+  isBatchFilterActive,
   mapLimit,
   sortBatchSignals,
   type BatchRunEntry,
@@ -71,6 +72,7 @@ interface BatchResultsDashboardProps {
   runs: BacktestRunSummary[]
   /** Результат открытого прогона, если уже загружен: повторно не запрашиваем. */
   seed: BacktestResult | null
+  indicatorOverrides?: Record<string, Record<string, unknown>>
   refreshRuns: () => Promise<void>
 }
 
@@ -84,7 +86,12 @@ function orderedRuns(runs: BacktestRunSummary[]): BacktestRunSummary[] {
   })
 }
 
-export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsDashboardProps) {
+export function BatchResultsDashboard({
+  runs,
+  seed,
+  indicatorOverrides,
+  refreshRuns,
+}: BatchResultsDashboardProps) {
   const { t, locale } = useI18n()
   const [loaded, setLoaded] = useState<Record<string, LoadedResult>>(() =>
     seed ? { [seed.run.runId]: { result: seed, error: null } } : {},
@@ -186,16 +193,34 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
     }
   }, [hasPending, refreshRuns])
 
-  const equity = useMemo(() => aggregateEquity(entries), [entries])
-  const summary = useMemo(() => batchSummary(entries, equity), [entries, equity])
   const allSignals = useMemo(() => batchSignals(entries), [entries])
   const symbols = useMemo(() => batchSymbols(entries), [entries])
   const visibleSignals = useMemo(
     () => sortBatchSignals(filterBatchSignals(allSignals, filter), sortKey, sortDir),
     [allSignals, filter, sortKey, sortDir],
   )
+  const filterActive = isBatchFilterActive(filter)
+  const equity = useMemo(
+    () => filteredEquity(entries, visibleSignals, filter),
+    [entries, visibleSignals, filter],
+  )
+  const summary = useMemo(
+    () => filteredBatchSummary(entries, visibleSignals, equity, filter),
+    [entries, visibleSignals, equity, filter],
+  )
   const failed = entries.filter((entry) => entry.error)
   const loadingResults = doneRuns.some((run) => !loaded[run.runId])
+
+  const exportCsv = () => {
+    if (!visibleSignals.length) return
+    const blob = new Blob([signalsToCsv(visibleSignals)], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `backtest-${filter.symbol !== 'all' ? filter.symbol : batchRuns.length === 1 ? batchRuns[0].symbol : 'signals'}.csv`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 
   const toggleSort = (key: BatchSortKey) => {
     if (sortKey === key) {
@@ -216,15 +241,24 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
   const kpi = (code: string) => t(`bt.kpi.${code}` as TranslationKey)
 
   if (drill) {
+    const drillIdx = visibleSignals.findIndex((item) => item.key === drill.key)
+    const prevSignal = drillIdx > 0 ? visibleSignals[drillIdx - 1] : null
+    const nextSignal =
+      drillIdx >= 0 && drillIdx + 1 < visibleSignals.length ? visibleSignals[drillIdx + 1] : null
     return (
       <BatchTradeDrill
         signal={drill}
         versionHash={batchRuns[0]?.versionHash ?? null}
         runResult={loaded[drill.runId]?.result ?? null}
+        indicatorOverrides={indicatorOverrides}
+        onPrev={prevSignal ? () => setDrill(prevSignal) : undefined}
+        onNext={nextSignal ? () => setDrill(nextSignal) : undefined}
         onBack={() => setDrill(null)}
       />
     )
   }
+
+  const singleRun = batchRuns.length === 1 ? batchRuns[0] : null
 
   return (
     <section className="bt-results bt-batch">
@@ -233,18 +267,34 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
           <ChartIcon size={18} />
         </span>
         <div className="bt-results-title">
-          <b>{t('bt.batch.title')}</b>
+          <b>
+            {singleRun
+              ? `${singleRun.strategyName || singleRun.versionHash.slice(0, 12)} · ${singleRun.symbol}`
+              : t('bt.batch.title')}
+          </b>
           <small>
-            {batchRuns[0]?.strategyName || batchRuns[0]?.versionHash.slice(0, 12)} ·{' '}
-            {t('bt.batch.status', {
-              done: summary.doneCount,
-              pending: summary.pendingCount,
-              failed: summary.failedCount,
-              total: summary.instrumentCount,
-            })}
+            {singleRun
+              ? `${singleRun.dateFrom} — ${singleRun.dateTo}`
+              : `${batchRuns[0]?.strategyName || batchRuns[0]?.versionHash.slice(0, 12)} · ${t(
+                  'bt.batch.status',
+                  {
+                    done: summary.doneCount,
+                    pending: summary.pendingCount,
+                    failed: summary.failedCount,
+                    total: summary.instrumentCount,
+                  },
+                )}`}
           </small>
         </div>
         <div className="bt-results-actions">
+          {filterActive ? (
+            <span className="bt-filter-badge">{t('bt.batch.filteredBadge' as TranslationKey)}</span>
+          ) : null}
+          {visibleSignals.length ? (
+            <button type="button" className="btn sm" onClick={exportCsv}>
+              CSV
+            </button>
+          ) : null}
           {loadingResults ? <span className="bt-spinner" aria-hidden="true" /> : null}
         </div>
       </header>
@@ -390,6 +440,26 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
               ))}
             </select>
             <input
+              className="input bt-batch-date"
+              type="date"
+              aria-label={t('bt.batch.dateFrom' as TranslationKey)}
+              title={t('bt.batch.dateFrom' as TranslationKey)}
+              value={filter.dateFrom ?? ''}
+              onChange={(event) =>
+                setFilter((current) => ({ ...current, dateFrom: event.target.value }))
+              }
+            />
+            <input
+              className="input bt-batch-date"
+              type="date"
+              aria-label={t('bt.batch.dateTo' as TranslationKey)}
+              title={t('bt.batch.dateTo' as TranslationKey)}
+              value={filter.dateTo ?? ''}
+              onChange={(event) =>
+                setFilter((current) => ({ ...current, dateTo: event.target.value }))
+              }
+            />
+            <input
               className="input bt-batch-search"
               type="search"
               placeholder={t('bt.batch.search')}
@@ -399,6 +469,15 @@ export function BatchResultsDashboard({ runs, seed, refreshRuns }: BatchResultsD
                 setFilter((current) => ({ ...current, query: event.target.value }))
               }
             />
+            {filterActive ? (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setFilter(EMPTY_BATCH_FILTER)}
+              >
+                {t('bt.batch.resetFilter' as TranslationKey)}
+              </button>
+            ) : null}
           </div>
         </div>
         {visibleSignals.length ? (

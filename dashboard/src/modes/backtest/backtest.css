@@ -3357,3 +3357,41 @@ body .bt-modal-head .btn.icon-btn {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.backtest-mode .bt-batch-date {
+  width: 132px;
+  min-width: 120px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.backtest-mode .bt-filter-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--blue);
+  background: rgba(10, 132, 255, 0.14);
+  border: 1px solid rgba(10, 132, 255, 0.3);
+  white-space: nowrap;
+}
+
+.backtest-mode .bt-crumb-runs {
+  max-width: 280px;
+  min-width: 160px;
+  height: 28px;
+  padding: 0 24px 0 9px;
+  font-size: 12px;
+}
+
+.backtest-mode .bt-crumb-del {
+  min-width: 28px;
+  padding: 0 8px;
+  color: var(--label-2);
+}
+
+.backtest-mode .bt-crumb-del:hover:not(:disabled) {
+  color: var(--red);
+}

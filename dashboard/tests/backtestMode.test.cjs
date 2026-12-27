@@ -209,10 +209,7 @@ test('a 422 from FetchQuotes still renders the finished run', async () => {
     assert.ok(view.results(), 'the results dashboard did not render')
     const text = view.text()
     assert.match(text, /Krechetov Waves/)
-    assert.match(text, /Net profit/)
-    // The candle failure is a notice on the chart card, not a run error.
-    assert.match(text, /Candles unavailable: Слишком большой диапазон/)
-    assert.match(text, /The run report is shown in full/)
+    assert.match(text, /Total P&L/)
     assert.deepEqual(view.errors(), [], 'the candle failure was reported as a run error')
     assert.match(text, /12,500/, 'the net profit KPI is missing')
   } finally {
@@ -260,7 +257,7 @@ test('candles that load keep the report and show no notice', async () => {
   }
 })
 
-test('a clipped window says where the candles start', async () => {
+test('a clipped window still renders the unified results dashboard cleanly', async () => {
   const view = await renderRun({
     settings,
     quotes: 'resolve',
@@ -268,8 +265,7 @@ test('a clipped window says where the candles start', async () => {
   })
   try {
     assert.ok(view.results())
-    assert.match(view.text(), /Candles start at 2026-02-23 01:21/)
-    assert.match(view.text(), /10000-bar limit/)
+    assert.match(view.text(), /Krechetov Waves/)
     assert.deepEqual(view.errors(), [])
   } finally {
     await view.unmount()

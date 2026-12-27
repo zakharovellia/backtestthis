@@ -6,12 +6,10 @@ import { SymbolPicker } from '@/components/SymbolPicker'
 import type { InstrumentMode, InstrumentTemplate } from '@/components/templates/templateModel'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
-import { formatPercent, formatVersionHash, humanizeParamName } from './backtestFormat'
+import { formatVersionHash, humanizeParamName } from './backtestFormat'
 import {
   PERIOD_PRESETS,
   periodRange,
-  runInProgress,
-  type BacktestRunSummary,
   type PeriodPreset,
 } from './backtestResult'
 
@@ -70,13 +68,6 @@ interface LaunchPanelProps {
   indicatorDefaults: IndicatorParamValues
   onIndicatorParam: (alias: string, name: string, value: string) => void
   onResetIndicators: () => void
-  runs: BacktestRunSummary[]
-  activeRunId: string | null
-  onOpenRun: (run: BacktestRunSummary) => void
-  onCancelRun: (run: BacktestRunSummary) => void
-  onDeleteRun: (runId: string) => void
-  cancellingRunIds?: ReadonlySet<string>
-  deletingRunIds?: ReadonlySet<string>
   running: boolean
   launchError: string | null
   onRun: () => void
@@ -203,13 +194,6 @@ export function LaunchPanel({
   indicatorDefaults,
   onIndicatorParam,
   onResetIndicators,
-  runs,
-  activeRunId,
-  onOpenRun,
-  onCancelRun,
-  onDeleteRun,
-  cancellingRunIds,
-  deletingRunIds,
   running,
   launchError,
   onRun,
@@ -218,7 +202,7 @@ export function LaunchPanel({
   runBlockReason,
   onHideRail,
 }: LaunchPanelProps) {
-  const { t, locale } = useI18n()
+  const { t } = useI18n()
   const [pickerOpen, setPickerOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [instrOpen, setInstrOpen] = useState(false)
@@ -303,7 +287,6 @@ export function LaunchPanel({
           <span className="bt-rail-title">{t('bt.launch.title')}</span>
           <span className="bt-rail-sub">{t('bt.launch.subtitle' as TranslationKey)}</span>
         </div>
-        {runs.length ? <span className="bt-rail-count">{runs.length}</span> : null}
         {onHideRail ? (
           <button
             type="button"
@@ -765,80 +748,6 @@ export function LaunchPanel({
             </div>
           ) : (
             <p className="bt-note">{t('bt.launch.indicatorsEmpty')}</p>
-          )}
-        </div>
-        </section>
-
-        <section className="bt-rail-block">
-        <div className="bt-history">
-          <div className="bt-sec-title">
-            {t('bt.history')}
-            <span className="bt-faint">{runs.length ? runs.length : ''}</span>
-          </div>
-          {runs.length ? (
-            <div className="bt-history-list">
-              {runs.map((run) => {
-                const terminal = !runInProgress(run.status)
-                return (
-                  <div
-                    key={run.runId}
-                    className={`bt-run-item${run.runId === activeRunId ? ' is-cur' : ''}`}
-                  >
-                    <button
-                      type="button"
-                      className="bt-run-open"
-                      title={t('bt.loadRun')}
-                      onClick={() => onOpenRun(run)}
-                    >
-                      <span className="bt-run-t">
-                        <b>
-                          {run.strategyName || formatVersionHash(run.versionHash)} · {run.symbol}
-                        </b>
-                        <small>
-                          {run.dateFrom} — {run.dateTo} ·{' '}
-                          {t(`bt.status.${run.status}` as TranslationKey)}
-                        </small>
-                      </span>
-                      <span className="bt-run-r">
-                        {run.netProfitPct !== null ? (
-                          <span className={run.netProfitPct >= 0 ? 'pos' : 'neg'}>
-                            {formatPercent(run.netProfitPct, locale, 1)}
-                          </span>
-                        ) : (
-                          <span className="bt-faint">—</span>
-                        )}
-                        <small>{run.tradeCount ?? 0}</small>
-                      </span>
-                    </button>
-                    {runInProgress(run.status) ? (
-                      <button
-                        type="button"
-                        className="bt-run-del"
-                        aria-label={t('bt.launch.cancel')}
-                        title={t('bt.launch.cancel')}
-                        disabled={Boolean(cancellingRunIds?.has(run.runId))}
-                        onClick={() => onCancelRun(run)}
-                      >
-                        ■
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="bt-run-del"
-                        aria-label={t('bt.deleteRun')}
-                        title={t('bt.deleteRun')}
-                        disabled={!terminal || Boolean(deletingRunIds?.has(run.runId))}
-                        onClick={() => onDeleteRun(run.runId)}
-                      >
-                        ×
-                      </button>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            <p className="bt-note">{t('bt.historyEmpty')}</p>
           )}
         </div>
         </section>
