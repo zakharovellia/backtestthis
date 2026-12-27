@@ -697,10 +697,29 @@ fn build_ctx(
         let st = step.clone();
         ctx.set(
             "set_sl_tp",
-            lua.create_function(move |_, opts: Option<Table>| {
-                st.borrow_mut()
-                    .actions
-                    .push(parse_order_action("set_sl_tp", opts));
+            lua.create_function(move |_, args: mlua::MultiValue| {
+                let mut iter = args.into_iter();
+                let act = match iter.next() {
+                    Some(LuaValue::Table(t)) => parse_order_action("set_sl_tp", Some(t)),
+                    first => {
+                        let to_num = |v: Option<LuaValue>| match v {
+                            Some(LuaValue::Number(n)) if n.is_finite() && n > 0.0 => Some(n),
+                            Some(LuaValue::Integer(i)) if i > 0 => Some(i as f64),
+                            _ => None,
+                        };
+                        LiveAction {
+                            action: "set_sl_tp".into(),
+                            qty: None,
+                            size_pct: None,
+                            risk_pct: None,
+                            close_pct: None,
+                            stop_loss: to_num(first),
+                            take_profit: to_num(iter.next()),
+                            reason: String::new(),
+                        }
+                    }
+                };
+                st.borrow_mut().actions.push(act);
                 Ok(())
             })
             .map_err(map_lua_err)?,

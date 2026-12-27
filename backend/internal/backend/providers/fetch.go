@@ -18,7 +18,9 @@ import (
 	"github.com/zakharovellia/backtestthis/backend/internal/backend/finamcatalog"
 )
 
-const moexISSDefaultBase = "https://iss.moex.com"
+// MOEX ISS public metadata is served over plain HTTP too; HTTPS uses the
+// Russian Trusted Root CA which is absent from standard Linux/Alpine bundles.
+const moexISSDefaultBase = "http://iss.moex.com"
 
 // Instrument fetches mirror the probe clients: one isolated function per
 // provider, every URL resolved from provider_endpoints.

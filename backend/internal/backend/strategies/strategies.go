@@ -79,9 +79,11 @@ func NewService(pool *pgxpool.Pool, cfg Code418Config) *Service {
 
 func nativeIndicator(code string) bool {
 	switch code {
-	case "sma", "ema", "smma", "wma", "rsi", "macd", "bollinger", "atr", "williams_r",
-		"stochastic", "cci", "mfi", "obv", "session_vwap", "vwap", "swings", "donchian",
-		"keltner", "adx", "supertrend":
+	case "sma", "ema", "wma", "rma", "dema", "tema", "vwap", "bbands", "donchian",
+		"sar", "supertrend", "rsi", "macd", "atr", "adx", "cci", "mfi", "obv",
+		"stoch", "willr", "aroon", "roc", "mom",
+		// Legacy aliases kept for older manifests.
+		"smma", "bollinger", "williams_r", "stochastic", "session_vwap", "keltner", "swings":
 		return true
 	}
 	return false
@@ -826,24 +828,47 @@ func generationPrompt(prompt string, taskID uuid.UUID) string {
 Идея пользователя:
 %s
 
-Критически важно — автоматическое выделение кастомного индикатора:
-Пользователь описывает торговую идею целиком и НЕ просит отдельно создавать индикатор. Ты обязан сам проанализировать идею:
-- Если стратегия опирается на авторский/нестандартный индикатор, геометрический паттерн, волны, уровни, каналы или расчётную разметку, которой нет среди встроенных системных индикаторов (sma, ema, smma, wma, rsi, macd, bollinger, atr, williams_r, stochastic, cci, mfi, obv, session_vwap, swings, donchian, keltner, adx, supertrend), ТЫ ОБЯЗАН вынести этот расчёт в отдельный кастомный Luau-индикатор и вызывать его из стратегии через ctx.indicator("<code>", params, opts).
-- ЗАПРЕЩЕНО прятать расчёт такого индикатора только внутри strategy.luau или вкладывать M.indicator внутрь strategy.luau — платформа регистрирует отдельные кастомные индикаторы в каталоге, чтобы они автоматически отображались на графиках сделок и были доступны в режиме «День».
+Встроенные системные индикаторы (indicator-runtime):
+sma, ema, wma, rma, dema, tema, vwap, bbands, donchian, sar, supertrend, rsi, macd, atr, adx, cci, mfi, obv, stoch, willr, aroon, roc, mom.
 
-Требования к результату:
-1. Создай в корне репозитория файл %s/strategy.luau с кодом стратегии и файл %s/manifest.json с метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
-2. Если нужен один или несколько кастомных индикаторов, создай для каждого отдельный модуль %s/indicator.luau + %s/indicator_manifest.json (или %s/indicators/<code>.luau + %s/indicators/<code>.json), а также продублируй их в массиве "custom_indicators" в manifest.json и JSON-блоке отчёта:
-   [{"code":"snake_case","name":"...","description":"...","scale":"price","output_type":"segments","outputs":[...],"params_schema":[...],"min_bars":60,"source":"..."}]
-   Модуль кастомного индикатора возвращает таблицу M с полями M.meta, M.init(ctx, params) и M.update(state, bar). Для геометрических паттернов и волн используй scale="price", output_type="segments" и возвращай из update таблицу {segments={...}}.
-3. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
-4. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest. Если индикатору нужен старший таймфрейм (например H1), передай { timeframe = "1h" } в ctx.indicator.
-5. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
-6. В M.init(ctx) запроси все нужные индикаторы (системные и созданные кастомные) через ctx.indicator(code, params, opts) и укажи их в manifest.json -> "indicators".
-7. В on_bar используй ctx.position(), ctx.enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop (метод чтения серии — handle:at(0)).
-8. manifest.json содержит JSON:
+Автоматическое выделение кастомного индикатора:
+- Если стратегия опирается на авторский/нестандартный индикатор, геометрический паттерн, волны, уровни или каналы, которых нет среди встроенных, вынеси расчёт в отдельный кастомный Luau-индикатор (%s/indicator.luau + %s/indicator_manifest.json или %s/indicators/<code>.luau + %s/indicators/<code>.json), продублируй в массиве "custom_indicators" в manifest.json и объяви его в meta.indicators стратегии.
+- Контракт кастомного индикатора (глобальные определения, без return M):
+  meta = { code = "snake_case", name = "...", description = "...", scale = "price"|"separate", output_type = "line"|"histogram"|"band"|"composite", min_bars = 50, inputs = { ... }, outputs = { { key = "value", name = "..." } } }
+  function init(params) return { ... } end
+  function on_bar(state, bar, draw) ... return value_or_table end
+
+Контракт стратегии (единый для backtest-runtime и live-runtime; глобальные определения, без return M):
+1. Создай в корне репозитория %s/strategy.luau и %s/manifest.json. Другие файлы репозитория не трогай. Сделай коммит.
+2. В strategy.luau объяви глобальные meta, init(params) и on_tick(state, bar, ind, ctx):
+   meta = {
+       name = "...",
+       description = "...",
+       timeframe = "5min",              -- рабочий ТФ: 1min, 5min, 15min, 30min, 1h, 4h, 1D
+       timeframes = { "1h" },           -- доп. старшие ТФ (опционально)
+       warmup_bars = 50,                -- глубина прогрева до начала окна
+       params = { fast = 10, slow = 30 },
+       indicators = {
+           ema_fast = { code = "ema", period = 10 },
+           ema_h1   = { code = "ema", period = 50, timeframe = "1h" },
+       },
+   }
+   function init(params) return { ... } end
+   function on_tick(state, bar, ind, ctx) ... end
+3. Поля bar: index, ts (миллисекунды UTC!), open, high, low, close, volume, trading_date ("YYYY-MM-DD"), is_session_start, is_session_end, seconds_to_session_end, in_session, is_closed (true на закрытии свечи рабочего ТФ и всегда true в бектесте; для логики по закрытым свечам пиши в начале: if not bar.is_closed then return end), bar.htf["1h"] (последняя закрытая свеча старшего ТФ).
+4. Поля ind: значения всех объявленных в meta.indicators индикаторов по алиасам (ind.ema_fast -> число или nil до прогрева; для мульти-выходных вроде macd/bbands/stoch — таблица { ... }). Все значения старших ТФ строго по закрытым барам без lookahead.
+5. Методы ctx:
+   - ctx.buy({ qty?, size_pct?, risk_pct?, sl?, tp?, reason? })
+   - ctx.sell({ qty?, size_pct?, risk_pct?, sl?, tp?, reason? })
+   - ctx.close({ qty?, close_pct?, reason? })
+   - ctx.set_sl_tp({ sl?, tp? })
+   - ctx.draw({ id?, kind, t1, p1, t2?, p2?, color?, label?, style? })
+   - ctx.position() -> { side, qty, avg_price, stop_loss, take_profit, bars } | nil
+   - ctx.instrument() -> { symbol, exchange, tick_size, point_value, lot_size, price_unit_value }
+   - ctx.equity() -> число
+6. manifest.json содержит JSON:
 {"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"custom_indicators":[],"smoke_summary":{}}
-9. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
+7. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст strategy.luau).
 `, prompt, rel, rel, rel, rel, rel, rel)
 }
 
@@ -860,24 +885,21 @@ func revisionPrompt(name, description, baseHash, baseSource, changes string, tas
 Запрошенные изменения пользователя:
 %s
 
-Критически важно — автоматическое выделение кастомного индикатора:
-Пользователь описывает изменения стратегии целиком и НЕ просит отдельно создавать индикатор. Проверь текущий код и запрос:
-- Если стратегия использует или вводит авторский индикатор, геометрический паттерн, волны, уровни или разметку, которой нет среди встроенных системных индикаторов (sma, ema, smma, wma, rsi, macd, bollinger, atr, williams_r, stochastic, cci, mfi, obv, session_vwap, swings, donchian, keltner, adx, supertrend), ТЫ ОБЯЗАН вынести этот индикатор в отдельный кастомный Luau-модуль (убрав M.indicator или зашитую геометрию из strategy.luau) и вызывать его из стратегии через ctx.indicator("<code>", params, opts).
+Встроенные системные индикаторы (indicator-runtime):
+sma, ema, wma, rma, dema, tema, vwap, bbands, donchian, sar, supertrend, rsi, macd, atr, adx, cci, mfi, obv, stoch, willr, aroon, roc, mom.
 
-Требования к результату:
-1. Создай в корне репозитория файл %s/strategy.luau с обновлённым кодом стратегии и файл %s/manifest.json с обновлёнными метаданными. Другие файлы репозитория не трогай. Сделай коммит с этими файлами.
-2. Если нужен кастомный индикатор (новый или обновлённый), оформи его отдельным файлом %s/indicator.luau + %s/indicator_manifest.json (или %s/indicators/<code>.luau + %s/indicators/<code>.json) и продублируй в массиве "custom_indicators" в manifest.json и JSON-блоке отчёта:
-   [{"code":"snake_case","name":"...","description":"...","scale":"price","output_type":"segments","outputs":[...],"params_schema":[...],"min_bars":60,"source":"..."}]
-   Модуль кастомного индикатора возвращает таблицу M с M.meta, M.init(ctx, params) и M.update(state, bar).
-3. Сохрани рабочую структуру и параметры стратегии, внеся запрошенные изменения.
-4. Модуль strategy.luau возвращает таблицу M с полями M.meta, M.init(ctx) и M.on_bar(state, bar, ctx).
-5. Стратегия всегда исполняется на минутных барах (M1): не добавляй таймфрейм стратегии в meta или manifest (удали legacy M.meta.timeframes, если он был). Если индикатору нужен старший таймфрейм (например H1), передай { timeframe = "1h" } в ctx.indicator.
-6. В M.meta укажи name, description и params (массив {name,type,default,min,max}).
-7. В M.init(ctx) запроси индикаторы (системные и кастомные) через ctx.indicator(code, params, opts) и укажи их в manifest.json -> "indicators".
-8. В on_bar используй ctx.position(), ctx.enter_market/order_stop/order_limit/exit_market/move_sl_be/move_stop (метод чтения серии — handle:at(0)).
-9. manifest.json содержит JSON:
+Требования к результату (новый единый контракт для backtest-runtime и live-runtime):
+1. Создай в корне репозитория %s/strategy.luau и %s/manifest.json. Другие файлы репозитория не трогай. Сделай коммит.
+2. Если нужен кастомный индикатор (новый или обновлённый), оформи его отдельным файлом %s/indicator.luau + %s/indicator_manifest.json (или %s/indicators/<code>.luau + %s/indicators/<code>.json), продублируй в массиве "custom_indicators" в manifest.json. Контракт кастомного индикатора: глобальные meta, init(params), on_bar(state, bar, draw).
+3. Если старый код написан в legacy-формате (local M = {}; M.on_bar; ctx.indicator; handle:at(0); ctx.enter_market), обязательно переведи его на новый глобальный контракт:
+   - глобальные meta = { name, description, timeframe, timeframes, warmup_bars, params, indicators }, init(params), on_tick(state, bar, ind, ctx);
+   - bar.ts в миллисекундах UTC, bar.is_closed (для логики по закрытым барам: if not bar.is_closed then return end), bar.htf["1h"];
+   - индикаторы читаются напрямую из ind.<alias> (число / таблица / nil);
+   - торговые команды: ctx.buy / ctx.sell / ctx.close / ctx.set_sl_tp / ctx.draw, чтение состояния: ctx.position() (avg_price), ctx.instrument(), ctx.equity().
+4. Сохрани рабочую логику и параметры стратегии, внеся запрошенные изменения.
+5. manifest.json содержит JSON:
 {"name":"...","description":"...","warmup_bars":50,"strategy_params_schema":[],"indicators":[],"custom_indicators":[],"smoke_summary":{}}
-10. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст обновлённого strategy.luau).
+6. В конце своего отчёта дополнительно верни JSON-блок с тем же содержимым и полем "source" (полный текст обновлённого strategy.luau).
 `, name, baseHash, description, baseSource, changes, rel, rel, rel, rel, rel, rel)
 }
 
@@ -1479,6 +1501,11 @@ func (s *Service) loadGeneratedDraft(taskID uuid.UUID, report string) (json.RawM
 					}
 				}
 				for _, match := range luaCtxIndicatorRe.FindAllStringSubmatch(string(srcBytes), -1) {
+					if len(match) == 2 && !nativeIndicator(match[1]) {
+						refCodes[match[1]] = true
+					}
+				}
+				for _, match := range luaCodeRe.FindAllStringSubmatch(string(srcBytes), -1) {
 					if len(match) == 2 && !nativeIndicator(match[1]) {
 						refCodes[match[1]] = true
 					}

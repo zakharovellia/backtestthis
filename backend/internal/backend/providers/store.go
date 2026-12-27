@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -762,6 +763,87 @@ func deactivateMissing(ctx context.Context, tx pgx.Tx, providerCode string, fetc
 		}
 	}
 	return deactivated, nil
+}
+
+// UpdateMOEXSpecs refreshes tick_size, point_value, and lot_size for active
+// MOEX equities and futures using public MOEX ISS specifications.
+func (s *PgStore) UpdateMOEXSpecs(ctx context.Context, equities, futures map[string]moexInstrumentSpec) (int, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, symbol, type, tick_size, point_value, lot_size
+		FROM backtestthis.symbols
+		WHERE exchange_code = 'MOEX' AND is_active`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	type symRow struct {
+		id         uuid.UUID
+		symbol     string
+		sType      *string
+		tickSize   *float64
+		pointValue *float64
+		lotSize    *float64
+	}
+	list := []symRow{}
+	for rows.Next() {
+		var r symRow
+		if err := rows.Scan(&r.id, &r.symbol, &r.sType, &r.tickSize, &r.pointValue, &r.lotSize); err != nil {
+			return 0, err
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rows.Close()
+
+	updated := 0
+	for _, r := range list {
+		if r.sType == nil {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(r.symbol))
+		var inTick, inPoint, inLot *float64
+		switch *r.sType {
+		case "EQUITIES":
+			spec, ok := equities[key]
+			if !ok {
+				continue
+			}
+			inTick = spec.TickSize
+			inLot = spec.LotSize
+		case "FUTURES":
+			if spec, ok := futures[key]; ok {
+				inTick = spec.TickSize
+				inPoint = spec.PointValue
+				inLot = spec.LotSize
+			}
+			if inLot == nil && r.lotSize == nil {
+				one := 1.0
+				inLot = &one
+			}
+		default:
+			continue
+		}
+		nextTick := mergeFloatPtr(r.tickSize, inTick)
+		nextPoint := mergeFloatPtr(r.pointValue, inPoint)
+		nextLot := mergeFloatPtr(r.lotSize, inLot)
+		if sameFloatPtr(r.tickSize, nextTick) &&
+			sameFloatPtr(r.pointValue, nextPoint) &&
+			sameFloatPtr(r.lotSize, nextLot) {
+			continue
+		}
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE backtestthis.symbols
+			SET tick_size = $2, point_value = $3, lot_size = $4, updated_at = now()
+			WHERE id = $1`,
+			r.id, nextTick, nextPoint, nextLot); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	return updated, nil
 }
 
 // marshalSettings serializes the settings map for the jsonb column.

@@ -643,7 +643,26 @@ fn build_ctx(
         let st = step.clone();
         ctx.set(
             "set_sl_tp",
-            lua.create_function(move |_, (sl, tp): (Option<f64>, Option<f64>)| {
+            lua.create_function(move |_, args: mlua::MultiValue| {
+                let mut iter = args.into_iter();
+                let (sl, tp) = match iter.next() {
+                    Some(LuaValue::Table(t)) => (
+                        t.get::<f64>("sl")
+                            .or_else(|_| t.get::<f64>("stop_loss"))
+                            .ok(),
+                        t.get::<f64>("tp")
+                            .or_else(|_| t.get::<f64>("take_profit"))
+                            .ok(),
+                    ),
+                    first => {
+                        let to_num = |v: Option<LuaValue>| match v {
+                            Some(LuaValue::Number(n)) => Some(n),
+                            Some(LuaValue::Integer(i)) => Some(i as f64),
+                            _ => None,
+                        };
+                        (to_num(first), to_num(iter.next()))
+                    }
+                };
                 st.borrow_mut().actions.push(Action::SetSlTp {
                     sl: sl.filter(|v| v.is_finite() && *v > 0.0),
                     tp: tp.filter(|v| v.is_finite() && *v > 0.0),

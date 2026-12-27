@@ -409,3 +409,50 @@ func TestEnrichFinamMOEXSpecsPopulatesFuturesAndEquities(t *testing.T) {
 		t.Fatalf("UNKNOWNF specs = %+v, want lot=1 point=nil", instruments[3])
 	}
 }
+
+type stubMOEXUpdater struct {
+	Store
+	equities map[string]moexInstrumentSpec
+	futures  map[string]moexInstrumentSpec
+}
+
+func (s *stubMOEXUpdater) UpdateMOEXSpecs(_ context.Context, eq, fut map[string]moexInstrumentSpec) (int, error) {
+	s.equities = eq
+	s.futures = fut
+	return len(eq) + len(fut), nil
+}
+
+func TestSyncMOEXSpecsFetchesTQBRAndFORTS(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/futures/markets/forts/"):
+			_, _ = w.Write([]byte(`{"securities":{"columns":["SECID","MINSTEP","STEPPRICE","LOTVOLUME"],"data":[["SIH7",1.0,1.0,1]]}}`))
+		case strings.Contains(r.URL.Path, "/boards/TQBR/"):
+			_, _ = w.Write([]byte(`{"securities":{"columns":["SECID","MINSTEP","LOTSIZE"],"data":[["SBER",0.01,10]]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	st := &stubMOEXUpdater{}
+	svc := NewService(st, nil, nil, nil)
+	svc.http = server.Client()
+	svc.moexISSBase = server.URL
+
+	updated, err := svc.SyncMOEXSpecs(context.Background())
+	if err != nil {
+		t.Fatalf("SyncMOEXSpecs: %v", err)
+	}
+	if updated != 2 {
+		t.Fatalf("updated = %d, want 2", updated)
+	}
+	sber := st.equities["SBER"]
+	if sber.LotSize == nil || *sber.LotSize != 10 || sber.TickSize == nil || *sber.TickSize != 0.01 {
+		t.Fatalf("SBER = %+v", sber)
+	}
+	sih7 := st.futures["SIH7"]
+	if sih7.PointValue == nil || *sih7.PointValue != 1.0 || sih7.LotSize == nil || *sih7.LotSize != 1.0 {
+		t.Fatalf("SIH7 = %+v", sih7)
+	}
+}

@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -52,13 +53,61 @@ func (s *Service) SyncPublicCatalogs(ctx context.Context) map[string]SyncCounter
 	return results
 }
 
-// StartCatalogSync refreshes the public catalogs once in the background
-// and again on every catalogSyncInterval tick until ctx ends. It returns
-// at once: the startup path never waits on an exchange, so a slow or
-// failing provider cannot keep the backend from serving.
+type moexSpecUpdater interface {
+	UpdateMOEXSpecs(ctx context.Context, equities, futures map[string]moexInstrumentSpec) (int, error)
+}
+
+// SyncMOEXSpecs refreshes tick_size, point_value, and lot_size for active
+// MOEX symbols directly from public MOEX ISS boards (TQBR equities + FORTS
+// futures). No Finam token is needed; failures are non-fatal.
+func (s *Service) SyncMOEXSpecs(ctx context.Context) (int, error) {
+	updater, ok := s.store.(moexSpecUpdater)
+	if !ok || strings.TrimSpace(s.moexISSBase) == "" {
+		return 0, nil
+	}
+	equities, eqErr := fetchMOEXISSSpecs(ctx, s.http, joinURL(s.moexISSBase,
+		"/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities&securities.columns=SECID,MINSTEP,LOTSIZE"),
+		"", "LOTSIZE")
+	if eqErr != nil {
+		slog.Warn("providers: MOEX ISS TQBR specs unavailable", "error", eqErr)
+		equities = map[string]moexInstrumentSpec{}
+	}
+	futures, futErr := fetchMOEXISSSpecs(ctx, s.http, joinURL(s.moexISSBase,
+		"/iss/engines/futures/markets/forts/securities.json?iss.meta=off&iss.only=securities&securities.columns=SECID,MINSTEP,STEPPRICE,LOTVOLUME"),
+		"STEPPRICE", "LOTVOLUME")
+	if futErr != nil {
+		slog.Warn("providers: MOEX ISS FORTS specs unavailable", "error", futErr)
+		futures = map[string]moexInstrumentSpec{}
+	}
+	if len(equities) == 0 && len(futures) == 0 {
+		if eqErr != nil {
+			return 0, eqErr
+		}
+		return 0, futErr
+	}
+	updated, err := updater.UpdateMOEXSpecs(ctx, equities, futures)
+	if err != nil {
+		return 0, err
+	}
+	slog.Info("providers: MOEX ISS specs synced", "equities", len(equities), "futures", len(futures), "updated", updated)
+	return updated, nil
+}
+
+// StartCatalogSync refreshes the public catalogs and MOEX ISS specs once in
+// the background and again on every catalogSyncInterval tick until ctx ends.
+// It returns at once: the startup path never waits on an exchange, so a slow
+// or failing provider cannot keep the backend from serving.
 func (s *Service) StartCatalogSync(ctx context.Context) {
 	go func() {
-		s.SyncPublicCatalogs(ctx)
+		refresh := func() {
+			s.SyncPublicCatalogs(ctx)
+			syncCtx, cancel := context.WithTimeout(ctx, catalogSyncTimeout)
+			if _, err := s.SyncMOEXSpecs(syncCtx); err != nil {
+				slog.Warn("providers: MOEX specs sync failed", "error", err)
+			}
+			cancel()
+		}
+		refresh()
 		ticker := time.NewTicker(catalogSyncInterval)
 		defer ticker.Stop()
 		for {
@@ -66,7 +115,7 @@ func (s *Service) StartCatalogSync(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.SyncPublicCatalogs(ctx)
+				refresh()
 			}
 		}
 	}()
