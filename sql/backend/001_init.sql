@@ -918,10 +918,10 @@ meta = {
     min_bars = 50,
     params = {
         swing_window = 3,
-        trend_bars = 40,
+        trend_bars = 60,
         min_trend_pct = 2.0,
-        wave2_ratio = 0.95,
-        max_wait_bars = 80,
+        wave2_ratio = 1.0,
+        max_wait_bars = 120,
         pattern_mode = "both",
     },
     outputs = {
@@ -992,7 +992,8 @@ local function allow_kind(mode, kind)
     return true
 end
 
--- Проверяем предусловие «прямого входа в волну» до точки p1 (окно trend_bars свечей до p1).
+-- Проверяем предусловие «входа с тренда» до точки p1 (окно trend_bars свечей до p1, как в Python-версии).
+-- Отсекает плоский боковик (размах < min_trend_pct) и классифицирует тип волны (1=3V, 2=ГиП).
 local function check_entry_short(state, pt)
     local hist = state.hist
     local min_low, min_ts = math.huge, nil
@@ -1007,19 +1008,16 @@ local function check_entry_short(state, pt)
             if count >= state.trend_bars then break end
         end
     end
-    if count < 5 or min_low <= 0 or max_high <= 0 then
+    if count < 10 or min_low <= 0 or max_high <= 0 then
         return false, false, nil, nil
     end
-    -- Левый SHORT («3 вершины»): рост к p1 >= min_trend_pct
-    local up_pct = ((pt.price - min_low) / min_low) * 100.0
-    local can_3v = allow_kind(state.pattern_mode, 1) and up_pct >= state.min_trend_pct
-
-    -- Правый SHORT («ГиП»): падение до левого плеча n0 (max_high был раньше min_low)
-    local down_pct = ((max_high - min_low) / max_high) * 100.0
-    local can_hs = allow_kind(state.pattern_mode, 2)
-        and down_pct >= state.min_trend_pct
-        and max_ts ~= nil and min_ts ~= nil and max_ts < min_ts
-        and max_high >= pt.price
+    local range_pct = ((max_high - min_low) / min_low) * 100.0
+    if range_pct < state.min_trend_pct then
+        return false, false, nil, nil
+    end
+    local is_hs = max_ts ~= nil and min_ts ~= nil and max_ts < min_ts and max_high >= pt.price
+    local can_3v = allow_kind(state.pattern_mode, 1)
+    local can_hs = allow_kind(state.pattern_mode, 2) and is_hs
     return can_3v, can_hs, min_low, max_high
 end
 
@@ -1037,19 +1035,16 @@ local function check_entry_long(state, pt)
             if count >= state.trend_bars then break end
         end
     end
-    if count < 5 or min_low <= 0 or max_high <= 0 then
+    if count < 10 or min_low <= 0 or max_high <= 0 then
         return false, false, nil, nil
     end
-    -- Левый LONG («3 лоя»): падение к p1 >= min_trend_pct
-    local down_pct = ((max_high - pt.price) / max_high) * 100.0
-    local can_3v = allow_kind(state.pattern_mode, 1) and down_pct >= state.min_trend_pct
-
-    -- Правый LONG («ГиП»): рост до левого плеча n0 (min_low был раньше max_high)
-    local up_pct = ((max_high - min_low) / min_low) * 100.0
-    local can_hs = allow_kind(state.pattern_mode, 2)
-        and up_pct >= state.min_trend_pct
-        and min_ts ~= nil and max_ts ~= nil and min_ts < max_ts
-        and min_low <= pt.price
+    local range_pct = ((max_high - min_low) / min_low) * 100.0
+    if range_pct < state.min_trend_pct then
+        return false, false, nil, nil
+    end
+    local is_hs = min_ts ~= nil and max_ts ~= nil and min_ts < max_ts and min_low <= pt.price
+    local can_3v = allow_kind(state.pattern_mode, 1)
+    local can_hs = allow_kind(state.pattern_mode, 2) and is_hs
     return can_3v, can_hs, max_high, min_low
 end
 
@@ -1093,7 +1088,7 @@ local function emit_zigzag(state, leg, draw_out)
 end
 
 local function emit_rays(state, leg, side, end_ts, draw_out)
-    if leg.rays_drawn or leg.p1 == nil or leg.p2 == nil or leg.n2 == nil then
+    if leg.p1 == nil or leg.p2 == nil or leg.n2 == nil then
         return
     end
     local wave_end = line_at(leg.p1, leg.p2, end_ts)
@@ -1111,7 +1106,7 @@ local function emit_rays(state, leg, side, end_ts, draw_out)
     local neck_color = "#32d2ff"
     local kind_tag = (leg.kind == 2) and "ГиП" or "3V"
 
-    -- Луч входа 1 -> 2 -> 3
+    -- Луч входа 1 -> 2 -> 3 (обновляется по стабильному id без дублирования)
     draw_out[#draw_out + 1] = { id = prefix .. "_w", kind = "line", t1 = leg.p1.ts, p1 = leg.p1.price, t2 = end_ts, p2 = wave_end, color = wave_color, style = "dashed", label = (is_short and "S " or "L ") .. kind_tag }
     -- Целевой луч 1 -> n2 -> end
     draw_out[#draw_out + 1] = { id = prefix .. "_n", kind = "line", t1 = leg.p1.ts, p1 = leg.p1.price, t2 = end_ts, p2 = neck_end, color = neck_color, style = "dotted" }
@@ -1147,15 +1142,23 @@ local function short_on_high(state, pt, draw_out)
     end
 end
 
-local function short_on_low(state, pt, draw_out)
+local function short_on_low(state, pt, cur_ts, draw_out)
     local s = state.short
     if s.armed then
         return
     elseif s.p2 ~= nil then
-        -- Правило 3: n2 > n1 И раскрывающийся клюв n2 <= p1!
-        if s.n1 ~= nil and pt.price > s.n1.price and pt.price <= s.p1.price then
-            -- Определяем вид паттерна: ГиП (голова n1 глубже левого плеча n0) или 3 вершины
-            local is_hs = s.can_hs and s.n0_price ~= nil and s.n1.price < s.n0_price
+        -- Правило 2 и 3: n2 > n1, n2 < p2, луч входа 1->2 круче целевого 1->n2 (клюв раскрывается), и затухание уже на n2.
+        if s.n1 ~= nil and pt.price > s.n1.price and pt.price < s.p2.price then
+            local push1 = s.p2.price - s.n1.price
+            local wave_at_n2 = line_at(s.p1, s.p2, pt.ts)
+            local w_slope = slope_per_hour(s.p1, s.p2)
+            local n_slope = slope_per_hour(s.p1, pt)
+            if push1 <= 0 or wave_at_n2 == nil or w_slope <= n_slope or (wave_at_n2 - pt.price) > push1 * state.wave2_ratio then
+                reset_leg(s)
+                return
+            end
+            -- Определяем вид паттерна: ГиП (левое плечо выше головы n1) или 3 вершины
+            local is_hs = s.can_hs and s.n0_price ~= nil and s.n1.price <= s.n0_price
             if is_hs then
                 s.kind = 2
             elseif s.can_3v then
@@ -1170,6 +1173,7 @@ local function short_on_low(state, pt, draw_out)
             s.touched = false
             s.rays_drawn = false
             emit_zigzag(state, s, draw_out)
+            emit_rays(state, s, "short", cur_ts + HOUR_MS * 12, draw_out)
         else
             reset_leg(s)
         end
@@ -1209,15 +1213,23 @@ local function long_on_low(state, pt, draw_out)
     end
 end
 
-local function long_on_high(state, pt, draw_out)
+local function long_on_high(state, pt, cur_ts, draw_out)
     local l = state.long
     if l.armed then
         return
     elseif l.p2 ~= nil then
-        -- Правило 3: n2 < n1 И раскрывающийся клюв n2 >= p1!
-        if l.n1 ~= nil and pt.price < l.n1.price and pt.price >= l.p1.price then
-            -- Определяем вид паттерна: ГиП (голова n1 выше левого плеча n0) или 3 лоя
-            local is_hs = l.can_hs and l.n0_price ~= nil and l.n1.price > l.n0_price
+        -- Правило 2 и 3: n2 < n1, n2 > p2, луч входа 1->2 круче вниз чем целевой 1->n2 (клюв раскрывается), и затухание уже на n2.
+        if l.n1 ~= nil and pt.price < l.n1.price and pt.price > l.p2.price then
+            local push1 = l.n1.price - l.p2.price
+            local wave_at_n2 = line_at(l.p1, l.p2, pt.ts)
+            local w_slope = slope_per_hour(l.p1, l.p2)
+            local n_slope = slope_per_hour(l.p1, pt)
+            if push1 <= 0 or wave_at_n2 == nil or w_slope >= n_slope or (pt.price - wave_at_n2) > push1 * state.wave2_ratio then
+                reset_leg(l)
+                return
+            end
+            -- Определяем вид паттерна: ГиП (левое плечо ниже головы n1) или 3 лоя
+            local is_hs = l.can_hs and l.n0_price ~= nil and l.n1.price >= l.n0_price
             if is_hs then
                 l.kind = 2
             elseif l.can_3v then
@@ -1232,6 +1244,7 @@ local function long_on_high(state, pt, draw_out)
             l.touched = false
             l.rays_drawn = false
             emit_zigzag(state, l, draw_out)
+            emit_rays(state, l, "long", cur_ts + HOUR_MS * 12, draw_out)
         else
             reset_leg(l)
         end
@@ -1245,13 +1258,13 @@ end
 function init(params)
     local p = params or {}
     local sw = math.max(1, math.floor(tonumber(p.swing_window) or 3))
-    local tb = math.max(10, math.floor(tonumber(p.trend_bars) or 40))
+    local tb = math.max(10, math.floor(tonumber(p.trend_bars) or 60))
     return {
         swing_window = sw,
         trend_bars = tb,
         min_trend_pct = tonumber(p.min_trend_pct) or 2.0,
-        wave2_ratio = tonumber(p.wave2_ratio) or 0.95,
-        max_wait_bars = math.max(5, math.floor(tonumber(p.max_wait_bars) or 80)),
+        wave2_ratio = tonumber(p.wave2_ratio) or 1.0,
+        max_wait_bars = math.max(5, math.floor(tonumber(p.max_wait_bars) or 120)),
         pattern_mode = string.lower(tostring(p.pattern_mode or "both")),
         hist = {},
         swing_buf = {},
@@ -1271,7 +1284,12 @@ function on_bar(state, bar, inputs)
         local wave = line_at(s.p1, s.p2, bar.ts)
         local neck = line_at(s.p1, s.n2, bar.ts)
         local push1 = s.p2.price - s.n1.price
+        local push2_wave = (wave ~= nil) and (wave - s.n2.price) or math.huge
         if wave == nil or neck == nil or s.armed_bars > state.max_wait_bars then
+            emit_rays(state, s, "short", bar.ts, draw_out)
+            reset_leg(s)
+        elseif not s.touched and (push1 <= 0 or push2_wave > push1 * state.wave2_ratio) then
+            -- Линия wave ушла слишком высоко: 2-й заход уже не может быть меньше 1-го -> сброс.
             emit_rays(state, s, "short", bar.ts, draw_out)
             reset_leg(s)
         elseif not s.touched and bar.low < neck then
@@ -1279,21 +1297,15 @@ function on_bar(state, bar, inputs)
             emit_rays(state, s, "short", bar.ts, draw_out)
             reset_leg(s)
         elseif bar.high >= wave then
-            local push2 = bar.high - s.n2.price
-            if push1 <= 0 or push2 > push1 * state.wave2_ratio then
-                -- Затухание нарушено -> сброс.
-                emit_rays(state, s, "short", bar.ts, draw_out)
+            s.touched = true
+            emit_rays(state, s, "short", bar.ts + HOUR_MS * 4, draw_out)
+            if bar.low > wave then
+                -- Свеча целиком закрылась над wave -> пробой клюва вверх, сброс.
                 reset_leg(s)
-            else
-                s.touched = true
-                emit_rays(state, s, "short", bar.ts + HOUR_MS * 4, draw_out)
-                if bar.low > wave then
-                    -- Свеча целиком закрылась над wave -> пробой клюва вверх, сброс.
-                    reset_leg(s)
-                end
             end
         elseif s.touched and bar.low <= neck then
             -- Цель достигнута!
+            emit_rays(state, s, "short", bar.ts, draw_out)
             reset_leg(s)
         end
     end
@@ -1304,25 +1316,24 @@ function on_bar(state, bar, inputs)
         local wave = line_at(l.p1, l.p2, bar.ts)
         local neck = line_at(l.p1, l.n2, bar.ts)
         local push1 = l.n1.price - l.p2.price
+        local push2_wave = (wave ~= nil) and (l.n2.price - wave) or math.huge
         if wave == nil or neck == nil or l.armed_bars > state.max_wait_bars then
+            emit_rays(state, l, "long", bar.ts, draw_out)
+            reset_leg(l)
+        elseif not l.touched and (push1 <= 0 or push2_wave > push1 * state.wave2_ratio) then
             emit_rays(state, l, "long", bar.ts, draw_out)
             reset_leg(l)
         elseif not l.touched and bar.high > neck then
             emit_rays(state, l, "long", bar.ts, draw_out)
             reset_leg(l)
         elseif bar.low <= wave then
-            local push2 = l.n2.price - bar.low
-            if push1 <= 0 or push2 > push1 * state.wave2_ratio then
-                emit_rays(state, l, "long", bar.ts, draw_out)
+            l.touched = true
+            emit_rays(state, l, "long", bar.ts + HOUR_MS * 4, draw_out)
+            if bar.high < wave then
                 reset_leg(l)
-            else
-                l.touched = true
-                emit_rays(state, l, "long", bar.ts + HOUR_MS * 4, draw_out)
-                if bar.high < wave then
-                    reset_leg(l)
-                end
             end
         elseif l.touched and bar.high >= neck then
+            emit_rays(state, l, "long", bar.ts, draw_out)
             reset_leg(l)
         end
     end
@@ -1348,11 +1359,11 @@ function on_bar(state, bar, inputs)
         if is_hi then
             local pt = { ts = mid.ts, price = mid.high }
             short_on_high(state, pt, draw_out)
-            long_on_high(state, pt, draw_out)
+            long_on_high(state, pt, bar.ts, draw_out)
         end
         if is_lo then
             local pt = { ts = mid.ts, price = mid.low }
-            short_on_low(state, pt, draw_out)
+            short_on_low(state, pt, bar.ts, draw_out)
             long_on_low(state, pt, draw_out)
         end
     end
@@ -1411,10 +1422,10 @@ BEGIN
             '[{"key":"wave","name":"Линия входа (1->2)"},{"key":"neck","name":"Линия цели (1->n2)"}]'::jsonb,
             '[
                 {"name":"swing_window","type":"int","default":3,"min":1,"max":15},
-                {"name":"trend_bars","type":"int","default":40,"min":10,"max":300},
+                {"name":"trend_bars","type":"int","default":60,"min":10,"max":300},
                 {"name":"min_trend_pct","type":"float","default":2.0,"min":0.2,"max":30.0},
-                {"name":"wave2_ratio","type":"float","default":0.95,"min":0.1,"max":1.5},
-                {"name":"max_wait_bars","type":"int","default":80,"min":5,"max":300},
+                {"name":"wave2_ratio","type":"float","default":1.0,"min":0.1,"max":1.5},
+                {"name":"max_wait_bars","type":"int","default":120,"min":5,"max":300},
                 {"name":"pattern_mode","type":"enum","default":"both","enum":["both","three_peaks","head_shoulders"]}
             ]'::jsonb,
             50

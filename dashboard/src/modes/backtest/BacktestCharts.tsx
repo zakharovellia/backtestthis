@@ -16,6 +16,7 @@ import {
   type IChartApi,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type Logical,
   type SeriesMarker,
   type Time,
 } from "lightweight-charts";
@@ -45,6 +46,7 @@ import {
   paneAssignments,
   type GraphSeriesRender,
 } from "@/modes/day/graphIndicators";
+import { timeToLogical } from "@/modes/day/dayData";
 
 const MAX_WAVE_OVERLAYS = 120;
 
@@ -397,6 +399,7 @@ function WaveChartInner({
     settings.crosshair,
   );
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const graphLineRef = useRef(new Map<string, ISeriesApi<"Line">>());
   const graphHistRef = useRef(new Map<string, ISeriesApi<"Histogram">>());
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
@@ -604,66 +607,180 @@ function WaveChartInner({
         addLine(lines.neck, neckColor, LineStyle.Dotted, 2);
         addLine(lines.trigger, triggerColor, LineStyle.Dotted, 1);
       }
-
-      // Render generic drawings from backtest_reports.drawings and indicator-runtime.
-      const allDrawings: Array<{
-        t1_ms: number;
-        p1: number;
-        t2_ms: number;
-        p2: number;
-        color: string;
-        style: string;
-      }> = [];
-      const pushRawDrawing = (raw: Record<string, unknown>) => {
-        const t1 = Number(raw.t1_ms);
-        const p1 = Number(raw.p1);
-        const t2 = Number(raw.t2_ms);
-        const p2 = Number(raw.p2);
-        if (!Number.isFinite(t1) || !Number.isFinite(p1) || !Number.isFinite(t2) || !Number.isFinite(p2)) {
-          return;
-        }
-        allDrawings.push({
-          t1_ms: t1,
-          p1,
-          t2_ms: t2,
-          p2,
-          color: typeof raw.color === "string" && raw.color ? raw.color : neckColor,
-          style: typeof raw.style === "string" ? raw.style : "solid",
-        });
-      };
-      for (const item of drawings ?? []) pushRawDrawing(item);
-      if (!allDrawings.length) {
-        for (const render of graphSeries) {
-          for (const item of render.drawings ?? []) {
-            pushRawDrawing(item as unknown as Record<string, unknown>);
-          }
-        }
-      }
-      for (const item of allDrawings.slice(-240)) {
-        const style =
-          item.style === "dashed"
-            ? LineStyle.Dashed
-            : item.style === "dotted"
-              ? LineStyle.Dotted
-              : LineStyle.Solid;
-        const width: 1 | 2 = item.style === "solid" ? 1 : 2;
-        addLine(
-          [
-            { time: new Date(item.t1_ms).toISOString(), price: item.p1 },
-            { time: new Date(item.t2_ms).toISOString(), price: item.p2 },
-          ],
-          item.color,
-          style,
-          width,
-        );
-      }
     }
     return () => {
       if (chartRef.current === chart) {
         for (const line of series) chart.removeSeries(line);
       }
     };
-  }, [chart, chartRef, quotes, segments, drawings, graphSeries, layers.waves, layers.onlyEntered]);
+  }, [chart, chartRef, quotes, segments, layers.waves, layers.onlyEntered]);
+
+  // Render generic drawings (Krechetov beaks, SL/TP levels) on a lightweight canvas overlay
+  // with labels and window filtering so hundreds of segments never lag or evict wave beaks.
+  useEffect(() => {
+    const canvas = overlayRef.current;
+    const host = containerRef.current;
+    if (!canvas || !host || !chart) return;
+
+    const neckColor = cssVar("--teal", "#64d2ff");
+    const times = monotonic(
+      quotes.map((quote) => ({ time: toTimestamp(quote.datetime) })),
+    ).map((item) => timeKey(item.time));
+
+    interface CanvasDrawing {
+      t1: number;
+      p1: number;
+      t2: number;
+      p2: number;
+      color: string;
+      style: string;
+      label: string;
+    }
+    const parsed: CanvasDrawing[] = [];
+    const pushRaw = (raw: Record<string, unknown>) => {
+      const t1Ms = Number(raw.t1_ms);
+      const p1 = Number(raw.p1);
+      const t2Ms = Number(raw.t2_ms);
+      const p2 = Number(raw.p2);
+      if (
+        !Number.isFinite(t1Ms) ||
+        !Number.isFinite(p1) ||
+        !Number.isFinite(t2Ms) ||
+        !Number.isFinite(p2)
+      ) {
+        return;
+      }
+      parsed.push({
+        t1: t1Ms / 1000,
+        p1,
+        t2: t2Ms / 1000,
+        p2,
+        color: typeof raw.color === "string" && raw.color ? raw.color : neckColor,
+        style: typeof raw.style === "string" ? raw.style : "solid",
+        label: typeof raw.label === "string" ? raw.label : "",
+      });
+    };
+    for (const item of drawings ?? []) pushRaw(item);
+    if (!parsed.length) {
+      for (const render of graphSeries) {
+        for (const item of render.drawings ?? []) {
+          pushRaw(item as unknown as Record<string, unknown>);
+        }
+      }
+    }
+
+    const minBarTime = times.length ? times[0] : -Infinity;
+    const maxBarTime = times.length ? times[times.length - 1] : Infinity;
+    const inWindow = parsed.filter(
+      (item) =>
+        Math.max(item.t1, item.t2) >= minBarTime &&
+        Math.min(item.t1, item.t2) <= maxBarTime,
+    );
+
+    let rafId = 0;
+    const paint = () => {
+      rafId = 0;
+      const width = host.clientWidth;
+      const height = host.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const targetW = Math.round(width * dpr);
+      const targetH = Math.round(height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const candle = candleRef.current;
+      if (!layers.waves || !candle || times.length < 2 || !inWindow.length) return;
+
+      const paneWidth = chart.timeScale().width() || width;
+      const panes = chart.panes();
+      const paneHeight = panes.length ? panes[0].getHeight() : height;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, paneWidth, paneHeight);
+      ctx.clip();
+      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+
+      for (const item of inWindow) {
+        let t0 = item.t1;
+        let p0 = item.p1;
+        let t1 = item.t2;
+        let p1 = item.p2;
+        if (t1 < t0) {
+          [t0, t1] = [t1, t0];
+          [p0, p1] = [p1, p0];
+        }
+        if (t1 < minBarTime || t0 > maxBarTime) continue;
+        if (t1 > t0) {
+          if (t0 < minBarTime) {
+            p0 = p0 + ((p1 - p0) * (minBarTime - t0)) / (t1 - t0);
+            t0 = minBarTime;
+          }
+          if (t1 > maxBarTime) {
+            p1 = p0 + ((p1 - p0) * (maxBarTime - t0)) / (t1 - t0);
+            t1 = maxBarTime;
+          }
+        }
+        const l0 = timeToLogical(times, t0);
+        const l1 = timeToLogical(times, t1);
+        if (l0 === null || l1 === null) continue;
+        const x0 = chart.timeScale().logicalToCoordinate(l0 as Logical);
+        const x1 = chart.timeScale().logicalToCoordinate(l1 as Logical);
+        const y0 = candle.priceToCoordinate(p0);
+        const y1 = candle.priceToCoordinate(p1);
+        if (x0 === null || x1 === null || y0 === null || y1 === null) continue;
+        if (Math.max(x0, x1) < -20 || Math.min(x0, x1) > paneWidth + 20) continue;
+
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth =
+          item.style === "dashed" ? 2.0 : item.style === "dotted" ? 1.8 : 1.4;
+        ctx.setLineDash(
+          item.style === "dashed"
+            ? [6, 4]
+            : item.style === "dotted"
+              ? [3, 3]
+              : [],
+        );
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+
+        if (item.label) {
+          ctx.setLineDash([]);
+          ctx.fillStyle = item.color;
+          ctx.beginPath();
+          ctx.arc(x0, y0, 3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(item.label, x0 + 5, y0 - 5);
+        }
+      }
+      ctx.restore();
+    };
+
+    const schedule = () => {
+      if (!rafId) rafId = requestAnimationFrame(paint);
+    };
+    schedule();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(schedule);
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    resizeObserver?.observe(host);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(schedule);
+      resizeObserver?.disconnect();
+    };
+  }, [chart, containerRef, quotes, drawings, graphSeries, layers.waves]);
 
   useEffect(() => {
     if (!chart || !candleRef.current) return;
@@ -907,6 +1024,17 @@ function WaveChartInner({
       </div>
       <div className="bt-chart-body bt-chart-body-tall">
         <div className="lwc-host" ref={containerRef} />
+        <canvas
+          ref={overlayRef}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            pointerEvents: "none",
+            zIndex: 2,
+          }}
+        />
         {tooltip ? (
           <div
             className="bt-chart-tip glass"

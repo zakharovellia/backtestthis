@@ -207,11 +207,9 @@ fn parse_drawings(
     draw_tbl: &Table,
     default_ts: i64,
     out: &mut Vec<Drawing>,
+    by_id: &mut HashMap<String, usize>,
 ) -> Result<(), IndicatorError> {
     for item in draw_tbl.sequence_values::<Table>() {
-        if out.len() >= MAX_DRAWINGS {
-            break;
-        }
         let t = item.map_err(|e| IndicatorError::Luau(e.to_string()))?;
         let kind = t.get::<String>("kind").unwrap_or_else(|_| "line".into());
         let id = t.get::<String>("id").unwrap_or_default();
@@ -231,8 +229,8 @@ fn parse_drawings(
         let color = t.get::<String>("color").unwrap_or_default();
         let label = t.get::<String>("label").unwrap_or_default();
         let style = t.get::<String>("style").unwrap_or_else(|_| "solid".into());
-        out.push(Drawing {
-            id,
+        let drawing = Drawing {
+            id: id.clone(),
             kind,
             t1_ms,
             p1,
@@ -241,7 +239,20 @@ fn parse_drawings(
             color,
             label,
             style,
-        });
+        };
+        if !id.is_empty() {
+            if let Some(&idx) = by_id.get(&id) {
+                out[idx] = drawing;
+                continue;
+            }
+        }
+        if out.len() >= MAX_DRAWINGS {
+            break;
+        }
+        if !id.is_empty() {
+            by_id.insert(id, out.len());
+        }
+        out.push(drawing);
     }
     Ok(())
 }
@@ -309,6 +320,7 @@ pub fn compute_custom(
         .map(|k| (k.clone(), vec![f64::NAN; len]))
         .collect();
     let mut drawings: Vec<Drawing> = Vec::new();
+    let mut drawings_by_id: HashMap<String, usize> = HashMap::new();
 
     // Reuse bar & inputs tables across iterations to minimize GC pressure in the sandbox.
     let bar_tbl = lua
@@ -391,7 +403,7 @@ pub fn compute_custom(
                     let (k, v) = pair.map_err(luau_err)?;
                     if k == "draw" {
                         if let Value::Table(draw_tbl) = v {
-                            parse_drawings(&draw_tbl, ts, &mut drawings)?;
+                            parse_drawings(&draw_tbl, ts, &mut drawings, &mut drawings_by_id)?;
                         }
                         continue;
                     }

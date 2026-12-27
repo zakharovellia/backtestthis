@@ -632,12 +632,19 @@ export function PriceChart(props: PriceChartProps) {
     }
 
     // Generic indicator drawings (e.g. Krechetov beak rays & zigzag from indicator-runtime).
+    const minBarTime = times[0];
+    const maxBarTime = times[times.length - 1];
     for (const render of state.graphSeries) {
       const items = render.drawings ?? [];
       if (!items.length) continue;
-      for (const item of items.slice(-300)) {
-        if (!Number.isFinite(item.t1_ms) || !Number.isFinite(item.p1)) continue;
-        if (!Number.isFinite(item.t2_ms) || !Number.isFinite(item.p2)) continue;
+      const visibleItems = items.filter((item) => {
+        if (!Number.isFinite(item.t1_ms) || !Number.isFinite(item.p1)) return false;
+        if (!Number.isFinite(item.t2_ms) || !Number.isFinite(item.p2)) return false;
+        const tMin = Math.min(item.t1_ms, item.t2_ms) / 1000;
+        const tMax = Math.max(item.t1_ms, item.t2_ms) / 1000;
+        return tMax >= minBarTime && tMin <= maxBarTime;
+      });
+      for (const item of visibleItems.slice(-400)) {
         const dash =
           item.style === "dashed"
             ? [6, 4]
