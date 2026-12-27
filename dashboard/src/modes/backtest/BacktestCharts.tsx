@@ -366,6 +366,7 @@ function toSeriesPoints(
 interface WaveChartProps {
   quotes: Quote[];
   segments: WaveSegment[];
+  drawings?: Record<string, unknown>[];
   markers: BacktestMarker[];
   signals: BacktestSignal[];
   graphSeries: GraphSeriesRender[];
@@ -379,6 +380,7 @@ interface WaveChartProps {
 function WaveChartInner({
   quotes,
   segments,
+  drawings,
   markers,
   signals,
   graphSeries,
@@ -602,13 +604,66 @@ function WaveChartInner({
         addLine(lines.neck, neckColor, LineStyle.Dotted, 2);
         addLine(lines.trigger, triggerColor, LineStyle.Dotted, 1);
       }
+
+      // Render generic drawings from backtest_reports.drawings and indicator-runtime.
+      const allDrawings: Array<{
+        t1_ms: number;
+        p1: number;
+        t2_ms: number;
+        p2: number;
+        color: string;
+        style: string;
+      }> = [];
+      const pushRawDrawing = (raw: Record<string, unknown>) => {
+        const t1 = Number(raw.t1_ms);
+        const p1 = Number(raw.p1);
+        const t2 = Number(raw.t2_ms);
+        const p2 = Number(raw.p2);
+        if (!Number.isFinite(t1) || !Number.isFinite(p1) || !Number.isFinite(t2) || !Number.isFinite(p2)) {
+          return;
+        }
+        allDrawings.push({
+          t1_ms: t1,
+          p1,
+          t2_ms: t2,
+          p2,
+          color: typeof raw.color === "string" && raw.color ? raw.color : neckColor,
+          style: typeof raw.style === "string" ? raw.style : "solid",
+        });
+      };
+      for (const item of drawings ?? []) pushRawDrawing(item);
+      if (!allDrawings.length) {
+        for (const render of graphSeries) {
+          for (const item of render.drawings ?? []) {
+            pushRawDrawing(item as unknown as Record<string, unknown>);
+          }
+        }
+      }
+      for (const item of allDrawings.slice(-240)) {
+        const style =
+          item.style === "dashed"
+            ? LineStyle.Dashed
+            : item.style === "dotted"
+              ? LineStyle.Dotted
+              : LineStyle.Solid;
+        const width: 1 | 2 = item.style === "solid" ? 1 : 2;
+        addLine(
+          [
+            { time: new Date(item.t1_ms).toISOString(), price: item.p1 },
+            { time: new Date(item.t2_ms).toISOString(), price: item.p2 },
+          ],
+          item.color,
+          style,
+          width,
+        );
+      }
     }
     return () => {
       if (chartRef.current === chart) {
         for (const line of series) chart.removeSeries(line);
       }
     };
-  }, [chart, chartRef, quotes, segments, layers.waves, layers.onlyEntered]);
+  }, [chart, chartRef, quotes, segments, drawings, graphSeries, layers.waves, layers.onlyEntered]);
 
   useEffect(() => {
     if (!chart || !candleRef.current) return;

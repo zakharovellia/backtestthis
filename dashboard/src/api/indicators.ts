@@ -77,6 +77,18 @@ export interface IndicatorSeriesSegment {
   invalidation_reason: string | null
 }
 
+export interface IndicatorDrawing {
+  id?: string
+  kind: string
+  t1_ms: number
+  p1: number
+  t2_ms: number
+  p2: number
+  color?: string
+  label?: string
+  style?: string
+}
+
 export interface IndicatorSeriesResult {
   instance_id: string
   code: string
@@ -87,6 +99,7 @@ export interface IndicatorSeriesResult {
   params: Record<string, unknown>
   points: IndicatorSeriesPoint[]
   segments?: IndicatorSeriesSegment[]
+  drawings?: IndicatorDrawing[]
 }
 
 export interface IndicatorSeriesResponse {

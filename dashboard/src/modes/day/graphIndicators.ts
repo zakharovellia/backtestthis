@@ -1,5 +1,6 @@
 import type {
   IndicatorDefinition,
+  IndicatorDrawing,
   IndicatorOutputType,
   IndicatorParameter,
   IndicatorScale,
@@ -26,6 +27,7 @@ export interface GraphSeriesRender {
   lines: GraphLine[];
   histogram: GraphLine | null;
   segments: IndicatorSeriesSegment[];
+  drawings?: IndicatorDrawing[];
   timeframe?: IndicatorTimeframe;
   step?: boolean;
   status?: "ready" | "empty" | "hidden";
@@ -237,6 +239,7 @@ export function mergeSeries(
       lines,
       histogram,
       segments: result.segments ?? [],
+      drawings: result.drawings ?? [],
     });
   }
   return renders;
@@ -388,6 +391,7 @@ export interface ChartSeriesInput {
 function hasPoints(render: GraphSeriesRender): boolean {
   return (
     render.segments.length > 0 ||
+    (render.drawings?.length ?? 0) > 0 ||
     render.lines.some((line) => line.points.length > 0) ||
     (render.histogram?.points.length ?? 0) > 0
   );
@@ -442,6 +446,7 @@ function projectRender(
         }
       : null,
     segments: render.segments,
+    drawings: render.drawings,
   };
 }
 
@@ -476,6 +481,7 @@ export function selectChartRenders(
         lines: [],
         histogram: null,
         segments: [],
+        drawings: [],
       });
       continue;
     }
@@ -486,6 +492,7 @@ export function selectChartRenders(
         lines: [],
         histogram: null,
         segments: [],
+        drawings: [],
       });
       continue;
     }

@@ -631,6 +631,38 @@ export function PriceChart(props: PriceChartProps) {
       }
     }
 
+    // Generic indicator drawings (e.g. Krechetov beak rays & zigzag from indicator-runtime).
+    for (const render of state.graphSeries) {
+      const items = render.drawings ?? [];
+      if (!items.length) continue;
+      for (const item of items.slice(-300)) {
+        if (!Number.isFinite(item.t1_ms) || !Number.isFinite(item.p1)) continue;
+        if (!Number.isFinite(item.t2_ms) || !Number.isFinite(item.p2)) continue;
+        const dash =
+          item.style === "dashed"
+            ? [6, 4]
+            : item.style === "dotted"
+              ? [3, 3]
+              : [];
+        const color = item.color || "#64d2ff";
+        const width = item.style === "dashed" ? 2.2 : item.style === "dotted" ? 2.0 : 1.5;
+        const t1Iso = new Date(item.t1_ms).toISOString();
+        const t2Iso = new Date(item.t2_ms).toISOString();
+        const showLabel = Boolean(item.label);
+        drawWaveCanvasLine(
+          [
+            { time: t1Iso, price: item.p1 },
+            { time: t2Iso, price: item.p2 },
+          ],
+          color,
+          width,
+          dash,
+          showLabel,
+          showLabel ? [item.label ?? "", ""] : undefined,
+        );
+      }
+    }
+
     for (const drawing of state.drawings) {
       if (drawing.kind === "level") continue;
       drawSegment(fgContext, drawing, false, drawing.id === hotId);

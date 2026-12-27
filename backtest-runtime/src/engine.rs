@@ -434,8 +434,12 @@ pub fn run_backtest(
     let mut vm = StrategyVm::new(source, meta, cfg.instrument.clone(), cfg.timeout, cancelled)?;
 
     let mut book = Book::new(cfg.clone());
-    // Collect any indicator drawings first.
-    for s in base.indicators.values() {
+    // Collect indicator drawings from both base TF and HTFs.
+    let all_ind_series = base
+        .indicators
+        .values()
+        .chain(htfs.iter().flat_map(|h| h.indicators.values()));
+    for s in all_ind_series {
         for d in &s.drawings {
             if book.drawings.len() < MAX_DRAWINGS {
                 book.drawings.push(DrawingItem {

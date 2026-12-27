@@ -439,6 +439,7 @@ export function ResultsDashboard({
             <WaveChart
               quotes={quotes}
               segments={effectiveWaveSegments}
+              drawings={result.drawings}
               markers={result.markers}
               signals={result.signals}
               graphSeries={graphSeries}

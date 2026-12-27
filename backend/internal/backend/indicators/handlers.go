@@ -539,6 +539,23 @@ func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
 		if paramsOut == nil {
 			paramsOut = map[string]any{}
 		}
+		drawingsOut := make([]map[string]any, 0, len(res.GetDrawings()))
+		for _, d := range res.GetDrawings() {
+			if math.IsNaN(d.GetP1()) || math.IsInf(d.GetP1(), 0) || math.IsNaN(d.GetP2()) || math.IsInf(d.GetP2(), 0) {
+				continue
+			}
+			drawingsOut = append(drawingsOut, map[string]any{
+				"id":    d.GetId(),
+				"kind":  d.GetKind(),
+				"t1_ms": d.GetT1Ms(),
+				"p1":    d.GetP1(),
+				"t2_ms": d.GetT2Ms(),
+				"p2":    d.GetP2(),
+				"color": d.GetColor(),
+				"label": d.GetLabel(),
+				"style": d.GetStyle(),
+			})
+		}
 		results = append(results, map[string]any{
 			"instance_id": res.GetId(),
 			"code":        res.GetCode(),
@@ -548,6 +565,7 @@ func (h *Handlers) FetchSeries(w http.ResponseWriter, r *http.Request) {
 			"outputs":     outputKeys,
 			"params":      paramsOut,
 			"points":      points,
+			"drawings":    drawingsOut,
 		})
 	}
 
