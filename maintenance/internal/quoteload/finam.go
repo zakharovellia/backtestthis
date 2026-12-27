@@ -22,21 +22,12 @@ const finamProvider = "finam"
 // backfill inside the budget.
 const finamRequestInterval = 300 * time.Millisecond
 
-// Finam history depth is documented per timeframe: one-minute bars reach back
-// 7 days, daily bars 365 days. Anything older is simply absent, so the loader
-// clamps the requested window instead of walking into an empty answer.
+// Finam per-request window limits: the REST API accepts at most 7 days of
+// one-minute bars and 365 days of daily bars per single request, while total
+// historical depth goes back years (walking backwards page by page).
 const (
-	finamMinuteDepth = 7 * 24 * time.Hour
-	finamDailyDepth  = 365 * 24 * time.Hour
-)
-
-// finam limits are the candle counts the loader slices its requests with. The
-// API documents no per-request cap, so the page sizes follow the depth the
-// timeframe can hold: a day of minutes and a year of daily bars, which is also
-// how the streamer's own gap fill calls the endpoint.
-const (
-	finamMinuteLimit = 1440
-	finamDailyLimit  = 366
+	finamMinuteLimit = 7*1440 - 1
+	finamDailyLimit  = 365
 )
 
 // finamSessionTTL bounds the reuse of one session JWT. The API does not
@@ -220,12 +211,14 @@ func (f *Finam) Instruments(ctx context.Context) ([]Instrument, error) {
 	return instruments, nil
 }
 
-// Interval describes how the API serves one stored timeframe.
+// Interval describes how the API serves one stored timeframe. Depth is left
+// unbounded (0) so days-mode and max-mode walk backwards page by page (7 days
+// per M1 request, 365 days per D1 request) until Finam stops returning bars.
 func (*Finam) Interval(tf Timeframe) IntervalSpec {
 	if tf == Daily {
-		return IntervalSpec{Name: "TIME_FRAME_D", Limit: finamDailyLimit, Depth: finamDailyDepth}
+		return IntervalSpec{Name: "TIME_FRAME_D", Limit: finamDailyLimit}
 	}
-	return IntervalSpec{Name: "TIME_FRAME_M1", Limit: finamMinuteLimit, Depth: finamMinuteDepth}
+	return IntervalSpec{Name: "TIME_FRAME_M1", Limit: finamMinuteLimit}
 }
 
 // Candles reads the closed bars of the inclusive window.

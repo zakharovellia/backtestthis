@@ -21,7 +21,7 @@ const (
 // per-endpoint rate for market data, so 60 ms between calls keeps one backfill
 // inside the per-endpoint budget.
 const (
-	bybitRequestInterval     = 60 * time.Millisecond
+	bybitRequestInterval     = 100 * time.Millisecond
 	bybitCategory            = "linear"
 	bybitInstrumentPageLimit = 1000
 	bybitMaxInstrumentPages  = 50
@@ -186,10 +186,31 @@ func (b *Bybit) Candles(ctx context.Context, req CandlesRequest) ([]Candle, erro
 	}
 	var answer bybitKline
 	address := joinURL(base, "/v5/market/kline") + queryOf(pairs...)
-	if err := b.client.jsonGet(ctx, address, nil, &answer); err != nil {
-		return nil, err
-	}
-	if answer.RetCode != 0 {
+	for attempt := 0; attempt < 6; attempt++ {
+		answer = bybitKline{}
+		if err := b.client.jsonGet(ctx, address, nil, &answer); err != nil {
+			return nil, err
+		}
+		if answer.RetCode == 0 {
+			break
+		}
+		// 10006 = rate limit exceeded, 10016 = transient service error.
+		// Back off 5s -> 10s -> 20s -> 30s -> 30s (~95s total) so Bybit's IP window resets.
+		if (answer.RetCode == 10006 || answer.RetCode == 10016) && attempt < 5 {
+			delay := (5 * time.Second) << attempt
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+			if b.client.retry.MaxDelay > 0 && b.client.retry.MaxDelay < time.Second && delay > b.client.retry.MaxDelay {
+				delay = b.client.retry.MaxDelay
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+				continue
+			}
+		}
 		return nil, fmt.Errorf("%w: Bybit ответил %d: %s",
 			ErrRefused, answer.RetCode, strings.TrimSpace(answer.RetMsg))
 	}
