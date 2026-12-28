@@ -14,7 +14,7 @@ export type JobRunStatus =
   | 'timeout'
   | 'cancelled'
 
-export type JobTrigger = 'schedule' | 'manual'
+export type JobTrigger = 'schedule' | 'manual' | 'continue'
 
 export interface JobTypeField {
   readonly key: string
@@ -336,7 +336,7 @@ function parseJobRun(raw: unknown): JobRun | null {
     jobId,
     status: pick(raw.status, RUN_STATUSES, 'pending'),
     attempt: int(raw.attempt, 1),
-    trigger: pick(raw.trigger, ['schedule', 'manual'] as const, 'schedule'),
+    trigger: pick(raw.trigger, ['schedule', 'manual', 'continue'] as const, 'schedule'),
     scheduledFor: text(raw.scheduled_for),
     startedAt: text(raw.started_at),
     finishedAt: text(raw.finished_at),

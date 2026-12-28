@@ -287,7 +287,7 @@ CREATE TABLE IF NOT EXISTS backtestthis.job_runs (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     job_id uuid NOT NULL REFERENCES backtestthis.scheduled_jobs (id),
     status text NOT NULL CHECK (status IN ('pending', 'running', 'success', 'error', 'timeout', 'cancelled')),
-    "trigger" text NOT NULL CHECK ("trigger" IN ('schedule', 'manual')),
+    "trigger" text NOT NULL CHECK ("trigger" IN ('schedule', 'manual', 'continue')),
     attempt integer NOT NULL DEFAULT 1,
     scheduled_for timestamptz,
     started_at timestamptz,
@@ -299,6 +299,13 @@ CREATE TABLE IF NOT EXISTS backtestthis.job_runs (
 
 CREATE INDEX IF NOT EXISTS job_runs_job_id_created_at_idx
     ON backtestthis.job_runs (job_id, created_at DESC);
+
+-- Продолжение (trigger = 'continue') исполнитель ставит сам, когда прогон
+-- упёрся в свой таймаут с недогруженным курсором. Ограничение уже созданной
+-- таблицы обновляется отдельно: CREATE TABLE IF NOT EXISTS её не трогает.
+ALTER TABLE backtestthis.job_runs DROP CONSTRAINT IF EXISTS job_runs_trigger_check;
+ALTER TABLE backtestthis.job_runs
+    ADD CONSTRAINT job_runs_trigger_check CHECK ("trigger" IN ('schedule', 'manual', 'continue'));
 
 CREATE TABLE IF NOT EXISTS backtestthis.account_snapshots (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

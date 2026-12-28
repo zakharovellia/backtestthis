@@ -265,7 +265,7 @@ func TestLiveRecoveryOfACrashedRun(t *testing.T) {
 	}
 }
 
-func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
+func TestLiveUnfinishedRunContinuesByItself(t *testing.T) {
 	env := newLiveEnv(t)
 	ctx := t.Context()
 	store := scheduler.NewPgStore(env.pool)
@@ -292,10 +292,31 @@ func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitForLive(t, "the first run to finish", func() bool {
-		got, err := store.GetRun(ctx, first.ID)
-		return err == nil && got.FinishedAt != nil
+	waitForLive(t, "the continuation run to appear", func() bool {
+		_, total, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+		return err == nil && total == 2
 	})
+	waitForLive(t, "both runs to finish", func() bool {
+		runs, _, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+		return err == nil && len(runs) == 2 && runs[0].FinishedAt != nil && runs[1].FinishedAt != nil
+	})
+	runs, total, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 {
+		t.Fatalf("runs %d, want the first run and its one continuation", total)
+	}
+	var continuation scheduler.Run
+	for _, run := range runs {
+		if run.ID == first.ID {
+			continue
+		}
+		continuation = run
+	}
+	if continuation.ID == uuid.Nil {
+		t.Fatal("the continuation run is missing from the list")
+	}
 	finished, err := store.GetRun(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -311,40 +332,30 @@ func TestLiveNextRunInheritsUnfinishedCheckpoint(t *testing.T) {
 	if cursor["symbol"] != "AAA" || bars == nil || bars["to"] != float64(42) {
 		t.Fatalf("first run checkpoint %s, want the unfinished AAA cursor", finished.Checkpoint)
 	}
-
-	second, err := svc.RunNow(ctx, job.ID)
-	if err != nil {
-		t.Fatal(err)
+	if continuation.Trigger != scheduler.TriggerContinue {
+		t.Errorf("continuation trigger %q, want %q", continuation.Trigger, scheduler.TriggerContinue)
+	}
+	if continuation.Status != scheduler.RunSuccess {
+		t.Fatalf("continuation status %q (error: %v)", continuation.Status, continuation.Error)
 	}
 	cursor = nil
-	if err := json.Unmarshal(second.Checkpoint, &cursor); err != nil {
-		t.Fatalf("second run checkpoint %s: %v", second.Checkpoint, err)
-	}
-	if cursor["symbol"] != "AAA" || cursor["bars"] == nil {
-		t.Fatalf("second run checkpoint %s, want the inherited cursor", second.Checkpoint)
-	}
-	waitForLive(t, "the second run to finish", func() bool {
-		got, err := store.GetRun(ctx, second.ID)
-		return err == nil && got.FinishedAt != nil
-	})
-
-	loaded := loader.loadedSymbols()
-	if len(loaded) != 3 || loaded[0] != "AAA" || loaded[1] != "AAA" || loaded[2] != "BBB" {
-		t.Fatalf("loaded %v, want the second run to resume at AAA and then load BBB", loaded)
-	}
-	replayed, err := store.GetRun(ctx, second.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if replayed.Status != scheduler.RunSuccess {
-		t.Fatalf("second run status %q (error: %v)", replayed.Status, replayed.Error)
-	}
-	cursor = nil
-	if err := json.Unmarshal(replayed.Checkpoint, &cursor); err != nil {
-		t.Fatalf("second run checkpoint %s: %v", replayed.Checkpoint, err)
+	if err := json.Unmarshal(continuation.Checkpoint, &cursor); err != nil {
+		t.Fatalf("continuation checkpoint %s: %v", continuation.Checkpoint, err)
 	}
 	if len(cursor) != 0 {
-		t.Errorf("second run checkpoint %s, want a cleared cursor after the pass", replayed.Checkpoint)
+		t.Errorf("continuation checkpoint %s, want a cleared cursor after the pass", continuation.Checkpoint)
+	}
+	loaded := loader.loadedSymbols()
+	if len(loaded) != 3 || loaded[0] != "AAA" || loaded[1] != "AAA" || loaded[2] != "BBB" {
+		t.Fatalf("loaded %v, want the continuation to resume at AAA and then load BBB", loaded)
+	}
+	time.Sleep(200 * time.Millisecond)
+	_, after, err := store.ListRuns(ctx, scheduler.RunsFilter{JobID: &job.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != 2 {
+		t.Errorf("runs %d, want no run after the finished pass", after)
 	}
 }
 

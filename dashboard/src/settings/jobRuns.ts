@@ -145,7 +145,9 @@ export function runStatusKey(status: JobRunStatus): TranslationKey {
 
 /** Translation key of a run trigger. */
 export function runTriggerKey(trigger: JobTrigger): TranslationKey {
-  return trigger === 'manual' ? 'set.sch.trigger.manual' : 'set.sch.trigger.schedule'
+  if (trigger === 'manual') return 'set.sch.trigger.manual'
+  if (trigger === 'continue') return 'set.sch.trigger.continue'
+  return 'set.sch.trigger.schedule'
 }
 
 /** Badge class the settings CSS already styles for each run status. */

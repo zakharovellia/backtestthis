@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -410,6 +411,35 @@ func (e *Executor) execute(ctx context.Context, claimed scheduler.ClaimedRun) {
 		})
 	}
 
+	// A handler that asks for more work (the quote loader stopped at its
+	// time budget with instruments still unfinished) hands its cursor over:
+	// the store finishes this run and queues the next one in one
+	// transaction, so a deep backfill continues by itself until a pass ends
+	// with nothing left. A cursor that did not move would otherwise requeue
+	// the same work forever; it is dropped and the run stays finished.
+	if outcome.Status == scheduler.RunSuccess && resultHasMore(result) {
+		checkpoint := reporter.lastCheckpoint()
+		switch {
+		case !checkpointSet(checkpoint):
+			slog.Warn("maintenance: handler asked for a continuation without a cursor",
+				"run", run.ID, "job", job.Name)
+		case sameCheckpoint(checkpoint, run.Checkpoint):
+			slog.Warn("maintenance: handler asked for a continuation without progress",
+				"run", run.ID, "job", job.Name)
+		default:
+			outcome.ContinuationCheckpoint = checkpoint
+		}
+	}
+	// A run the container shutdown or the job timeout cut short keeps its
+	// cursor as well: the next run resumes from it instead of leaving a
+	// multi-hour backfill waiting for a manual start.
+	if outcome.Status == scheduler.RunTimeout {
+		checkpoint := reporter.lastCheckpoint()
+		if checkpointSet(checkpoint) && !sameCheckpoint(checkpoint, run.Checkpoint) {
+			outcome.ContinuationCheckpoint = checkpoint
+		}
+	}
+
 	e.finish(ctx, run, outcome)
 }
 
@@ -465,9 +495,10 @@ type leaseReporter struct {
 	ctx    context.Context
 	stop   context.CancelFunc
 
-	mu     sync.Mutex
-	last   Progress
-	lostTo bool
+	mu         sync.Mutex
+	last       Progress
+	checkpoint json.RawMessage
+	lostTo     bool
 }
 
 // Report saves progress and checkpoint. It reports whether the handler may
@@ -482,6 +513,9 @@ func (r *leaseReporter) Report(progress Progress, checkpoint json.RawMessage) bo
 	}
 	r.mu.Lock()
 	r.last = progress
+	if len(checkpoint) > 0 {
+		r.checkpoint = append(json.RawMessage(nil), checkpoint...)
+	}
 	r.mu.Unlock()
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), dbCallTimeout)
 	defer cancel()
@@ -561,6 +595,47 @@ func (r *leaseReporter) lastProgress() json.RawMessage {
 		return nil
 	}
 	return raw
+}
+
+// lastCheckpoint returns the last checkpoint the handler reported, nil when
+// it never reported one.
+func (r *leaseReporter) lastCheckpoint() json.RawMessage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.checkpoint) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), r.checkpoint...)
+}
+
+// resultHasMore reports whether a handler result asks for one more run: the
+// quote loader sets has_more when it stopped before the instrument list ended.
+func resultHasMore(result json.RawMessage) bool {
+	var view struct {
+		HasMore bool `json:"has_more"`
+	}
+	return json.Unmarshal(result, &view) == nil && view.HasMore
+}
+
+// checkpointSet reports whether a checkpoint carries a resume point rather
+// than the {} a finished pass leaves.
+func checkpointSet(checkpoint json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(checkpoint, &fields) != nil {
+		return false
+	}
+	return len(fields) > 0
+}
+
+// sameCheckpoint compares two checkpoints by value: the jsonb column
+// reformats what the handler wrote, so a byte compare would call every
+// resumed cursor new and let a stuck run requeue itself forever.
+func sameCheckpoint(left, right json.RawMessage) bool {
+	var a, b any
+	if json.Unmarshal(left, &a) != nil || json.Unmarshal(right, &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func ptr[T any](value T) *T { return &value }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -205,6 +206,23 @@ func (f *fakeStore) FinishRun(_ context.Context, runID uuid.UUID, workerID strin
 		run.ErrorDetails = outcome.ErrorDetails
 		run.FinishedAt = &now
 		run.LeaseUntil = nil
+		if (outcome.Status == scheduler.RunSuccess || outcome.Status == scheduler.RunTimeout) && len(outcome.ContinuationCheckpoint) > 0 {
+			active := false
+			for _, other := range f.runs {
+				if other.JobID == run.JobID && (other.Status == scheduler.RunPending || other.Status == scheduler.RunRunning) {
+					active = true
+					break
+				}
+			}
+			if !active {
+				f.runs = append(f.runs, scheduler.Run{
+					ID: uuid.New(), JobID: run.JobID, Status: scheduler.RunPending,
+					Trigger: scheduler.TriggerContinue, Attempt: 1,
+					Checkpoint: append(json.RawMessage(nil), outcome.ContinuationCheckpoint...),
+					CreatedAt:  now,
+				})
+			}
+		}
 		return true, nil
 	}
 	return false, nil
@@ -217,6 +235,14 @@ func (f *fakeStore) jobByID(id uuid.UUID) scheduler.Job {
 		}
 	}
 	return scheduler.Job{}
+}
+
+// snapshot copies the run rows under the lock, so a test can assert over the
+// whole queue while the executor keeps mutating it.
+func (f *fakeStore) snapshot() []scheduler.Run {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]scheduler.Run(nil), f.runs...)
 }
 
 // fakeSub is a hand-driven wake-up stream: Wait blocks like the Redis read
@@ -405,6 +431,9 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 	if result["provider"] != "bybit" {
 		t.Errorf("result provider %v", result["provider"])
 	}
+	if result["has_more"] != false {
+		t.Errorf("result has_more %v, want false after a finished pass", result["has_more"])
+	}
 	var checkpoint map[string]any
 	if err := json.Unmarshal(got.Checkpoint, &checkpoint); err != nil {
 		t.Fatalf("checkpoint %s: %v", got.Checkpoint, err)
@@ -417,6 +446,127 @@ func TestQuoteHandlerReportsProgressAndFinishes(t *testing.T) {
 	}
 	if progress.CandlesLoaded != 6 {
 		t.Errorf("progress candles_loaded %d, want the stored page count", progress.CandlesLoaded)
+	}
+}
+
+func TestExecutorQueuesTheNextRunForAnUnfinishedLoad(t *testing.T) {
+	store := newFakeStore()
+	store.insertJob(quoteJob(scheduler.QuoteBybit))
+	store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	cursor := json.RawMessage(`{"symbol":"BBB","bars":{"tf":"1min","to":42}}`)
+	seen := make(chan json.RawMessage, 2)
+	handler := &recorderHandler{code: scheduler.QuoteBybit,
+		run: func(_ context.Context, job maintenance.JobContext, report maintenance.Reporter) (json.RawMessage, error) {
+			seen <- append(json.RawMessage(nil), job.Checkpoint...)
+			if len(job.Checkpoint) > 2 {
+				// The continuation resumes from the queued cursor and finishes.
+				report.Report(maintenance.Progress{TotalInstruments: 2, ProcessedInstruments: 2}, json.RawMessage(`{}`))
+				return json.RawMessage(`{"has_more":false}`), nil
+			}
+			report.Report(maintenance.Progress{
+				TotalInstruments: 2, ProcessedInstruments: 1, CurrentSymbol: "BBB",
+			}, cursor)
+			return json.RawMessage(`{"has_more":true}`), nil
+		}}
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(handler),
+		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second})
+	defer cancel()
+
+	waitFor(t, "the continuation run to finish", func() bool {
+		runs := store.snapshot()
+		return len(runs) == 2 && runs[0].FinishedAt != nil && runs[1].FinishedAt != nil
+	})
+	runs := store.snapshot()
+	if runs[0].Status != scheduler.RunSuccess {
+		t.Fatalf("first run status %q (error: %v), want success", runs[0].Status, runs[0].Error)
+	}
+	if runs[0].Checkpoint == nil || string(runs[0].Checkpoint) == `{}` {
+		t.Errorf("first run checkpoint %s, want the unfinished cursor kept", runs[0].Checkpoint)
+	}
+	if runs[1].Trigger != scheduler.TriggerContinue {
+		t.Errorf("second run trigger %q, want %q", runs[1].Trigger, scheduler.TriggerContinue)
+	}
+	if runs[1].Status != scheduler.RunSuccess {
+		t.Fatalf("second run status %q (error: %v), want success", runs[1].Status, runs[1].Error)
+	}
+	firstCheckpoint := <-seen
+	if string(firstCheckpoint) != `{}` {
+		t.Errorf("first run checkpoint %s, want the empty default", firstCheckpoint)
+	}
+	resumed := <-seen
+	if !strings.Contains(string(resumed), `"symbol":"BBB"`) {
+		t.Errorf("continuation checkpoint %s, want the queued cursor", resumed)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := len(store.snapshot()); got != 2 {
+		t.Errorf("%d runs, want the chain to stop after the finished pass", got)
+	}
+}
+
+func TestExecutorStopsARunThatAsksToContinueWithoutProgress(t *testing.T) {
+	store := newFakeStore()
+	store.insertJob(quoteJob(scheduler.QuoteBybit))
+	cursor := json.RawMessage(`{"symbol":"BBB","bars":{"tf":"1min","to":42}}`)
+	run := store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1, Checkpoint: cursor})
+	handler := &recorderHandler{code: scheduler.QuoteBybit,
+		run: func(_ context.Context, _ maintenance.JobContext, report maintenance.Reporter) (json.RawMessage, error) {
+			report.Report(maintenance.Progress{TotalInstruments: 2, ProcessedInstruments: 1}, cursor)
+			return json.RawMessage(`{"has_more":true}`), nil
+		}}
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(handler),
+		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second})
+	defer cancel()
+
+	waitFor(t, "the stuck run to finish", func() bool {
+		got, _ := store.run(run.ID)
+		return got.FinishedAt != nil
+	})
+	time.Sleep(60 * time.Millisecond)
+	if got := len(store.snapshot()); got != 1 {
+		t.Errorf("%d runs, want no continuation when the cursor did not move", got)
+	}
+}
+
+func TestExecutorContinuesARunCutShortByTimeout(t *testing.T) {
+	store := newFakeStore()
+	store.insertJob(quoteJob(scheduler.QuoteBybit))
+	store.insertRun(scheduler.Run{JobID: store.jobs[0].ID, Status: scheduler.RunPending,
+		Trigger: scheduler.TriggerManual, Attempt: 1})
+	cursor := json.RawMessage(`{"symbol":"BBB","bars":{"tf":"1min","to":42}}`)
+	calls := 0
+	handler := &recorderHandler{code: scheduler.QuoteBybit,
+		run: func(_ context.Context, _ maintenance.JobContext, report maintenance.Reporter) (json.RawMessage, error) {
+			calls++
+			if calls == 1 {
+				report.Report(maintenance.Progress{TotalInstruments: 2, ProcessedInstruments: 1}, cursor)
+				return nil, context.DeadlineExceeded
+			}
+			report.Report(maintenance.Progress{TotalInstruments: 2, ProcessedInstruments: 2}, json.RawMessage(`{}`))
+			return json.RawMessage(`{"has_more":false}`), nil
+		}}
+	sub := newFakeSub()
+	sub.signal()
+	_, cancel := runExecutor(t, store, sub, maintenance.NewRegistry(handler),
+		maintenance.Config{Poll: 20 * time.Millisecond, Lease: 5 * time.Second})
+	defer cancel()
+
+	waitFor(t, "the continuation after the timeout to finish", func() bool {
+		runs := store.snapshot()
+		return len(runs) == 2 && runs[1].FinishedAt != nil
+	})
+	runs := store.snapshot()
+	if runs[0].Status != scheduler.RunTimeout {
+		t.Fatalf("first run status %q (error: %v), want timeout", runs[0].Status, runs[0].Error)
+	}
+	if runs[1].Trigger != scheduler.TriggerContinue || runs[1].Status != scheduler.RunSuccess {
+		t.Errorf("second run trigger %q status %q, want a successful continuation",
+			runs[1].Trigger, runs[1].Status)
 	}
 }
 

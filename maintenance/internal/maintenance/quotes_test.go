@@ -244,6 +244,9 @@ func TestQuoteHandlerReturnsTheCursorOfAnUnfinishedInstrument(t *testing.T) {
 	if view["instruments"] != float64(2) {
 		t.Errorf("result %v, want the whole instrument count", view)
 	}
+	if view["has_more"] != true {
+		t.Errorf("result %v, want has_more true so the executor queues the next run", view)
+	}
 	if loaded := loader.loadedSymbols(); len(loaded) != 1 {
 		t.Errorf("loaded %v, want the walk to stop at the unfinished instrument", loaded)
 	}

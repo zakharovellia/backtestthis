@@ -296,11 +296,23 @@ type RunOutcome struct {
 	Error        *string
 	ErrorDetails json.RawMessage
 	Progress     json.RawMessage
+	// ContinuationCheckpoint, when set on a successful or timed-out run,
+	// queues one more run of the same job in the same transaction. A
+	// resumable job that stopped before its work ended (the quote loader at
+	// its time budget, or a container restart cutting a run short) hands its
+	// cursor here, so a deep backfill runs on by itself instead of waiting
+	// for an admin to press Run again.
+	ContinuationCheckpoint json.RawMessage
 }
 
 // FinishRun writes the terminal state of an owned running run and clears its
 // lease. A run already finished by someone else (cancelled, or recovered and
 // run again) is left untouched and reports false.
+//
+// With ContinuationCheckpoint set the finish and the next pending run of the
+// same job commit together: the continuation carries the cursor and starts
+// with trigger "continue"; if the job already has an active run the
+// continuation is skipped and the current run still finishes.
 func (s *PgStore) FinishRun(ctx context.Context, runID uuid.UUID, workerID string, outcome RunOutcome) (bool, error) {
 	result := outcome.Result
 	if len(result) == 0 {
@@ -314,16 +326,52 @@ func (s *PgStore) FinishRun(ctx context.Context, runID uuid.UUID, workerID strin
 	if len(details) == 0 {
 		details = json.RawMessage(`{}`)
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE job_runs SET
-			status = $3, result = $4::jsonb, error = $5, error_details = $6::jsonb, progress = $7::jsonb,
-			finished_at = now(), lease_until = NULL, heartbeat_at = now()
-		WHERE id = $1 AND worker_id = $2 AND status = 'running'`,
-		runID, workerID, outcome.Status, string(result), outcome.Error, string(details), string(progress))
+	if len(outcome.ContinuationCheckpoint) == 0 ||
+		(outcome.Status != RunSuccess && outcome.Status != RunTimeout) {
+		tag, err := s.pool.Exec(ctx, `
+			UPDATE job_runs SET
+				status = $3, result = $4::jsonb, error = $5, error_details = $6::jsonb, progress = $7::jsonb,
+				finished_at = now(), lease_until = NULL, heartbeat_at = now()
+			WHERE id = $1 AND worker_id = $2 AND status = 'running'`,
+			runID, workerID, outcome.Status, string(result), outcome.Error, string(details), string(progress))
+		if err != nil {
+			return false, err
+		}
+		return tag.RowsAffected() == 1, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	defer tx.Rollback(ctx)
+	var jobID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		UPDATE job_runs SET
+			status = $3, result = $4::jsonb, error = $5, error_details = $6::jsonb, progress = $7::jsonb,
+			finished_at = now(), lease_until = NULL, heartbeat_at = now()
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'
+		RETURNING job_id`,
+		runID, workerID, outcome.Status, string(result), outcome.Error, string(details), string(progress)).Scan(&jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := insertRunRow(ctx, tx, Run{
+		JobID:      jobID,
+		Status:     RunPending,
+		Trigger:    TriggerContinue,
+		Attempt:    1,
+		Checkpoint: outcome.ContinuationCheckpoint,
+	}, true); err != nil && !errors.Is(err, ErrActiveRun) {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CancelRun moves a pending or running run to cancelled. A running run is

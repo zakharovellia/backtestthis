@@ -109,7 +109,8 @@ func (h *QuoteHandler) Run(ctx context.Context, job JobContext, report Reporter)
 		}
 		if next != nil {
 			state.bars = next
-			state.message = "продолжение загрузки " + state.symbol + " в следующем прогоне"
+			state.more = true
+			state.message = "продолжение загрузки " + state.symbol + " — следующий прогон запустится автоматически"
 			if !state.publish() {
 				return nil, stopReason(ctx)
 			}
@@ -167,6 +168,7 @@ type quoteRun struct {
 	symbol      string
 	bars        *quoteload.Cursor
 	message     string
+	more        bool
 	started     time.Time
 	failed      []failedInstrument
 }
@@ -217,6 +219,7 @@ func (s *quoteRun) result() json.RawMessage {
 		"depth_mode":         s.params.DepthMode,
 		"depth_days":         s.params.DepthDays,
 		"elapsed_seconds":    int(time.Since(s.started).Seconds()),
+		"has_more":           s.more,
 	})
 	if err != nil {
 		return nil

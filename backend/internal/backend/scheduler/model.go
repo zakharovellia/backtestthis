@@ -34,6 +34,10 @@ const (
 
 	TriggerSchedule = "schedule"
 	TriggerManual   = "manual"
+	// TriggerContinue marks a run the executor queued itself because the
+	// finished run left its checkpoint unfinished: the continuation resumes
+	// the resumable job without an admin pressing Run again.
+	TriggerContinue = "continue"
 
 	ScopeJobs       = "jobs"
 	DefaultTimezone = "Europe/Moscow"
