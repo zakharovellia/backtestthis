@@ -112,8 +112,11 @@ CREATE TABLE IF NOT EXISTS backtestthis.quotes (
     PRIMARY KEY (symbol_id, "interval", datetime)
 );
 
-CREATE INDEX IF NOT EXISTS quotes_symbol_interval_datetime_idx
-    ON backtestthis.quotes (symbol_id, "interval", datetime DESC);
+-- The primary key index already covers the per-symbol scans the code makes,
+-- including ORDER BY datetime DESC (btree scans backwards). The separate
+-- descending index was an exact duplicate that doubled index maintenance and
+-- disk use on a table of hundreds of millions of minute bars.
+DROP INDEX IF EXISTS backtestthis.quotes_symbol_interval_datetime_idx;
 
 CREATE TABLE IF NOT EXISTS backtestthis.instrument_templates (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
