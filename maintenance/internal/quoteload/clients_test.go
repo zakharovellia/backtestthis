@@ -94,9 +94,12 @@ func TestBybitInstrumentsWalksTheCursor(t *testing.T) {
 			"retCode": 0, "retMsg": "OK",
 			"result": map[string]any{
 				"list": []map[string]any{
-					{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading"},
-					{"symbol": "OLDUSDT", "contractType": "LinearPerpetual", "status": "Closed"},
-					{"symbol": "SPOTUSDT", "contractType": "Spot", "status": "Trading"},
+					{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": ""},
+					{"symbol": "OLDUSDT", "contractType": "LinearPerpetual", "status": "Closed", "quoteCoin": "USDT", "symbolType": ""},
+					{"symbol": "SPOTUSDT", "contractType": "Spot", "status": "Trading", "quoteCoin": "USDT", "symbolType": ""},
+					{"symbol": "BTCPERP", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDC", "symbolType": ""},
+					{"symbol": "NVDAUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": "stock"},
+					{"symbol": "NEWUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": "innovation"},
 				},
 			},
 		}
@@ -104,7 +107,7 @@ func TestBybitInstrumentsWalksTheCursor(t *testing.T) {
 			page["result"].(map[string]any)["nextPageCursor"] = "page-2"
 		} else {
 			page["result"].(map[string]any)["list"] = []map[string]any{
-				{"symbol": "ETHUSDT", "contractType": "LinearPerpetual", "status": "Trading"},
+				{"symbol": "ETHUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": ""},
 			}
 		}
 		_ = json.NewEncoder(w).Encode(page)
@@ -114,8 +117,8 @@ func TestBybitInstrumentsWalksTheCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(instruments) != 2 || instruments[0].Symbol != "BTCUSDT" || instruments[1].Symbol != "ETHUSDT" {
-		t.Fatalf("instruments %v, want the two tradable perpetuals", instruments)
+	if len(instruments) != 3 || instruments[0].Symbol != "BTCUSDT" || instruments[1].Symbol != "NEWUSDT" || instruments[2].Symbol != "ETHUSDT" {
+		t.Fatalf("instruments %v, want the USDT crypto perpetuals only", instruments)
 	}
 }
 
@@ -124,7 +127,7 @@ func TestBybitInstrumentsRejectsALoopingCursor(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"retCode": 0, "retMsg": "OK",
 			"result": map[string]any{
-				"list":           []map[string]any{{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading"}},
+				"list":           []map[string]any{{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": ""}},
 				"nextPageCursor": "same",
 			},
 		})

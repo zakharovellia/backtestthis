@@ -43,6 +43,12 @@ var bybitIntervals = map[Timeframe]string{
 	Daily:  "D",
 }
 
+// bybitCryptoAssetTypes are the Bybit symbolType values that mark crypto
+// instruments: empty for regular listings, "innovation" for Innovation Zone
+// tokens. Stocks, ETFs, commodities and forex share the linear category but
+// are not crypto, so they stay out of the quote catalog.
+var bybitCryptoAssetTypes = map[string]bool{"": true, "innovation": true}
+
 // bybitInstrumentsPage is one page of GET /v5/market/instruments-info.
 type bybitInstrumentsPage struct {
 	RetCode int    `json:"retCode"`
@@ -52,6 +58,8 @@ type bybitInstrumentsPage struct {
 			Symbol       string `json:"symbol"`
 			ContractType string `json:"contractType"`
 			Status       string `json:"status"`
+			QuoteCoin    string `json:"quoteCoin"`
+			SymbolType   string `json:"symbolType"`
 			LaunchTime   string `json:"launchTime"`
 		} `json:"list"`
 		NextPageCursor string `json:"nextPageCursor"`
@@ -134,6 +142,9 @@ func (b *Bybit) Instruments(ctx context.Context) ([]Instrument, error) {
 			rows := make([]Instrument, 0, len(listing.Result.List))
 			for _, row := range listing.Result.List {
 				if row.Symbol == "" || row.Status != "Trading" || row.ContractType != "LinearPerpetual" {
+					continue
+				}
+				if row.QuoteCoin != "USDT" || !bybitCryptoAssetTypes[row.SymbolType] {
 					continue
 				}
 				rows = append(rows, Instrument{

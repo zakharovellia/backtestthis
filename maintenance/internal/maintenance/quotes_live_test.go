@@ -43,7 +43,7 @@ func TestLiveExecutorLoadsCandlesEndToEnd(t *testing.T) {
 				"retCode": 0, "retMsg": "OK",
 				"result": map[string]any{
 					"list": []map[string]any{
-						{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading"},
+						{"symbol": "BTCUSDT", "contractType": "LinearPerpetual", "status": "Trading", "quoteCoin": "USDT", "symbolType": ""},
 					},
 				},
 			})
