@@ -22,7 +22,15 @@ func readRows(path string) ([]row, error) {
 		return nil, err
 	}
 	defer file.Close()
-	reader := parquet.NewGenericReader[row](file)
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("quotefs: stat %s: %w", path, err)
+	}
+	pf, err := parquet.OpenFile(file, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("quotefs: открытие %s: %w", path, err)
+	}
+	reader := parquet.NewGenericReader[row](pf)
 	defer reader.Close()
 	rows := make([]row, reader.NumRows())
 	read := 0

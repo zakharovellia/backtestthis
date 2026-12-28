@@ -272,13 +272,15 @@ pub async fn load_merged_quotes(
         .fetch_one(pool)
         .await?;
     let exchange: String = row.try_get("exchange_code")?;
-    let raw = crate::quotes_parquet::read_bars(
-        &exchange,
-        interval,
-        symbol,
-        from.timestamp_millis(),
-        to.timestamp_millis(),
-    )
+    let interval_owned = interval.to_string();
+    let symbol_owned = symbol.to_string();
+    let from_ms = from.timestamp_millis();
+    let to_ms = to.timestamp_millis();
+    let raw = tokio::task::spawn_blocking(move || {
+        crate::quotes_parquet::read_bars(&exchange, &interval_owned, &symbol_owned, from_ms, to_ms)
+    })
+    .await
+    .map_err(|err| QuotesError::Parquet(format!("spawn_blocking: {err}")))?
     .map_err(QuotesError::Parquet)?;
 
     let mut by_ts: BTreeMap<i64, Bar> = BTreeMap::new();

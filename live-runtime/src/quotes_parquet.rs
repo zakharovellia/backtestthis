@@ -133,21 +133,28 @@ fn read_file(path: &Path, from_ms: i64, to_ms: i64, out: &mut Vec<QuoteBar>) -> 
         let close = float_column(&batch, i_close, path, "close")?;
         let volume = float_column(&batch, i_volume, path, "volume")?;
         for i in 0..batch.num_rows() {
-            if times.is_null(i) {
+            if times.is_null(i)
+                || open.is_null(i)
+                || high.is_null(i)
+                || low.is_null(i)
+                || close.is_null(i)
+            {
                 continue;
             }
             let ts = times.value(i);
             if ts < from_ms || ts > to_ms {
                 continue;
             }
-            out.push((
-                ts,
-                open.value(i),
-                high.value(i),
-                low.value(i),
-                close.value(i),
-                volume.value(i),
-            ));
+            let (o, h, l, c) = (open.value(i), high.value(i), low.value(i), close.value(i));
+            if !o.is_finite() || !h.is_finite() || !l.is_finite() || !c.is_finite() {
+                continue;
+            }
+            let vol = if volume.is_null(i) || !volume.value(i).is_finite() {
+                0.0
+            } else {
+                volume.value(i)
+            };
+            out.push((ts, o, h, l, c, vol));
         }
     }
     Ok(())
@@ -184,5 +191,92 @@ mod tests {
         assert!(!in_range("2025-12", (2026, 1), (2026, 2)));
         assert!(!in_range("2026-03", (2026, 1), (2026, 2)));
         assert!(!in_range("garbage", (2026, 1), (2026, 2)));
+    }
+
+    #[test]
+    fn read_file_skips_null_or_non_finite_ohlc_and_defaults_null_volume() {
+        use std::sync::Arc;
+
+        use arrow_array::RecordBatch;
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quotes_parquet_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("2026-01.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("time", DataType::Int64, true),
+            Field::new("open", DataType::Float64, true),
+            Field::new("high", DataType::Float64, true),
+            Field::new("low", DataType::Float64, true),
+            Field::new("close", DataType::Float64, true),
+            Field::new("volume", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1000),
+                    Some(2000),
+                    Some(3000),
+                    Some(4000),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(10.0),
+                    None,
+                    Some(f64::NAN),
+                    Some(40.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(12.0),
+                    Some(22.0),
+                    Some(32.0),
+                    Some(42.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(9.0),
+                    Some(19.0),
+                    Some(29.0),
+                    Some(39.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(11.0),
+                    Some(21.0),
+                    Some(31.0),
+                    Some(41.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(100.0),
+                    Some(200.0),
+                    Some(300.0),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        {
+            let file = File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let mut bars = Vec::new();
+        read_file(&path, 0, 5000, &mut bars).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            bars,
+            vec![
+                (1000, 10.0, 12.0, 9.0, 11.0, 100.0),
+                (4000, 40.0, 42.0, 39.0, 41.0, 0.0),
+            ]
+        );
     }
 }

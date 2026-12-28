@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -26,10 +27,23 @@ type ParquetStore struct {
 	mu   sync.RWMutex
 	keys map[uuid.UUID]seriesKey
 
-	turnoverMu  sync.Mutex
-	turnover    map[string]float64
-	turnoverAt  time.Time
-	turnoverTTL time.Duration
+	turnoverMu       sync.Mutex
+	turnover         map[string]float64
+	turnoverAt       time.Time
+	turnoverTTL      time.Duration
+	turnoverInflight *turnoverCall
+}
+
+type turnoverCall struct {
+	done chan struct{}
+	res  map[string]float64
+	err  error
+}
+
+type turnoverCandidate struct {
+	exchange string
+	symbol   string
+	newest   time.Time
 }
 
 // seriesKey is the partition path part of one symbol.
@@ -130,17 +144,55 @@ func (s *ParquetStore) LastBar(ctx context.Context, symbolID uuid.UUID, interval
 
 // Turnover7d sums volume * close over the newest seven daily bars of every
 // symbol that has daily partitions, keyed "EXCHANGE:SYMBOL". The answer is
-// cached briefly: the scan opens one small file per symbol and the page that
-// shows the picker must not repeat it on every request.
+// cached briefly and concurrent cold misses coalesce into a single scan so the
+// picker does not stampede the filesystem after startup or cache expiry.
 func (s *ParquetStore) Turnover7d(ctx context.Context) (map[string]float64, error) {
+	return s.turnover7dWithLoader(ctx, s.loadTurnover7d)
+}
+
+func (s *ParquetStore) turnover7dWithLoader(
+	ctx context.Context,
+	loader func(context.Context) (map[string]float64, error),
+) (map[string]float64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	s.turnoverMu.Lock()
 	if s.turnover != nil && time.Since(s.turnoverAt) < s.turnoverTTL {
 		cached := s.turnover
 		s.turnoverMu.Unlock()
 		return cached, nil
 	}
+	if call := s.turnoverInflight; call != nil {
+		s.turnoverMu.Unlock()
+		select {
+		case <-call.done:
+			return call.res, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &turnoverCall{done: make(chan struct{})}
+	s.turnoverInflight = call
 	s.turnoverMu.Unlock()
 
+	turnover, err := loader(ctx)
+
+	s.turnoverMu.Lock()
+	if err == nil {
+		s.turnover = turnover
+		s.turnoverAt = time.Now()
+	}
+	call.res = turnover
+	call.err = err
+	s.turnoverInflight = nil
+	close(call.done)
+	s.turnoverMu.Unlock()
+	return turnover, err
+}
+
+func (s *ParquetStore) loadTurnover7d(ctx context.Context) (map[string]float64, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT s.exchange_code, s.symbol, b.newest
 		FROM symbols s
@@ -148,14 +200,9 @@ func (s *ParquetStore) Turnover7d(ctx context.Context) (map[string]float64, erro
 	if err != nil {
 		return nil, err
 	}
-	type candidate struct {
-		exchange string
-		symbol   string
-		newest   time.Time
-	}
-	candidates := []candidate{}
+	candidates := []turnoverCandidate{}
 	for rows.Next() {
-		var c candidate
+		var c turnoverCandidate
 		if err := rows.Scan(&c.exchange, &c.symbol, &c.newest); err != nil {
 			rows.Close()
 			return nil, err
@@ -168,6 +215,10 @@ func (s *ParquetStore) Turnover7d(ctx context.Context) (map[string]float64, erro
 	}
 	rows.Close()
 
+	return s.scanTurnover7d(ctx, candidates)
+}
+
+func (s *ParquetStore) scanTurnover7d(ctx context.Context, candidates []turnoverCandidate) (map[string]float64, error) {
 	turnover := make(map[string]float64, len(candidates))
 	for _, c := range candidates {
 		if ctx.Err() != nil {
@@ -176,7 +227,9 @@ func (s *ParquetStore) Turnover7d(ctx context.Context) (map[string]float64, erro
 		from := c.newest.Add(-30 * 24 * time.Hour)
 		bars, err := s.fs.Read(c.exchange, string(timeframe.Daily), c.symbol, from, c.newest)
 		if err != nil {
-			return nil, err
+			slog.Warn("market: пропуск символа при расчёте turnover_7d",
+				"exchange", c.exchange, "symbol", c.symbol, "err", err)
+			continue
 		}
 		if len(bars) > 7 {
 			bars = bars[len(bars)-7:]
@@ -189,9 +242,5 @@ func (s *ParquetStore) Turnover7d(ctx context.Context) (map[string]float64, erro
 			turnover[c.exchange+":"+c.symbol] = sum
 		}
 	}
-	s.turnoverMu.Lock()
-	s.turnover = turnover
-	s.turnoverAt = time.Now()
-	s.turnoverMu.Unlock()
 	return turnover, nil
 }

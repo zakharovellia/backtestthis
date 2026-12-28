@@ -58,6 +58,12 @@ func (s *Store) pathOf(exchange, interval, symbol string, month time.Time) strin
 	return filepath.Join(s.root, safeName(exchange), safeName(interval), safeName(symbol), name)
 }
 
+// lockPathOf builds the lock file path for one month partition under .locks/.
+func (s *Store) lockPathOf(exchange, interval, symbol string, month time.Time) string {
+	name := month.UTC().Format(monthLayout) + ".lock"
+	return filepath.Join(s.root, ".locks", safeName(exchange), safeName(interval), safeName(symbol), name)
+}
+
 // seriesDir is the directory holding every partition of one series.
 func (s *Store) seriesDir(exchange, interval, symbol string) string {
 	return filepath.Join(s.root, safeName(exchange), safeName(interval), safeName(symbol))
@@ -106,8 +112,15 @@ func (s *Store) Write(exchange, interval, symbol string, bars []Bar) (int, error
 		key := bar.Datetime.UTC().Format(monthLayout)
 		byMonth[key] = append(byMonth[key], bar)
 	}
+	keys := make([]string, 0, len(byMonth))
+	for key := range byMonth {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
 	written := 0
-	for key, monthBars := range byMonth {
+	for _, key := range keys {
+		monthBars := byMonth[key]
 		month, err := time.Parse(monthLayout, key)
 		if err != nil {
 			return written, fmt.Errorf("quotefs: месяц %q: %w", key, err)
@@ -122,6 +135,12 @@ func (s *Store) Write(exchange, interval, symbol string, bars []Bar) (int, error
 
 // writeMonth merges one month's bars into its partition file.
 func (s *Store) writeMonth(exchange, interval, symbol string, month time.Time, bars []Bar) error {
+	unlock, err := lockPartition(s.lockPathOf(exchange, interval, symbol, month))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	path := s.pathOf(exchange, interval, symbol, month)
 	merged := map[int64]row{}
 	existing, err := readRows(path)

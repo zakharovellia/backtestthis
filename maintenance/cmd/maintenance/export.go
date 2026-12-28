@@ -91,6 +91,8 @@ func exportQuotes(ctx context.Context, cfg maintenanceconfig.Config, pool *pgxpo
 				return fmt.Errorf("export-quotes: чтение %s %s: %w", s.id, s.interval, err)
 			}
 			candles := make([]quoteload.Candle, 0, exportBatch)
+			fetched := 0
+			var lastTime time.Time
 			for page.Next() {
 				var c quoteload.Candle
 				var open, high, low, close *float64
@@ -98,6 +100,8 @@ func exportQuotes(ctx context.Context, cfg maintenanceconfig.Config, pool *pgxpo
 					page.Close()
 					return fmt.Errorf("export-quotes: строка %s %s: %w", s.id, s.interval, err)
 				}
+				fetched++
+				lastTime = c.Time
 				if open == nil || high == nil || low == nil || close == nil {
 					continue
 				}
@@ -109,16 +113,18 @@ func exportQuotes(ctx context.Context, cfg maintenanceconfig.Config, pool *pgxpo
 				return err
 			}
 			page.Close()
-			if len(candles) == 0 {
+			if fetched == 0 {
 				break
 			}
-			if _, err := store.UpsertCandles(ctx, s.id, tf, candles); err != nil {
-				return fmt.Errorf("export-quotes: запись %s %s: %w", s.id, s.interval, err)
+			cursor = lastTime
+			if len(candles) > 0 {
+				if _, err := store.UpsertCandles(ctx, s.id, tf, candles); err != nil {
+					return fmt.Errorf("export-quotes: запись %s %s: %w", s.id, s.interval, err)
+				}
+				count += len(candles)
+				exported += len(candles)
 			}
-			cursor = candles[len(candles)-1].Time
-			count += len(candles)
-			exported += len(candles)
-			if len(candles) < exportBatch {
+			if fetched < exportBatch {
 				break
 			}
 		}

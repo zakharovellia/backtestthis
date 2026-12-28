@@ -1,9 +1,11 @@
 package quotefs
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -151,5 +153,75 @@ func TestWriteRefusesNonFiniteBars(t *testing.T) {
 	}
 	if written != 1 {
 		t.Fatalf("written %d, want only the finite bar", written)
+	}
+}
+
+func TestWriteConcurrentSameMonth(t *testing.T) {
+	root := t.TempDir()
+	storeA, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeB, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	const barsPerWorker = 10
+	base := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			st := storeA
+			if worker%2 == 1 {
+				st = storeB
+			}
+			bars := make([]Bar, 0, barsPerWorker)
+			for i := 0; i < barsPerWorker; i++ {
+				offset := time.Duration(worker*barsPerWorker+i) * time.Minute
+				bars = append(bars, barAt(base.Add(offset), float64(worker*barsPerWorker+i)))
+			}
+			if _, err := st.Write("BYBIT", "1min", "BTCUSDT", bars); err != nil {
+				errs <- fmt.Errorf("worker %d: %w", worker, err)
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	got, err := storeA.Read("BYBIT", "1min", "BTCUSDT", base, base.Add(workers*barsPerWorker*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := workers * barsPerWorker
+	if len(got) != want {
+		t.Fatalf("read %d bars after concurrent writes, want %d (lost update!)", len(got), want)
+	}
+}
+
+func TestReadCorruptParquetReturnsErrorWithoutPanic(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(store.Root(), "BYBIT", "1D", "BROKEN")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12.parquet"), []byte("not parquet"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	if _, err := store.Read("BYBIT", "1D", "BROKEN", from, to); err == nil {
+		t.Fatalf("expected error reading corrupt parquet file, got nil")
 	}
 }

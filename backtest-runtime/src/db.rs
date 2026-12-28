@@ -329,13 +329,14 @@ pub async fn load_quotes(
         .await?;
     let exchange: String = row.try_get("exchange_code")?;
     let symbol: String = row.try_get("symbol")?;
-    let raw = crate::quotes_parquet::read_bars(
-        &exchange,
-        interval,
-        &symbol,
-        from.timestamp_millis(),
-        to.timestamp_millis(),
-    )
+    let interval_owned = interval.to_string();
+    let from_ms = from.timestamp_millis();
+    let to_ms = to.timestamp_millis();
+    let raw = tokio::task::spawn_blocking(move || {
+        crate::quotes_parquet::read_bars(&exchange, &interval_owned, &symbol, from_ms, to_ms)
+    })
+    .await
+    .map_err(|err| QuotesError::Parquet(format!("spawn_blocking: {err}")))?
     .map_err(QuotesError::Parquet)?;
     Ok(raw
         .into_iter()
