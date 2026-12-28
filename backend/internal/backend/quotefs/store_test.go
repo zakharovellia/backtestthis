@@ -36,7 +36,7 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("bounds ok=%v err=%v", ok, err)
 	}
-	if !oldest.Equal(jan.Add(-2 * time.Minute)) || !newest.Equal(feb) {
+	if !oldest.Equal(jan.Add(-2*time.Minute)) || !newest.Equal(feb) {
 		t.Fatalf("bounds %s..%s", oldest, newest)
 	}
 	last, ok, err := store.Last("BYBIT", "1min", "BTCUSDT")
