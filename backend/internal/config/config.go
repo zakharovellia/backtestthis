@@ -15,6 +15,7 @@ type Config struct {
 	HTTPAddr                string
 	DatabaseURL             string
 	DBSchema                string
+	QuotesDir               string
 	RedisURL                string
 	GitHubClientID          string
 	GitHubClientSecret      string
@@ -54,6 +55,7 @@ func Load(getenv func(string) string) (Config, error) {
 		HTTPAddr:              value(getenv, "HTTP_ADDR", ":8080"),
 		DatabaseURL:           getenv("DATABASE_URL"),
 		DBSchema:              value(getenv, "DB_SCHEMA", "backtestthis"),
+		QuotesDir:             value(getenv, "QUOTES_DIR", "/var/lib/backtestthis/quotes"),
 		RedisURL:              getenv("REDIS_URL"),
 		GitHubClientID:        getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret:    getenv("GITHUB_CLIENT_SECRET"),

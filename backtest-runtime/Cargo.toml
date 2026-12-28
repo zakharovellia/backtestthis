@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+arrow-array = "60.3.0"
+arrow-schema = "60.3.0"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 mlua = { version = "0.10", features = ["luau"] }
+parquet = { version = "60.3.0", features = ["arrow", "zstd"] }
 prost = "0.14"
 redis = { version = "0.32", features = ["tokio-comp", "streams"] }
 serde = { version = "1", features = ["derive"] }

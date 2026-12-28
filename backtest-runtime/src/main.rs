@@ -1,5 +1,6 @@
 mod calendar;
 mod db;
+mod quotes_parquet;
 mod engine;
 mod indicators;
 mod strategy;

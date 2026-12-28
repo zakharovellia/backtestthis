@@ -29,6 +29,9 @@ type Config struct {
 	// job fails with a configuration error while Bybit and Hyperliquid, whose
 	// APIs are public, keep working.
 	SecretsKey string
+	// QuotesDir is the directory the quote partitions live in. It must be the
+	// same mount the backend and the runtimes read.
+	QuotesDir string
 }
 
 // dbSchemaRE matches a PostgreSQL identifier that needs no quoting.
@@ -43,6 +46,7 @@ func Load(getenv func(string) string) (Config, error) {
 		WorkerID:    getenv("MAINTENANCE_WORKER_ID"),
 		LogLevel:    value(getenv, "LOG_LEVEL", "info"),
 		SecretsKey:  strings.TrimSpace(getenv("PROVIDER_SECRETS_KEY")),
+		QuotesDir:   value(getenv, "QUOTES_DIR", "/var/lib/backtestthis/quotes"),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")

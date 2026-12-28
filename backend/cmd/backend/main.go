@@ -113,7 +113,10 @@ func run() error {
 	// fallback poll picks up a lost signal.
 	schedulerSvc := scheduler.NewService(scheduler.NewPgStore(pool)).
 		WithNotifier(scheduler.NewRedisNotifier(rdb))
-	marketStore := market.NewPgStore(pool)
+	marketStore, err := market.NewParquetStore(pool, cfg.QuotesDir)
+	if err != nil {
+		return err
+	}
 	marketHot := market.NewHot(rdb)
 	marketSvc := market.NewService(marketStore, marketHot)
 	templatesSvc := templates.NewService(templates.NewPgStore(pool), marketStore)

@@ -87,10 +87,10 @@ INSERT INTO symbol_provider_mappings (symbol_id, provider_code, external_symbol,
     ('%s', 'finam', 'DUAL_OLD', 'MOEX', DATE '2026-01-01', NULL, true),
     ('%s', 'finam', 'DUAL_NEW', 'MOEX', DATE '2026-06-01', NULL, true);
 
-INSERT INTO quotes (symbol_id, "interval", datetime) VALUES
-    ('%s', '1min', '2026-12-03T09:59:00Z'),
-    ('%s', '1D', '2026-12-03T23:00:00Z'),
-    ('%s', '1min', '2026-12-03T10:30:00Z');
+INSERT INTO quote_bounds (symbol_id, "interval", oldest, newest) VALUES
+    ('%s', '1min', '2026-12-03T09:59:00Z', '2026-12-03T09:59:00Z'),
+    ('%s', '1D', '2026-12-03T23:00:00Z', '2026-12-03T23:00:00Z'),
+    ('%s', '1min', '2026-12-03T10:30:00Z', '2026-12-03T10:30:00Z');
 `,
 	sberSymbolID, btcSymbolID, vtbrSymbolID, tieSymbolID, dualSymbolID,
 	sberSymbolID, btcSymbolID, vtbrSymbolID, tieSymbolID, dualSymbolID, dualSymbolID,

@@ -248,7 +248,16 @@ pub async fn load_custom_indicator_source(
     }
 }
 
-/// Loads historical bars from Postgres and merges any newer closed 1min bars from Redis `live:bars:{symbol}:1min`.
+/// Ошибка загрузки котировок: либо каталог (Postgres), либо Parquet-файлы.
+#[derive(Debug, thiserror::Error)]
+pub enum QuotesError {
+    #[error("db: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("parquet: {0}")]
+    Parquet(String),
+}
+
+/// Loads historical bars from the Parquet partitions and merges any newer closed 1min bars from Redis `live:bars:{symbol}:1min`.
 pub async fn load_merged_quotes(
     pool: &PgPool,
     redis_client: &redis::Client,
@@ -257,37 +266,24 @@ pub async fn load_merged_quotes(
     interval: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<Bar>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT datetime,
-                open::double precision   AS open,
-                high::double precision   AS high,
-                low::double precision    AS low,
-                close::double precision  AS close,
-                COALESCE(volume, 0)::double precision AS volume
-         FROM backtestthis.quotes
-         WHERE symbol_id = $1 AND \"interval\" = $2 AND datetime >= $3 AND datetime <= $4
-         ORDER BY datetime ASC",
+) -> Result<Vec<Bar>, QuotesError> {
+    let row = sqlx::query("SELECT exchange_code FROM backtestthis.symbols WHERE id = $1")
+        .bind(symbol_id)
+        .fetch_one(pool)
+        .await?;
+    let exchange: String = row.try_get("exchange_code")?;
+    let raw = crate::quotes_parquet::read_bars(
+        &exchange,
+        interval,
+        symbol,
+        from.timestamp_millis(),
+        to.timestamp_millis(),
     )
-    .bind(symbol_id)
-    .bind(interval)
-    .bind(from)
-    .bind(to)
-    .fetch_all(pool)
-    .await?;
+    .map_err(QuotesError::Parquet)?;
 
     let mut by_ts: BTreeMap<i64, Bar> = BTreeMap::new();
-    for r in rows {
-        let dt: DateTime<Utc> = r.try_get("datetime")?;
-        let open: Option<f64> = r.try_get("open")?;
-        let high: Option<f64> = r.try_get("high")?;
-        let low: Option<f64> = r.try_get("low")?;
-        let close: Option<f64> = r.try_get("close")?;
-        let volume: f64 = r.try_get("volume")?;
-        if let (Some(o), Some(h), Some(l), Some(c)) = (open, high, low, close) {
-            let ts = dt.timestamp_millis();
-            by_ts.insert(ts, Bar::new(ts, o, h, l, c, volume));
-        }
+    for (ts, open, high, low, close, volume) in raw {
+        by_ts.insert(ts, Bar::new(ts, open, high, low, close, volume));
     }
 
     if interval == "1min" {

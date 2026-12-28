@@ -118,6 +118,19 @@ CREATE TABLE IF NOT EXISTS backtestthis.quotes (
 -- disk use on a table of hundreds of millions of minute bars.
 DROP INDEX IF EXISTS backtestthis.quotes_symbol_interval_datetime_idx;
 
+-- Bounds of the Parquet partitions: the newest and oldest stored instant of a
+-- symbol and interval. The bars themselves live in Parquet files; this small
+-- table is the index the loader, the streamer and the API read instead of
+-- opening partition footers on every request. The catalog keeps symbol_id, so
+-- a partition directory is named <exchange>/<interval>/<symbol> in the files.
+CREATE TABLE IF NOT EXISTS backtestthis.quote_bounds (
+    symbol_id uuid NOT NULL REFERENCES backtestthis.symbols (id) ON DELETE CASCADE,
+    "interval" text NOT NULL CHECK ("interval" IN ('1min', '1D')),
+    oldest timestamptz NOT NULL,
+    newest timestamptz NOT NULL,
+    PRIMARY KEY (symbol_id, "interval")
+);
+
 CREATE TABLE IF NOT EXISTS backtestthis.instrument_templates (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid REFERENCES backtestthis.users (id) ON DELETE CASCADE,

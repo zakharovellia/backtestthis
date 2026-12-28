@@ -30,3 +30,6 @@ e2e/.auth/
 indicator-runtime/target/
 backtest-runtime/target/
 live-runtime/target/
+
+# Parquet partitions (local runs of compose default to /var/lib, this guards a manual ./quotes)
+/quotes/

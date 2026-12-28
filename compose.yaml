@@ -106,11 +106,15 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      QUOTES_DIR: /var/lib/backtestthis/quotes
       LIVE_TICK_SECONDS: ${LIVE_TICK_SECONDS:-1}
     volumes:
       # Общий каталог репозиториев code418 (хост /opt/code418/repos): бэкенд
       # читает оттуда смерженный код новых стратегий для импорта в runtime.
       - "${CODE418_REPOS_HOST_DIR:-./code418-repos}:/code418-repos:ro"
+      # Parquet-партиции котировок: пишет maintenance, читают backend и
+      # рантаймы. Каталог на хосте — ./quotes рядом с compose-файлом.
+      - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes:ro"
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
@@ -134,8 +138,11 @@ services:
       # Ключ vault: им расшифровывается токен служебного подключения Finam.
       # Bybit и Hyperliquid — публичные API, им ключ не нужен.
       PROVIDER_SECRETS_KEY: ${PROVIDER_SECRETS_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+      QUOTES_DIR: /var/lib/backtestthis/quotes
       MAINTENANCE_POLL_SECONDS: ${MAINTENANCE_POLL_SECONDS:-30}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes"
     restart: unless-stopped
 
   # Pure stateless gRPC сервис расчёта индикаторов (встроенные через kand +
@@ -169,8 +176,11 @@ services:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
+      QUOTES_DIR: /var/lib/backtestthis/quotes
       RUN_TIMEOUT_SECS: ${BACKTEST_RUN_TIMEOUT_SECS:-900}
       RUST_LOG: ${LOG_LEVEL:-info}
+    volumes:
+      - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes:ro"
     restart: unless-stopped
 
   # Событийный live-воркер: держит тёплые Luau VM и state стратегий в памяти,
@@ -191,6 +201,7 @@ services:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
+      QUOTES_DIR: /var/lib/backtestthis/quotes
       HEALTH_ADDR: 0.0.0.0:8093
       SHARD_THREADS: ${LIVE_SHARD_THREADS:-2}
       SHARD_ID: ${LIVE_SHARD_ID:-0}
@@ -199,6 +210,8 @@ services:
       RUST_LOG: ${LOG_LEVEL:-info}
     expose:
       - "8093"
+    volumes:
+      - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes:ro"
     restart: unless-stopped
 
   # Агент-координатор code418: генерирует Luau-стратегии по задаче из бэкенда.

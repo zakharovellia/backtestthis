@@ -53,6 +53,10 @@ func run() error {
 	}
 	defer pool.Close()
 
+	if len(os.Args) > 1 && os.Args[1] == "export-quotes" {
+		return exportQuotes(ctx, cfg, pool)
+	}
+
 	rdb, err := redisx.New(cfg.RedisURL)
 	if err != nil {
 		return err
@@ -65,14 +69,19 @@ func run() error {
 	}
 	cancelPing()
 
-	quoteStore := quoteload.NewPgStore(pool)
+	pgQuoteStore := quoteload.NewPgStore(pool)
 	if cfg.SecretsKey != "" {
 		secretsVault, err := vault.NewFromBase64(cfg.SecretsKey)
 		if err != nil {
 			return err
 		}
-		quoteStore = quoteStore.WithSecrets(secretsVault)
+		pgQuoteStore = pgQuoteStore.WithSecrets(secretsVault)
 	}
+	quoteStore, err := quoteload.NewParquetStore(pgQuoteStore, cfg.QuotesDir)
+	if err != nil {
+		return err
+	}
+	slog.Info("maintenance: quote partitions", "dir", cfg.QuotesDir)
 	registry := maintenance.NewRegistry(maintenance.NewQuoteHandlers(
 		maintenance.NamedLoader{
 			Code:   scheduler.QuoteFinam,
