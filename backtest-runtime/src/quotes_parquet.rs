@@ -178,7 +178,6 @@ mod tests {
         assert!(!safe_name("a/b").contains('/'));
     }
 
-
     #[test]
     fn month_range_matches_partition_names() {
         assert!(in_range("2026-01", (2026, 1), (2026, 2)));

@@ -1,9 +1,9 @@
 mod calendar;
 mod coordinator;
 mod db;
-mod quotes_parquet;
 mod engine;
 mod indicators;
+mod quotes_parquet;
 mod strategy;
 #[cfg(test)]
 mod tests;
