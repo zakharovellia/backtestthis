@@ -130,12 +130,6 @@ function runFromSummary(summary: BacktestRunSummary): BacktestRun {
   }
 }
 
-/// В пикере бэктеста не нужны мусор из синка: spot-индексы `@N` и числовые
-/// псевдотикеры. Классы инструментов отсекаются при загрузке каталога.
-function isBacktestTradeable(info: SymbolInfo): boolean {
-  return !info.symbol.startsWith('@') && !/^[0-9]+$/.test(info.symbol)
-}
-
 function schemaView(schema: ParamSchemaItem[]): StrategyParamSchemaView[] {
   return schema.map((item) => ({
     name: item.name,
@@ -233,7 +227,7 @@ export function BacktestMode({
   const { t } = useI18n()
   const { user } = useAuth()
   const login = user?.login ?? null
-  const { settings, update: updateSetting } = useSettings()
+  const { settings } = useSettings()
   const { accounts } = useAccounts()
   const today = isoDateInTimeZone(new Date())
   const initialRange = periodRange('6m', today)
@@ -253,11 +247,7 @@ export function BacktestMode({
   const [form, setForm] = useState<LaunchForm>(() => ({
     strategyId: '',
     versionHash: '',
-    instrumentMode: 'single',
-    templateId: '',
-    symbol: readStoredString('bt.symbol'),
-    exchange: readStoredString('bt.exchange'),
-    timeframe: '',
+    templateId: readStoredString('bt.templateId'),
     dateFrom: initialRange.from,
     dateTo: initialRange.to,
     capital: '1000000',
@@ -404,12 +394,6 @@ export function BacktestMode({
     )
   }, [selectedRisk])
 
-  const visibleSymbols = useMemo(() => {
-    const tradeable = symbols.filter(isBacktestTradeable)
-    if (settings.showInactiveSymbols) return tradeable
-    return tradeable.filter((info) => info.is_active || info.symbol === form.symbol)
-  }, [symbols, settings.showInactiveSymbols, form.symbol])
-
   const strategySchema = useMemo(
     () => schemaView(version?.strategySchema ?? []),
     [version],
@@ -489,29 +473,19 @@ export function BacktestMode({
   }, [hasGeneratingStrategy])
 
   useEffect(() => {
-    const tradeable = symbols.filter(isBacktestTradeable)
-    // Символ из localStorage мог исчезнуть из каталога: такой сбрасываем на дефолт.
-    if (form.symbol && tradeable.some((info) => info.symbol === form.symbol)) return
-    const first = tradeable.find((info) => info.is_active) ?? tradeable[0]
-    if (!first) return
-    setForm((current) =>
-      current.symbol && tradeable.some((info) => info.symbol === current.symbol)
-        ? current
-        : { ...current, symbol: first.symbol, exchange: first.exchange },
-    )
-  }, [symbols, form.symbol])
-
-  useEffect(() => {
     let cancelled = false
     fetchInstrumentTemplates()
       .then((list) => {
         if (cancelled) return
         setTemplates(list)
         setForm((current) => {
-          if (!current.templateId) return current
-          return list.some((item) => item.id === current.templateId)
-            ? current
-            : { ...current, templateId: '' }
+          if (current.templateId && list.some((item) => item.id === current.templateId)) {
+            return current
+          }
+          const preferred = list.find((item) => item.instruments.length > 0) ?? list[0]
+          const nextId = preferred ? preferred.id : ''
+          if (nextId === current.templateId) return current
+          return { ...current, templateId: nextId }
         })
       })
       .catch(() => {
@@ -797,10 +771,8 @@ export function BacktestMode({
   const updateForm = (patch: Partial<LaunchForm>) => {
     setLaunchError(null)
     setForm((current) => ({ ...current, ...patch }))
-    if (patch.symbol !== undefined) {
-      // Явный выбор пользователя: переживает перезагрузку и смену вкладок.
-      writeStoredString('bt.symbol', patch.symbol)
-      writeStoredString('bt.exchange', patch.exchange ?? form.exchange)
+    if (patch.templateId !== undefined) {
+      writeStoredString('bt.templateId', patch.templateId)
     }
   }
 
@@ -848,9 +820,9 @@ export function BacktestMode({
   const selectedTemplate = templates.find((item) => item.id === form.templateId) ?? null
 
   const launchInstruments = runInstruments({
-    mode: form.instrumentMode,
-    symbol: form.symbol,
-    exchange: form.exchange,
+    mode: 'template',
+    symbol: '',
+    exchange: '',
     template: selectedTemplate,
   })
 
@@ -956,7 +928,6 @@ export function BacktestMode({
     const payload: StartBacktestPayload = {
       versionHash: form.versionHash,
       instruments: instrumentPayload(launchInstruments),
-      timeframe: form.timeframe || undefined,
       dateFrom: form.dateFrom,
       dateTo: form.dateTo,
       initialCapital: Number(form.capital) || 0,
@@ -1349,13 +1320,11 @@ export function BacktestMode({
   const canRun = Boolean(form.versionHash && launchInstruments.length) && !running
   const runBlockReason = !form.versionHash
     ? t('bt.launch.blockNoVersion')
-    : form.instrumentMode === 'template'
-      ? !selectedTemplate
-        ? t('bt.launch.blockNoTemplate')
-        : !launchInstruments.length
-          ? t('bt.launch.blockTemplateEmpty')
-          : null
-      : t('bt.launch.blockNoSymbol')
+    : !selectedTemplate
+      ? t('bt.launch.blockNoTemplate')
+      : !launchInstruments.length
+        ? t('bt.launch.blockTemplateEmpty')
+        : null
 
   return (
     <div className={`backtest-mode${railOpen ? '' : ' rail-closed'}`}>
@@ -1365,11 +1334,8 @@ export function BacktestMode({
         versions={versions}
         versionLoading={versionLoading}
         onSelectVersion={selectVersion}
-        symbols={visibleSymbols}
         templates={templates}
         onOpenTemplates={onOpenTemplates}
-        showInactive={settings.showInactiveSymbols}
-        onToggleInactive={() => updateSetting('showInactiveSymbols', !settings.showInactiveSymbols)}
         form={form}
         onFormChange={updateForm}
         onPreset={applyPreset}

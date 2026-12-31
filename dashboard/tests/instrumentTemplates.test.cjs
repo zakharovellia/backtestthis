@@ -167,11 +167,13 @@ test('StartBacktest sends an instruments list', () => {
   assert.doesNotMatch(api, /symbol: payload\.symbol/)
 })
 
-test('the launch rail offers a template mode wired to the templates menu', () => {
+test('the launch rail always uses instrument templates and hides timeframe selection', () => {
   const panel = readSource('../src/modes/backtest/LaunchPanel.tsx')
-  assert.match(panel, /bt\.launch\.modeTemplate/)
+  assert.match(panel, /bt\.launch\.template/)
   assert.match(panel, /onOpenTemplates/)
   assert.match(panel, /selectedTemplate\.instruments/)
+  assert.doesNotMatch(panel, /bt\.launch\.modeSingle/)
+  assert.doesNotMatch(panel, /bt\.launch\.timeframe/)
   const mode = readSource('../src/modes/backtest/BacktestMode.tsx')
   assert.match(mode, /runInstruments\(/)
   assert.match(mode, /instrumentPayload\(launchInstruments\)/)

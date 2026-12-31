@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Strategy, StrategyIndicator, StrategyVersionSummary } from '@/api/strategies'
-import type { SymbolInfo } from '@/api/symbolCatalog'
 import { ChevronDownIcon, FlaskIcon, SearchIcon, SidebarIcon } from '@/components/Icons'
-import { SymbolPicker } from '@/components/SymbolPicker'
-import type { InstrumentMode, InstrumentTemplate } from '@/components/templates/templateModel'
+import type { InstrumentTemplate } from '@/components/templates/templateModel'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
 import { formatVersionHash, humanizeParamName } from './backtestFormat'
@@ -13,25 +11,10 @@ import {
   type PeriodPreset,
 } from './backtestResult'
 
-export const BACKTEST_TIMEFRAMES = [
-  '',
-  '1min',
-  '5min',
-  '15min',
-  '30min',
-  '1h',
-  '4h',
-  '1D',
-] as const
-
 export interface LaunchForm {
   strategyId: string
   versionHash: string
-  instrumentMode: InstrumentMode
   templateId: string
-  symbol: string
-  exchange: string
-  timeframe: string
   dateFrom: string
   dateTo: string
   capital: string
@@ -50,11 +33,8 @@ interface LaunchPanelProps {
   versions: StrategyVersionSummary[]
   versionLoading: boolean
   onSelectVersion: (hash: string) => void
-  symbols: SymbolInfo[]
   templates: InstrumentTemplate[]
   onOpenTemplates?: () => void
-  showInactive: boolean
-  onToggleInactive: () => void
   form: LaunchForm
   onFormChange: (patch: Partial<LaunchForm>) => void
   onPreset: (preset: PeriodPreset) => void
@@ -176,11 +156,8 @@ export function LaunchPanel({
   versions,
   versionLoading,
   onSelectVersion,
-  symbols,
   templates,
   onOpenTemplates,
-  showInactive,
-  onToggleInactive,
   form,
   onFormChange,
   onPreset,
@@ -205,38 +182,26 @@ export function LaunchPanel({
   const { t } = useI18n()
   const [pickerOpen, setPickerOpen] = useState(false)
   const [query, setQuery] = useState('')
-  const [instrOpen, setInstrOpen] = useState(false)
   const strategyPickerRef = useRef<HTMLDivElement | null>(null)
-  const symbolPickerRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (running) {
       setPickerOpen(false)
-      setInstrOpen(false)
     }
   }, [running])
 
   useEffect(() => {
-    setPickerOpen(false)
-    setInstrOpen(false)
-  }, [form.instrumentMode])
-
-  useEffect(() => {
-    if (!pickerOpen && !instrOpen) return
+    if (!pickerOpen) return
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (!target) return
-      if (pickerOpen && strategyPickerRef.current && !strategyPickerRef.current.contains(target)) {
+      if (strategyPickerRef.current && !strategyPickerRef.current.contains(target)) {
         setPickerOpen(false)
-      }
-      if (instrOpen && symbolPickerRef.current && !symbolPickerRef.current.contains(target)) {
-        setInstrOpen(false)
       }
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setPickerOpen(false)
-        setInstrOpen(false)
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
@@ -245,7 +210,7 @@ export function LaunchPanel({
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [pickerOpen, instrOpen])
+  }, [pickerOpen])
 
   const options = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -259,7 +224,6 @@ export function LaunchPanel({
 
   const selectedStrategy = strategies.find((item) => item.id === form.strategyId) ?? null
   const selectedTemplate = templates.find((item) => item.id === form.templateId) ?? null
-  const templateMode = form.instrumentMode === 'template'
   const strategyPlaceholder = strategies.length
     ? t('bt.launch.strategyPick')
     : t('bt.launch.strategyEmpty')
@@ -311,7 +275,6 @@ export function LaunchPanel({
               aria-expanded={pickerOpen}
               disabled={running}
               onClick={() => {
-                setInstrOpen(false)
                 setPickerOpen((open) => !open)
               }}
             >
@@ -400,133 +363,51 @@ export function LaunchPanel({
 
         <section className="bt-rail-block">
         <div className="bt-field">
-          <div className="bt-rail-label">
-            <span className="bt-field-label">{t('bt.launch.instrument')}</span>
-            <label className="bt-inactive-toggle">
-              <input
-                type="checkbox"
-                checked={showInactive}
-                disabled={running}
-                onChange={onToggleInactive}
-              />
-              <span>{t('bt.launch.showInactive')}</span>
-            </label>
-          </div>
-          <div className="segmented bt-inst-mode" role="group" aria-label={t('bt.launch.instrument')}>
-            <button
-              type="button"
-              className={templateMode ? undefined : 'is-active'}
-              aria-pressed={!templateMode}
-              disabled={running}
-              onClick={() => onFormChange({ instrumentMode: 'single' })}
+          <span className="bt-field-label">{t('bt.launch.template')}</span>
+          <div className="bt-template">
+            <select
+              className="select"
+              value={form.templateId}
+              disabled={running || !templates.length}
+              aria-label={t('bt.launch.template')}
+              onChange={(event) => onFormChange({ templateId: event.target.value })}
             >
-              {t('bt.launch.modeSingle')}
-            </button>
-            <button
-              type="button"
-              className={templateMode ? 'is-active' : undefined}
-              aria-pressed={templateMode}
-              disabled={running}
-              onClick={() => onFormChange({ instrumentMode: 'template' })}
-            >
-              {t('bt.launch.modeTemplate')}
-            </button>
-          </div>
-
-          {templateMode ? (
-            <div className="bt-template">
-              <select
-                className="select"
-                value={form.templateId}
-                disabled={running || !templates.length}
-                aria-label={t('bt.launch.template')}
-                onChange={(event) => onFormChange({ templateId: event.target.value })}
-              >
-                <option value="">{t('bt.launch.templatePick')}</option>
-                {templates.map((template) => (
-                  <option key={template.id} value={template.id}>
-                    {template.name} · {t('tpl.count', { count: template.instruments.length })}
-                  </option>
-                ))}
-              </select>
-              {selectedTemplate ? (
-                selectedTemplate.instruments.length ? (
-                  <div className="bt-template-chips">
-                    {selectedTemplate.instruments.map((instrument) => (
-                      <span
-                        className="bt-chip"
-                        key={`${instrument.exchange}:${instrument.symbol}`}
-                        title={instrument.exchange}
-                      >
-                        {instrument.symbol}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="bt-note">{t('bt.launch.templateEmpty')}</p>
-                )
+              <option value="">{t('bt.launch.templatePick')}</option>
+              {templates.map((template) => (
+                <option key={template.id} value={template.id}>
+                  {template.name} · {t('tpl.count', { count: template.instruments.length })}
+                </option>
+              ))}
+            </select>
+            {selectedTemplate ? (
+              selectedTemplate.instruments.length ? (
+                <div className="bt-template-chips">
+                  {selectedTemplate.instruments.map((instrument) => (
+                    <span
+                      className="bt-chip"
+                      key={`${instrument.exchange}:${instrument.symbol}`}
+                      title={instrument.exchange}
+                    >
+                      {instrument.symbol}
+                    </span>
+                  ))}
+                </div>
               ) : (
-                <p className="bt-note">{t('bt.launch.templateHint')}</p>
-              )}
-              {onOpenTemplates ? (
-                <button type="button" className="bt-link" disabled={running} onClick={onOpenTemplates}>
-                  {t('bt.launch.templatesManage')}
-                </button>
-              ) : null}
-            </div>
-          ) : (
-            <div className="bt-pick-wrap" ref={symbolPickerRef}>
-              <button
-                type="button"
-                className="bt-pick"
-                aria-expanded={instrOpen}
-                disabled={running}
-                onClick={() => {
-                  setPickerOpen(false)
-                  setInstrOpen((open) => !open)
-                }}
-              >
-                <span className="bt-pick-ava is-symbol" aria-hidden="true">
-                  {form.symbol ? form.symbol.slice(0, 2).toUpperCase() : '·'}
-                </span>
-                <span className="bt-pick-text">
-                  <b>{form.symbol || t('bt.launch.blockNoSymbol')}</b>
-                  <small>{form.exchange || '—'}</small>
-                </span>
-                <ChevronDownIcon size={14} />
+                <p className="bt-note">{t('bt.launch.templateEmpty')}</p>
+              )
+            ) : (
+              <p className="bt-note">{t('bt.launch.templateHint')}</p>
+            )}
+            {onOpenTemplates ? (
+              <button type="button" className="bt-link" disabled={running} onClick={onOpenTemplates}>
+                {t('bt.launch.templatesManage')}
               </button>
-              {instrOpen ? (
-                <SymbolPicker
-                  className="bt-picker"
-                  items={symbols}
-                  current={form.symbol}
-                  onPick={(info) => {
-                    onFormChange({ exchange: info.exchange, symbol: info.symbol })
-                    setInstrOpen(false)
-                  }}
-                />
-              ) : null}
-            </div>
-          )}
+            ) : null}
+          </div>
         </div>
         </section>
 
         <section className="bt-rail-block">
-        <label className="bt-field">
-          <span className="bt-field-label">{t('bt.launch.timeframe' as TranslationKey)}</span>
-          <select
-            className="select"
-            value={form.timeframe}
-            disabled={running}
-            onChange={(event) => onFormChange({ timeframe: event.target.value })}
-          >
-            {BACKTEST_TIMEFRAMES.map((tf) => (
-              <option key={tf || 'auto'} value={tf}>
-                {tf || t('bt.launch.timeframeAuto' as TranslationKey)}
-              </option>
-            ))}
-          </select>
-        </label>
         <div className="bt-field">
           <span className="bt-field-label">{t('bt.period')}</span>
           <div className="segmented" role="group" aria-label={t('bt.period')}>

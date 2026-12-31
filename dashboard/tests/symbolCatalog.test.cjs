@@ -275,15 +275,16 @@ test('avatarText and avatarToken label an instrument chip from the ticker', () =
   assert.equal(catalog.avatarToken('SBER'), catalog.avatarToken('SBER'))
 })
 
-test('day and backtest render the same shared paginated instrument picker', () => {
+test('day and templates modal render the same shared paginated instrument picker', () => {
   const picker = readSource('../src/components/SymbolPicker.tsx')
   const day = readSource('../src/modes/day/DayToolbar.tsx')
+  const templatesModal = readSource('../src/components/templates/InstrumentTemplatesModal.tsx')
   const rail = readSource('../src/modes/backtest/LaunchPanel.tsx')
   assert.match(picker, /symbolPage\(filterSymbols\(sortSymbols\(items\), query\), page\)/)
   assert.match(picker, /t\('symbol\.range', \{ from: view\.from, to: view\.to, total: view\.total \}\)/)
   assert.doesNotMatch(picker, /<optgroup/)
   assert.match(day, /from '@\/components\/SymbolPicker'/)
-  assert.match(rail, /from '@\/components\/SymbolPicker'/)
+  assert.match(templatesModal, /from '@\/components\/SymbolPicker'/)
   assert.doesNotMatch(day, /InstrumentPicker/)
   assert.doesNotMatch(rail, /bt-picker-list is-symbols/)
   assert.doesNotMatch(readSource('../src/modes/day/day.css'), /\.inst-row/)

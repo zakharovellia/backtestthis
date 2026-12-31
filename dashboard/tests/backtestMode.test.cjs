@@ -375,6 +375,11 @@ test('after reload without ?run, saved runs stay visible in crumbs picker and in
     assert.ok(select, 'run picker select should be rendered')
     assert.equal(select.querySelectorAll('option').length, 3, 'placeholder + 2 run groups')
 
+    // Launch rail uses templates only (no Single/Template switch and no timeframe dropdown).
+    assert.equal(view.env.container.querySelector('.bt-inst-mode'), null)
+    assert.ok(view.env.container.querySelector('select[aria-label="Instrument template"]'))
+    assert.ok(!view.text().includes('Auto (from strategy)'))
+
     // Switch to the Runs tab in StrategyBank.
     const tabs = [...view.env.container.querySelectorAll('[role="tab"]')]
     const runsTab = tabs.find((btn) => btn.textContent.includes('Runs'))
