@@ -104,9 +104,85 @@ test('owners come from the visible scope only, system owner excluded', () => {
 })
 
 test('an empty API response yields empty states for both tabs', () => {
-  for (const tab of ['rating', 'mine']) {
+  for (const tab of ['rating', 'mine', 'runs']) {
     assert.deepEqual(bank.bankScope([], tab, 'aska'), [])
     assert.deepEqual(bank.bankOwners([], tab, 'aska'), [])
     assert.deepEqual(bank.filterBankStrategies([], bank.DEFAULT_BANK_FILTERS, tab, 'aska'), [])
   }
+})
+
+test('filterRunGroups matches strategy, symbol, exchange, period and status', () => {
+  const groups = [
+    {
+      key: 'batch:b1',
+      batchId: 'b1',
+      lead: {
+        runId: 'r1',
+        batchId: 'b1',
+        batchOrdinal: 0,
+        strategyId: 's1',
+        strategyName: 'Волны Кречетова',
+        versionHash: 'abcdef123456',
+        symbol: 'SBER',
+        exchange: 'MOEX',
+        dateFrom: '2026-01-01',
+        dateTo: '2026-12-01',
+        status: 'done',
+        netProfitPct: 12.5,
+        tradeCount: 4,
+        createdAt: '2026-12-28T10:00:00Z',
+        startedAt: null,
+        finishedAt: null,
+      },
+      runs: [
+        { symbol: 'SBER', exchange: 'MOEX' },
+        { symbol: 'GAZP', exchange: 'MOEX' },
+      ],
+      symbolCount: 2,
+      totalTrades: 7,
+      doneCount: 2,
+      pendingCount: 0,
+      failedCount: 0,
+      avgReturnPct: 10.2,
+      status: 'done',
+    },
+    {
+      key: 'run:r2',
+      batchId: null,
+      lead: {
+        runId: 'r2',
+        batchId: null,
+        batchOrdinal: 0,
+        strategyId: 's2',
+        strategyName: 'Donchian Breakout',
+        versionHash: '999999888888',
+        symbol: 'BTCUSDT',
+        exchange: 'BYBIT',
+        dateFrom: '2026-10-01',
+        dateTo: '2026-10-31',
+        status: 'error',
+        netProfitPct: null,
+        tradeCount: 0,
+        createdAt: '2026-12-29T10:00:00Z',
+        startedAt: null,
+        finishedAt: null,
+      },
+      runs: [{ symbol: 'BTCUSDT', exchange: 'BYBIT' }],
+      symbolCount: 1,
+      totalTrades: 0,
+      doneCount: 0,
+      pendingCount: 0,
+      failedCount: 1,
+      avgReturnPct: null,
+      status: 'error',
+    },
+  ]
+
+  assert.equal(bank.filterRunGroups(groups, '').length, 2)
+  assert.deepEqual(bank.filterRunGroups(groups, 'gazp').map((g) => g.key), ['batch:b1'])
+  assert.deepEqual(bank.filterRunGroups(groups, 'кречетов').map((g) => g.key), ['batch:b1'])
+  assert.deepEqual(bank.filterRunGroups(groups, 'bybit').map((g) => g.key), ['run:r2'])
+  assert.deepEqual(bank.filterRunGroups(groups, 'error').map((g) => g.key), ['run:r2'])
+  assert.deepEqual(bank.filterRunGroups(groups, '2026-10-31').map((g) => g.key), ['run:r2'])
+  assert.deepEqual(bank.filterRunGroups(groups, 'nonexistent'), [])
 })

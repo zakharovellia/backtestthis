@@ -121,6 +121,7 @@ test('batchSummary aggregates returns, closing signals, win rate and profit fact
   assert.equal(summary.instrumentCount, 2)
   assert.equal(summary.doneCount, 2)
   assert.equal(summary.totalPnl, 3000)
+  assert.equal(summary.totalReturnPct, 3)
   assert.equal(summary.avgReturnPct, 1.5)
   assert.equal(summary.totalSignals, 5)
   assert.equal(summary.closedCount, 4)
@@ -144,6 +145,7 @@ test('batchSummary stays consistent for a single instrument', () => {
   ]
   const summary = batch.batchSummary(entries)
   assert.equal(summary.instrumentCount, 1)
+  assert.equal(summary.totalReturnPct, 10)
   assert.equal(summary.avgReturnPct, 10)
   assert.equal(summary.totalPnl, 1000)
   assert.equal(summary.winRate, 100)

@@ -34,6 +34,7 @@ export interface BatchSummary {
   failedCount: number
   pendingCount: number
   totalPnl: number | null
+  totalReturnPct: number | null
   avgReturnPct: number | null
   totalSignals: number | null
   closedCount: number
@@ -73,6 +74,12 @@ export interface RunGroup {
   runs: BacktestRunSummary[]
   symbolCount: number
   totalTrades: number
+  doneCount: number
+  pendingCount: number
+  failedCount: number
+  totalReturnPct: number | null
+  avgReturnPct: number | null
+  status: BacktestRunSummary['status']
 }
 
 export type BatchSortKey = 'time' | 'symbol' | 'qty' | 'price' | 'realizedPnl' | 'realizedPnlPct'
@@ -214,6 +221,7 @@ export function batchSummary(entries: BatchRunEntry[], equity: EquityPoint[] = [
       (entry) => entry.run.status === 'pending' || entry.run.status === 'running',
     ).length,
     totalPnl,
+    totalReturnPct: returnCount ? returnSum : null,
     avgReturnPct: returnCount ? returnSum / returnCount : null,
     totalSignals: loaded.length ? signals.length : null,
     closedCount,
@@ -483,13 +491,44 @@ export function filteredBatchSummary(
     }
   }
 
-  // Если фильтр только по инструменту/датам и есть перебазированная кривая эквити,
-  // берём доходность прямо по кривой (точнее отражает сложный процент).
+  // Если фильтр только по инструменту/датам, считаем доходность каждого
+  // подходящего инструмента по его обрезанной кривой капитала (сложный процент),
+  // чтобы суммарная доходность была честной суммой процентов по инструментам.
+  let totalReturnPct: number | null = returnCount ? returnSum : null
   let avgReturnPct: number | null = returnCount ? returnSum / returnCount : null
-  if (!hasTradeLevelFilter(filter) && equity.length >= 2) {
-    const first = equity[0].equity
-    const last = equity[equity.length - 1].equity
-    if (first > 0) avgReturnPct = ((last - first) / first) * 100
+  if (!hasTradeLevelFilter(filter)) {
+    const fromMs = parseFilterBound(filter.dateFrom, false)
+    const toMs = parseFilterBound(filter.dateTo, true)
+    let curveReturnSum = 0
+    let curveReturnCount = 0
+    for (const entry of entries) {
+      if (filter.symbol !== 'all' && entry.run.symbol !== filter.symbol) continue
+      if (!entry.result) continue
+      const sliced = entry.result.equity.filter((point) => {
+        const ms = Date.parse(point.datetime)
+        if (Number.isNaN(ms)) return true
+        if (fromMs !== null && ms < fromMs) return false
+        if (toMs !== null && ms > toMs) return false
+        return true
+      })
+      if (sliced.length >= 2 && sliced[0].equity > 0) {
+        const first = sliced[0].equity
+        const last = sliced[sliced.length - 1].equity
+        curveReturnSum += ((last - first) / first) * 100
+        curveReturnCount += 1
+      }
+    }
+    if (curveReturnCount > 0) {
+      totalReturnPct = curveReturnSum
+      avgReturnPct = curveReturnSum / curveReturnCount
+    } else if (equity.length >= 2) {
+      const first = equity[0].equity
+      const last = equity[equity.length - 1].equity
+      if (first > 0) {
+        avgReturnPct = ((last - first) / first) * 100
+        totalReturnPct = avgReturnPct
+      }
+    }
   }
 
   let maxDrawdownPct: number | null = null
@@ -507,6 +546,7 @@ export function filteredBatchSummary(
     ...base,
     instrumentCount,
     totalPnl: closedCount > 0 ? totalPnl : visibleSignals.length > 0 ? 0 : null,
+    totalReturnPct,
     avgReturnPct,
     totalSignals: visibleSignals.length,
     closedCount,
@@ -522,7 +562,51 @@ export function filteredBatchSummary(
   }
 }
 
-/** Группирует список прогонов по batchId (для компактного селекта в шапке). */
+function groupStatusOf(runs: BacktestRunSummary[]): {
+  doneCount: number
+  pendingCount: number
+  failedCount: number
+  totalReturnPct: number | null
+  avgReturnPct: number | null
+  status: BacktestRunSummary['status']
+} {
+  let doneCount = 0
+  let pendingCount = 0
+  let runningCount = 0
+  let failedCount = 0
+  let returnSum = 0
+  let returnCount = 0
+  for (const run of runs) {
+    if (run.status === 'done') {
+      doneCount += 1
+      if (run.netProfitPct !== null && Number.isFinite(run.netProfitPct)) {
+        returnSum += run.netProfitPct
+        returnCount += 1
+      }
+    } else if (run.status === 'running') {
+      pendingCount += 1
+      runningCount += 1
+    } else if (run.status === 'pending') {
+      pendingCount += 1
+    } else {
+      failedCount += 1
+    }
+  }
+  let status: BacktestRunSummary['status'] = runs[0]?.status ?? 'pending'
+  if (runningCount > 0) status = 'running'
+  else if (pendingCount > 0) status = 'pending'
+  else if (doneCount > 0) status = 'done'
+  return {
+    doneCount,
+    pendingCount,
+    failedCount,
+    totalReturnPct: returnCount > 0 ? returnSum : null,
+    avgReturnPct: returnCount > 0 ? returnSum / returnCount : null,
+    status,
+  }
+}
+
+/** Группирует список прогонов по batchId (для компактного селекта и вкладки прогонов). */
 export function groupRunBatches(runs: BacktestRunSummary[]): RunGroup[] {
   const groups: RunGroup[] = []
   const byBatch = new Map<string, RunGroup>()
@@ -542,6 +626,12 @@ export function groupRunBatches(runs: BacktestRunSummary[]): RunGroup[] {
         runs: [run],
         symbolCount: 1,
         totalTrades: run.tradeCount ?? 0,
+        doneCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+        totalReturnPct: null,
+        avgReturnPct: null,
+        status: run.status,
       }
       byBatch.set(run.batchId, group)
       groups.push(group)
@@ -553,8 +643,17 @@ export function groupRunBatches(runs: BacktestRunSummary[]): RunGroup[] {
         runs: [run],
         symbolCount: 1,
         totalTrades: run.tradeCount ?? 0,
+        doneCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+        totalReturnPct: null,
+        avgReturnPct: null,
+        status: run.status,
       })
     }
+  }
+  for (const group of groups) {
+    Object.assign(group, groupStatusOf(group.runs))
   }
   return groups
 }

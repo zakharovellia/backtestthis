@@ -1488,6 +1488,50 @@ body .bt-modal .bt-note {
 .bt-bank-table th:nth-child(4) { width: 142px; }
 .bt-bank-table th:nth-child(5) { width: 196px; }
 
+.bt-bank-table.bt-runs-table th:nth-child(2) { width: 148px; }
+.bt-bank-table.bt-runs-table th:nth-child(3) { width: 176px; }
+.bt-bank-table.bt-runs-table th:nth-child(4) { width: 116px; }
+.bt-bank-table.bt-runs-table th:nth-child(5) { width: 152px; }
+.bt-bank-table.bt-runs-table th:nth-child(6) { width: 132px; }
+
+.bt-bank-table th.r {
+  text-align: right;
+}
+
+.bt-run-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bt-run-cell.is-right {
+  align-items: flex-end;
+}
+
+.bt-run-cell b {
+  color: var(--label);
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bt-run-cell small {
+  color: var(--label-3);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bt-run-cell b.bt-run-ret.is-pos {
+  color: var(--green);
+}
+
+.bt-run-cell b.bt-run-ret.is-neg {
+  color: var(--red);
+}
+
 .bt-th {
   padding: var(--row-pad-y, 9px) 14px;
   border-top: 1px solid var(--bt-border);
@@ -2672,7 +2716,7 @@ body .bt-modal-head .btn.icon-btn {
 /* ---------- batch results ---------- */
 
 .bt-batch .bt-kpis {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .backtest-mode .bt-batch .bt-kpi.glass {
@@ -2771,6 +2815,12 @@ body .bt-modal-head .btn.icon-btn {
   .bt-bank-table th:nth-child(3) { width: 96px; }
   .bt-bank-table th:nth-child(4) { width: 132px; }
   .bt-bank-table th:nth-child(5) { width: 176px; }
+
+  .bt-bank-table.bt-runs-table th:nth-child(2) { width: 132px; }
+  .bt-bank-table.bt-runs-table th:nth-child(3) { width: 164px; }
+  .bt-bank-table.bt-runs-table th:nth-child(4) { width: 108px; }
+  .bt-bank-table.bt-runs-table th:nth-child(5) { width: 136px; }
+  .bt-bank-table.bt-runs-table th:nth-child(6) { width: 120px; }
 
   .bt-th,
   .bt-bank-table td {
@@ -2977,6 +3027,21 @@ body .bt-modal-head .btn.icon-btn {
   .bt-bank-table td:nth-child(4) { grid-area: state; align-self: center; }
   .bt-bank-table td:nth-child(5) { grid-area: actions; align-self: center; }
   .bt-bank-table td.r { text-align: left; }
+
+  .bt-bank-table.bt-runs-table tbody tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "strategy actions"
+      "instruments result"
+      "period state";
+  }
+
+  .bt-bank-table.bt-runs-table td:nth-child(1) { grid-area: strategy; min-width: 0; }
+  .bt-bank-table.bt-runs-table td:nth-child(2) { grid-area: instruments; min-width: 0; }
+  .bt-bank-table.bt-runs-table td:nth-child(3) { grid-area: period; min-width: 0; }
+  .bt-bank-table.bt-runs-table td:nth-child(4) { grid-area: state; justify-self: end; }
+  .bt-bank-table.bt-runs-table td:nth-child(5) { grid-area: result; justify-self: end; }
+  .bt-bank-table.bt-runs-table td:nth-child(6) { grid-area: actions; justify-self: end; }
 
   .bt-bank-table tbody td.bt-empty-row {
     grid-area: 1 / 1 / -1 / -1;

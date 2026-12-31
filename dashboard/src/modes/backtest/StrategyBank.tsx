@@ -1,13 +1,17 @@
 import { useMemo, type CSSProperties } from 'react'
+import type { BacktestRunSummary } from '@/api/backtest'
 import type { Strategy } from '@/api/strategies'
 import { ChartIcon, RefreshIcon, SearchIcon, TrashIcon } from '@/components/Icons'
 import { useI18n } from '@/i18n/I18nContext'
 import type { TranslationKey } from '@/i18n/translations'
-import { formatVersionHash } from './backtestFormat'
+import { formatPercent, formatUtcTime, formatVersionHash } from './backtestFormat'
+import { runInProgress } from './backtestResult'
+import type { RunGroup } from './batchResult'
 import {
   bankOwners,
   bankScope,
   filterBankStrategies,
+  filterRunGroups,
   type BankFilters,
   type BankTab,
 } from './bankModel'
@@ -27,6 +31,13 @@ interface StrategyBankProps {
   onDelete: (strategy: Strategy) => void
   onTogglePublic: (strategy: Strategy) => void
   onRetry: () => void
+  runGroups?: RunGroup[]
+  runsLoading?: boolean
+  runsError?: string | null
+  deletingRunIds?: Set<string>
+  onOpenRun?: (run: BacktestRunSummary) => void
+  onDeleteGroup?: (group: RunGroup) => void
+  onRetryRuns?: () => void
 }
 
 function avatarStyle(name: string): CSSProperties {
@@ -105,6 +116,26 @@ function StateBadges({ strategy }: { strategy: Strategy }) {
   )
 }
 
+function runStatusBadgeClass(status: BacktestRunSummary['status']): string {
+  switch (status) {
+    case 'done':
+      return 'long'
+    case 'running':
+    case 'pending':
+      return 'blue'
+    case 'error':
+      return 'short'
+    default:
+      return 'gray'
+  }
+}
+
+function groupSymbolsPreview(group: RunGroup): string {
+  const unique = [...new Set(group.runs.map((run) => run.symbol).filter(Boolean))]
+  if (unique.length <= 3) return unique.join(', ')
+  return `${unique.slice(0, 3).join(', ')}…`
+}
+
 export function StrategyBank({
   strategies,
   loading,
@@ -120,8 +151,15 @@ export function StrategyBank({
   onDelete,
   onTogglePublic,
   onRetry,
+  runGroups = [],
+  runsLoading = false,
+  runsError = null,
+  deletingRunIds,
+  onOpenRun,
+  onDeleteGroup,
+  onRetryRuns,
 }: StrategyBankProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
 
   const owners = useMemo(() => bankOwners(strategies, tab, login), [strategies, tab, login])
   const effectiveOwner =
@@ -134,11 +172,16 @@ export function StrategyBank({
     () => filterBankStrategies(strategies, effectiveFilters, tab, login),
     [strategies, effectiveFilters, tab, login],
   )
+  const filteredRuns = useMemo(
+    () => filterRunGroups(runGroups, filters.q),
+    [runGroups, filters.q],
+  )
   const publishedCount = useMemo(
     () => bankScope(strategies, 'rating', login).length,
     [strategies, login],
   )
   const mineCount = useMemo(() => bankScope(strategies, 'mine', login).length, [strategies, login])
+  const isRunsTab = tab === 'runs'
 
   const handleTabChange = (nextTab: BankTab) => {
     if (nextTab === tab) return
@@ -197,6 +240,16 @@ export function StrategyBank({
           >
             {t('bt.bank.tab.mine' as TranslationKey, { count: mineCount })}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isRunsTab}
+            className={`bt-tab${isRunsTab ? ' is-active' : ''}`}
+            onClick={() => handleTabChange('runs')}
+          >
+            {t('bt.bank.tab.runs' as TranslationKey)}
+            <span className="bt-tab-count">{runGroups.length}</span>
+          </button>
         </div>
 
         <div className="bt-f-row">
@@ -207,38 +260,206 @@ export function StrategyBank({
             <input
               className="input"
               value={filters.q}
-              placeholder={t('bt.bank.search' as TranslationKey)}
-              aria-label={t('bt.bank.search' as TranslationKey)}
+              placeholder={t((isRunsTab ? 'bt.bank.runsSearch' : 'bt.bank.search') as TranslationKey)}
+              aria-label={t((isRunsTab ? 'bt.bank.runsSearch' : 'bt.bank.search') as TranslationKey)}
               onChange={(event) => onFiltersChange({ q: event.target.value })}
             />
           </div>
-          <div className="bt-f-item">
-            <span className="bt-f-label">{t('bt.bank.author' as TranslationKey)}</span>
-            <select
-              className="select bt-select"
-              value={effectiveOwner}
-              aria-label={t('bt.bank.author' as TranslationKey)}
-              onChange={(event) => onFiltersChange({ owner: event.target.value })}
-            >
-              <option value="all">{t('bt.bank.author.all' as TranslationKey)}</option>
-              {owners.map((owner) => (
-                <option key={owner} value={owner}>
-                  @{owner}
-                </option>
-              ))}
-            </select>
-          </div>
+          {!isRunsTab ? (
+            <div className="bt-f-item">
+              <span className="bt-f-label">{t('bt.bank.author' as TranslationKey)}</span>
+              <select
+                className="select bt-select"
+                value={effectiveOwner}
+                aria-label={t('bt.bank.author' as TranslationKey)}
+                onChange={(event) => onFiltersChange({ owner: event.target.value })}
+              >
+                <option value="all">{t('bt.bank.author.all' as TranslationKey)}</option>
+                {owners.map((owner) => (
+                  <option key={owner} value={owner}>
+                    @{owner}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
         </div>
       </section>
 
       <section className="glass bt-bank-table-card">
         <div className="bt-list-head">
-          <span className="bt-list-title">{t('bt.bank.ratingTitle' as TranslationKey)}</span>
+          <span className="bt-list-title">
+            {t((isRunsTab ? 'bt.bank.runsTitle' : 'bt.bank.ratingTitle') as TranslationKey)}
+          </span>
           <span className="bt-list-sub">
-            {t('bt.bank.rowCount' as TranslationKey, { count: rows.length })}
+            {t('bt.bank.rowCount' as TranslationKey, {
+              count: isRunsTab ? filteredRuns.length : rows.length,
+            })}
           </span>
         </div>
         <div className="bt-bank-table-wrap">
+          {isRunsTab ? (
+            <table className="bt-bank-table bt-runs-table">
+              <thead>
+                <tr>
+                  <th className="bt-th">{t('bt.bank.col.strategy' as TranslationKey)}</th>
+                  <th className="bt-th">{t('bt.bank.col.instruments' as TranslationKey)}</th>
+                  <th className="bt-th">{t('bt.bank.col.period' as TranslationKey)}</th>
+                  <th className="bt-th">{t('bt.bank.col.state' as TranslationKey)}</th>
+                  <th className="bt-th r">{t('bt.bank.col.result' as TranslationKey)}</th>
+                  <th className="bt-th" />
+                </tr>
+              </thead>
+              <tbody>
+                {runsError ? (
+                  <tr>
+                    <td colSpan={6} className="bt-empty-row">
+                      <span>{t('bt.bank.runsError' as TranslationKey)}</span>
+                      {onRetryRuns ? (
+                        <button type="button" className="btn sm" onClick={onRetryRuns}>
+                          {t('bt.bank.retry' as TranslationKey)}
+                        </button>
+                      ) : null}
+                    </td>
+                  </tr>
+                ) : runsLoading ? (
+                  <tr>
+                    <td colSpan={6} className="bt-empty-row">
+                      <span className="bt-loading-inline">
+                        <span className="bt-spinner" aria-hidden="true" />
+                        <span>{t('bt.bank.runsLoading' as TranslationKey)}</span>
+                      </span>
+                    </td>
+                  </tr>
+                ) : filteredRuns.length ? (
+                  filteredRuns.map((group) => {
+                    const { lead } = group
+                    const title = lead.strategyName || formatVersionHash(lead.versionHash, 8)
+                    const active = group.runs.some((run) => runInProgress(run.status))
+                    const deleting = group.runs.some((run) => deletingRunIds?.has(run.runId))
+                    const statusLabel = t(`bt.status.${group.status}` as TranslationKey)
+                    const showProgressRatio =
+                      group.symbolCount > 1 && group.doneCount < group.symbolCount
+                    const primaryRet =
+                      group.symbolCount > 1 ? group.totalReturnPct : group.avgReturnPct
+                    const retClass =
+                      primaryRet === null
+                        ? ''
+                        : primaryRet > 0
+                          ? ' is-pos'
+                          : primaryRet < 0
+                            ? ' is-neg'
+                            : ''
+                    return (
+                      <tr key={group.key} className="is-clickable">
+                        <td>
+                          <div className="bt-st-cell">
+                            <span
+                              className="bt-bank-ava"
+                              style={avatarStyle(title)}
+                              aria-hidden="true"
+                            >
+                              {avatarLetter(title)}
+                            </span>
+                            <div className="bt-st-text">
+                              <button
+                                type="button"
+                                className="bt-name"
+                                onClick={() => onOpenRun?.(lead)}
+                              >
+                                {title}
+                              </button>
+                              <small>
+                                {formatVersionHash(lead.versionHash, 8)}
+                                {lead.timeframe ? ` · ${lead.timeframe}` : ''}
+                              </small>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="bt-run-cell">
+                            <b>
+                              {group.symbolCount > 1
+                                ? t('bt.batch.runsCount' as TranslationKey, {
+                                    count: group.symbolCount,
+                                  })
+                                : lead.symbol}
+                            </b>
+                            <small>
+                              {group.symbolCount > 1
+                                ? groupSymbolsPreview(group)
+                                : lead.exchange || '—'}
+                            </small>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="bt-run-cell">
+                            <b>
+                              {lead.dateFrom} — {lead.dateTo}
+                            </b>
+                            <small>{formatUtcTime(lead.createdAt, locale)}</small>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`badge ${runStatusBadgeClass(group.status)}`}>
+                            {statusLabel}
+                            {showProgressRatio
+                              ? ` ${group.doneCount}/${group.symbolCount}`
+                              : ''}
+                          </span>
+                        </td>
+                        <td className="r">
+                          <div className="bt-run-cell is-right">
+                            <b className={`bt-run-ret${retClass}`}>
+                              {group.symbolCount > 1 && primaryRet !== null ? 'Σ ' : ''}
+                              {formatPercent(primaryRet, locale)}
+                            </b>
+                            <small>
+                              {group.symbolCount > 1 && group.avgReturnPct !== null
+                                ? `${t('bt.bank.avgShort' as TranslationKey)} ${formatPercent(group.avgReturnPct, locale)} · `
+                                : ''}
+                              {t('bt.bank.tradesCount' as TranslationKey, {
+                                count: group.totalTrades,
+                              })}
+                            </small>
+                          </div>
+                        </td>
+                        <td className="r">
+                          <div className="bt-bank-actions">
+                            <button
+                              type="button"
+                              className="btn sm tinted"
+                              onClick={() => onOpenRun?.(lead)}
+                            >
+                              {t('bt.bank.openRun' as TranslationKey)}
+                            </button>
+                            {onDeleteGroup ? (
+                              <button
+                                type="button"
+                                className="btn plain icon bt-mine-del"
+                                disabled={active || deleting}
+                                onClick={() => onDeleteGroup(group)}
+                                title={t('bt.deleteRun' as TranslationKey)}
+                                aria-label={t('bt.deleteRun' as TranslationKey)}
+                              >
+                                <TrashIcon size={14} />
+                              </button>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })
+                ) : (
+                  <tr>
+                    <td colSpan={6} className="bt-empty-row">
+                      {t('bt.bank.emptyRuns' as TranslationKey)}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          ) : (
           <table className="bt-bank-table">
             <thead>
               <tr>
@@ -377,10 +598,12 @@ export function StrategyBank({
               )}
             </tbody>
           </table>
+          )}
         </div>
       </section>
       <div className="bt-bank-foot">
-        <RefreshIcon size={12} /> {t('bt.bank.footNote' as TranslationKey)}
+        <RefreshIcon size={12} />{' '}
+        {t((isRunsTab ? 'bt.bank.runsFootNote' : 'bt.bank.footNote') as TranslationKey)}
       </div>
     </div>
   )

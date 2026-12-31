@@ -1,6 +1,7 @@
 import type { Strategy } from '@/api/strategies'
+import type { RunGroup } from './batchResult'
 
-export type BankTab = 'rating' | 'mine'
+export type BankTab = 'rating' | 'mine' | 'runs'
 
 export interface BankFilters {
   q: string
@@ -17,6 +18,7 @@ export function bankScope(
   tab: BankTab,
   login: string | null,
 ): Strategy[] {
+  if (tab === 'runs') return []
   if (tab === 'mine') {
     return login ? strategies.filter((strategy) => strategy.owner === login) : []
   }
@@ -57,4 +59,22 @@ export function filterBankStrategies(
       )
     })
     .sort((left, right) => left.name.localeCompare(right.name))
+}
+
+export function filterRunGroups(groups: RunGroup[], query: string): RunGroup[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return groups
+  return groups.filter((group) => {
+    const { lead } = group
+    if (lead.strategyName.toLowerCase().includes(needle)) return true
+    if (lead.versionHash.toLowerCase().includes(needle)) return true
+    if (lead.dateFrom.toLowerCase().includes(needle)) return true
+    if (lead.dateTo.toLowerCase().includes(needle)) return true
+    if (group.status.toLowerCase().includes(needle)) return true
+    return group.runs.some(
+      (run) =>
+        run.symbol.toLowerCase().includes(needle) ||
+        (run.exchange ?? '').toLowerCase().includes(needle),
+    )
+  })
 }

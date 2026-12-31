@@ -55,7 +55,7 @@ function refused(error) {
 
 async function renderRun(options) {
   const env = mount()
-  env.window.history.replaceState(null, '', '/?run=r1')
+  env.window.history.replaceState(null, '', options.url ?? '/?run=r1')
   // jsdom has no ResizeObserver; the log panel and the charts observe their box.
   const previousObserver = globalThis.ResizeObserver
   globalThis.ResizeObserver = class {
@@ -65,6 +65,7 @@ async function renderRun(options) {
   }
   const quoteCalls = []
   const eventCalls = []
+  const deletedRunIds = []
   const { load } = createLoader()
   const { translate } = load('i18n/translations.ts')
   // The real API module parses the payload; the stub answers with the same
@@ -81,12 +82,20 @@ async function renderRun(options) {
       apiClient: {},
     },
     '@/api/backtest': {
-      fetchBacktestRun: async () => runDetail(options.run ?? {}),
-      fetchBacktestResult: async () => {
-        if (options.result === 'reject') throw new Error(options.resultError ?? 'result failed')
-        return parseBacktestResult(resultPayload({ run: runDetail(options.run ?? {}) }))
+      fetchBacktestRun: async (runId) => {
+        const fromList = (options.runsList ?? []).find((item) => item.runId === runId)
+        return runDetail(fromList ?? options.run ?? {})
       },
-      fetchBacktestRuns: async () => [],
+      fetchBacktestResult: async (runId) => {
+        if (options.result === 'reject') throw new Error(options.resultError ?? 'result failed')
+        const fromList = (options.runsList ?? []).find((item) => item.runId === runId)
+        return parseBacktestResult(resultPayload({ run: runDetail(fromList ?? options.run ?? {}) }))
+      },
+      fetchBacktestRuns: async (params) => {
+        const list = options.runsList ?? []
+        if (params?.batchId) return list.filter((item) => item.batchId === params.batchId)
+        return list
+      },
       fetchBacktestEvents: async (params) => {
         eventCalls.push(params)
         return { items: [], total: 0, limit: 100, nextCursor: null }
@@ -95,7 +104,9 @@ async function renderRun(options) {
         throw new Error('not used')
       },
       cancelBacktest: async () => {},
-      deleteBacktestRun: async () => {},
+      deleteBacktestRun: async (runId) => {
+        deletedRunIds.push(runId)
+      },
     },
     '@/api/quotes': {
       fetchQuotes: async (...args) => {
@@ -169,6 +180,9 @@ async function renderRun(options) {
     env,
     quoteCalls,
     eventCalls,
+    deletedRunIds,
+    flush,
+    act,
     text: () => env.container.textContent ?? '',
     results: () => env.container.querySelector('.bt-results'),
     errors: () => [...env.container.querySelectorAll('.bt-error')].map((n) => n.textContent),
@@ -311,6 +325,94 @@ test('a done run whose result fetch fails shows an error and retry action instea
     assert.match(text, /Result service unavailable/)
     assert.match(text, /Retry/)
     assert.ok(!text.includes('Run cancelled'))
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('after reload without ?run, saved runs stay visible in crumbs picker and in the Runs tab', async () => {
+  const savedRuns = [
+    runDetail({
+      runId: 'b1-1',
+      batchId: 'batch-1',
+      batchOrdinal: 0,
+      symbol: 'SBER',
+      exchange: 'MOEX',
+      netProfitPct: 8.5,
+      tradeCount: 3,
+    }),
+    runDetail({
+      runId: 'b1-2',
+      batchId: 'batch-1',
+      batchOrdinal: 1,
+      symbol: 'GAZP',
+      exchange: 'MOEX',
+      netProfitPct: 3.5,
+      tradeCount: 2,
+    }),
+    runDetail({
+      runId: 'solo-1',
+      batchId: null,
+      strategyName: 'Donchian',
+      symbol: 'BTCUSDT',
+      exchange: 'BYBIT',
+      netProfitPct: -2.0,
+      tradeCount: 1,
+    }),
+  ]
+  const view = await renderRun({
+    settings,
+    url: '/',
+    quotes: 'resolve',
+    runsList: savedRuns,
+  })
+  try {
+    // Crumbs bar must not be hidden with .is-bank when saved runs exist.
+    const crumbs = view.env.container.querySelector('.bt-crumbs')
+    assert.ok(crumbs, 'crumbs bar should exist')
+    assert.ok(!crumbs.classList.contains('is-bank'), 'crumbs bar must stay visible when saved runs exist')
+    const select = view.env.container.querySelector('.bt-crumb-runs')
+    assert.ok(select, 'run picker select should be rendered')
+    assert.equal(select.querySelectorAll('option').length, 3, 'placeholder + 2 run groups')
+
+    // Switch to the Runs tab in StrategyBank.
+    const tabs = [...view.env.container.querySelectorAll('[role="tab"]')]
+    const runsTab = tabs.find((btn) => btn.textContent.includes('Runs'))
+    assert.ok(runsTab, 'Runs tab should be rendered in StrategyBank')
+    await view.act(async () => {
+      runsTab.click()
+    })
+    await view.flush()
+
+    const rows = [...view.env.container.querySelectorAll('.bt-runs-table tbody tr')]
+    assert.equal(rows.length, 2, 'should render one row per batch/run group')
+    assert.match(rows[0].textContent, /Krechetov Waves/)
+    assert.match(rows[0].textContent, /2 sym/)
+    assert.match(rows[0].textContent, /SBER, GAZP/)
+    assert.match(rows[0].textContent, /Σ \+12\.00%/)
+    assert.match(rows[0].textContent, /avg \+6\.00%/)
+    assert.match(rows[0].textContent, /5 trades/)
+    assert.match(rows[1].textContent, /Donchian/)
+    assert.match(rows[1].textContent, /BTCUSDT/)
+
+    // Clicking Delete on a batch row removes every run in that batch.
+    const delBtn = rows[0].querySelector('button[aria-label="Delete run"]')
+    assert.ok(delBtn, 'delete button should exist on finished batch row')
+    await view.act(async () => {
+      delBtn.click()
+    })
+    await view.flush()
+    assert.deepEqual(view.deletedRunIds, ['b1-1', 'b1-2'])
+
+    // Clicking Open on the remaining solo run opens the results dashboard.
+    const remainingOpen = view.env.container.querySelector('.bt-runs-table tbody tr button.bt-name')
+    assert.ok(remainingOpen)
+    await view.act(async () => {
+      remainingOpen.click()
+    })
+    await view.flush()
+    assert.ok(view.results(), 'opening a saved run from Runs tab should render results')
+    assert.match(view.text(), /Donchian/)
   } finally {
     await view.unmount()
   }

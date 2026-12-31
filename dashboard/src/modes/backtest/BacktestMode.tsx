@@ -61,7 +61,7 @@ import {
 import { BacktestProgress } from './BacktestProgress'
 import { BatchResultsDashboard } from './BatchResultsDashboard'
 import { BatchTradeDrill } from './BatchTradeDrill'
-import { groupRunBatches, type BatchSignal } from './batchResult'
+import { groupRunBatches, type BatchSignal, type RunGroup } from './batchResult'
 import { ResultsDashboard } from './ResultsDashboard'
 import { NewStrategyModal } from './NewStrategyModal'
 import { EditStrategyVersionModal } from './EditStrategyVersionModal'
@@ -268,6 +268,9 @@ export function BacktestMode({
   }))
 
   const [runs, setRuns] = useState<BacktestRunSummary[]>([])
+  const [runsLoading, setRunsLoading] = useState(true)
+  const [runsError, setRunsError] = useState<string | null>(null)
+  const [runsRefresh, setRunsRefresh] = useState(0)
   const [batchRuns, setBatchRuns] = useState<BacktestRunSummary[]>([])
   const [activeRun, setActiveRun] = useState<BacktestRun | null>(null)
   const [railOpen, setRailOpen] = useState(() => {
@@ -521,17 +524,25 @@ export function BacktestMode({
 
   useEffect(() => {
     let cancelled = false
-    fetchBacktestRuns(form.strategyId ? { strategyId: form.strategyId, limit: 20 } : { limit: 20 })
+    setRunsLoading(true)
+    fetchBacktestRuns({ limit: 200 })
       .then((list) => {
-        if (!cancelled) setRuns(list)
+        if (cancelled) return
+        setRuns(list)
+        setRunsError(null)
       })
-      .catch(() => {
-        if (!cancelled) setRuns([])
+      .catch((error) => {
+        if (cancelled) return
+        setRuns([])
+        setRunsError(apiErrorMessage(error))
+      })
+      .finally(() => {
+        if (!cancelled) setRunsLoading(false)
       })
     return () => {
       cancelled = true
     }
-  }, [form.strategyId, refreshSignal])
+  }, [refreshSignal, runsRefresh])
 
   useEffect(() => {
     if (!form.strategyId) {
@@ -1007,26 +1018,37 @@ export function BacktestMode({
     }
   }
 
-  const removeRun = async (runId: string) => {
-    if (deletingIdsRef.current.has(runId)) return
-    deletingIdsRef.current.add(runId)
-    setDeletingRunIds((current) => new Set(current).add(runId))
+  const removeRunIds = async (runIds: string[]) => {
+    const targets = [...new Set(runIds)].filter((id) => !deletingIdsRef.current.has(id))
+    if (!targets.length) return
+    for (const id of targets) deletingIdsRef.current.add(id)
+    setDeletingRunIds((current) => {
+      const next = new Set(current)
+      for (const id of targets) next.add(id)
+      return next
+    })
+    const deleted = new Set<string>()
     try {
-      await deleteBacktestRun(runId)
-    } catch (error) {
-      setLaunchError(apiErrorMessage(error))
-      return
+      for (const id of targets) {
+        try {
+          await deleteBacktestRun(id)
+          deleted.add(id)
+        } catch (error) {
+          setLaunchError(apiErrorMessage(error))
+        }
+      }
     } finally {
-      deletingIdsRef.current.delete(runId)
+      for (const id of targets) deletingIdsRef.current.delete(id)
       setDeletingRunIds((current) => {
         const next = new Set(current)
-        next.delete(runId)
+        for (const id of targets) next.delete(id)
         return next
       })
     }
-    setRuns((current) => current.filter((item) => item.runId !== runId))
-    setBatchRuns((current) => current.filter((item) => item.runId !== runId))
-    if (activeRun?.runId === runId) {
+    if (!deleted.size) return
+    setRuns((current) => current.filter((item) => !deleted.has(item.runId)))
+    setBatchRuns((current) => current.filter((item) => !deleted.has(item.runId)))
+    if (activeRun && deleted.has(activeRun.runId)) {
       pollTokenRef.current += 1
       eventsTokenRef.current += 1
       initialEventsRunRef.current = null
@@ -1047,6 +1069,26 @@ export function BacktestMode({
       setFocusTime(null)
       clearRunParam()
     }
+  }
+
+  const removeRun = async (runId: string) => {
+    await removeRunIds([runId])
+  }
+
+  const removeRunGroup = async (group: RunGroup) => {
+    let targetRuns = group.runs
+    if (group.batchId) {
+      try {
+        const fullBatch = await fetchBacktestRuns({ batchId: group.batchId, limit: 200 })
+        if (fullBatch.length) targetRuns = fullBatch
+      } catch {
+        /* удаляем известные прогоны группы */
+      }
+    }
+    const deletable = targetRuns
+      .filter((run) => !runInProgress(run.status))
+      .map((run) => run.runId)
+    await removeRunIds(deletable)
   }
 
   const showBank = !activeRun
@@ -1364,7 +1406,7 @@ export function BacktestMode({
       />
 
       <div className="bt-main">
-        <div className={`bt-crumbs${showBank ? ' is-bank' : ''}`}>
+        <div className={`bt-crumbs${showBank && runGroups.length === 0 ? ' is-bank' : ''}`}>
           <button
             type="button"
             className="bt-rail-toggle"
@@ -1464,6 +1506,13 @@ export function BacktestMode({
               onDelete={(strategy) => void handleDeleteStrategy(strategy)}
               onTogglePublic={(strategy) => void handleTogglePublic(strategy)}
               onRetry={() => setStrategiesVersion((value) => value + 1)}
+              runGroups={runGroups}
+              runsLoading={runsLoading}
+              runsError={runsError}
+              deletingRunIds={deletingRunIds}
+              onOpenRun={(run) => void openRun(run)}
+              onDeleteGroup={(group) => void removeRunGroup(group)}
+              onRetryRuns={() => setRunsRefresh((value) => value + 1)}
             />
           ) : showBatch ? (
             <BatchResultsDashboard

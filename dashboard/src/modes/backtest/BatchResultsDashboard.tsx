@@ -311,6 +311,12 @@ export function BatchResultsDashboard({
           </div>
         </div>
         <div className="glass bt-kpi">
+          <small>{t('bt.batch.totalReturn' as TranslationKey)}</small>
+          <div className={tone(summary.totalReturnPct)}>
+            {formatPercent(summary.totalReturnPct, locale, 2)}
+          </div>
+        </div>
+        <div className="glass bt-kpi">
           <small>{t('bt.batch.avgReturn')}</small>
           <div className={tone(summary.avgReturnPct)}>
             {formatPercent(summary.avgReturnPct, locale, 2)}
