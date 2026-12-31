@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::calendar::{timeframe_secs, Bar, ExchangeCalendar};
 use crate::db::InstrumentSpec;
-use crate::indicators::{IndValue, IndicatorClient, IndicatorSpec};
+use crate::indicator::{IndValue, IndicatorEngine, IndicatorSpec};
 use crate::strategy::{LiveAction, PositionView, StrategyError, StrategyMeta, StrategyVm};
 
 const MAX_WINDOW_BARS: usize = 2_000;
@@ -195,7 +195,7 @@ impl LiveActor {
         htfs: Vec<HtfState>,
         tick_timeout: Duration,
     ) -> Result<Self, StrategyError> {
-        let vm = StrategyVm::new(source, meta, instrument, saved_state, tick_timeout)?;
+        let vm = StrategyVm::new_live(source, meta, instrument, saved_state, tick_timeout)?;
         let base_step_secs = timeframe_secs(&meta.timeframe).unwrap_or(60);
         let last_closed_ts_ms = base_bars.last().map(|b| b.ts_ms).unwrap_or(0);
         Ok(Self {
@@ -218,20 +218,20 @@ impl LiveActor {
 
     /// Processes one incoming 1min tick (forming or closed).
     /// - Intra-bar ticks run purely in RAM (~0.1 ms, zero DB / zero gRPC).
-    /// - Bar-close ticks refresh indicators via `indicator-runtime` gRPC once and emit a state snapshot.
+    /// - Bar-close ticks refresh indicators in-process via `IndicatorEngine` once and emit a state snapshot.
     pub async fn on_tick(
         &mut self,
         tick: &TickBar,
-        ind_client: Option<&IndicatorClient>,
+        ind_engine: Option<&IndicatorEngine>,
         position: Option<PositionView>,
         equity: f64,
     ) -> Result<TickOutcome, StrategyError> {
         // Update HTFs first so any newly closed HTF bar is visible without lookahead.
         for htf in &mut self.htfs {
             if htf.apply_tick(&self.calendar, tick) {
-                if let Some(client) = ind_client {
+                if let Some(engine) = ind_engine {
                     if !htf.specs.is_empty() {
-                        if let Ok(vals) = client.compute_latest(&htf.bars, &htf.specs).await {
+                        if let Ok(vals) = engine.compute_latest(&htf.bars, &htf.specs).await {
                             htf.inds = vals;
                         }
                     }
@@ -266,9 +266,9 @@ impl LiveActor {
         let eval_bar = if bar_closed {
             let finished = self.forming_base.take().unwrap().bar;
             self.push_base_closed(finished);
-            if let Some(client) = ind_client {
+            if let Some(engine) = ind_engine {
                 if !self.base_specs.is_empty() {
-                    if let Ok(vals) = client
+                    if let Ok(vals) = engine
                         .compute_latest(&self.base_bars, &self.base_specs)
                         .await
                     {
@@ -300,7 +300,7 @@ impl LiveActor {
             }
         }
 
-        let actions = self.vm.step(
+        let actions = self.vm.step_live(
             &eval_bar, bar_closed, &htf_refs, &all_inds, position, equity,
         )?;
 

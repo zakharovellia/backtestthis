@@ -1,12 +1,5 @@
-mod calendar;
-mod db;
-mod engine;
-mod indicators;
-mod quotes_parquet;
-mod strategy;
-#[cfg(test)]
-mod tests;
-mod worker;
+pub mod engine;
+pub mod worker;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,8 +9,8 @@ use sqlx::postgres::PgPoolOptions;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::indicators::IndicatorClient;
-use crate::worker::WorkerConfig;
+use crate::backtest::worker::WorkerConfig;
+use crate::indicator::IndicatorEngine;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -33,16 +26,11 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(env_or("RUST_LOG", "info"))
-        .init();
-
+/// Entry point for `runtime backtest` (single-slot async backtest worker; scale via Docker).
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| "DATABASE_URL environment variable is required")?;
     let redis_url = env_or("REDIS_URL", "");
-    let indicator_addr = env_or("INDICATOR_RUNTIME_ADDR", "indicator-runtime:50051");
     let run_timeout = Duration::from_secs(env_u64("RUN_TIMEOUT_SECS", 900));
     let worker_id = env_or(
         "WORKER_ID",
@@ -61,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(redis::Client::open(redis_url)?)
     };
 
-    let ind_client = IndicatorClient::connect_lazy(&indicator_addr)?;
+    let ind_engine = IndicatorEngine::from_env();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let sig_flag = shutdown.clone();
@@ -90,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker::run_loop(
         pool,
         redis_client,
-        ind_client,
+        ind_engine,
         WorkerConfig {
             worker_id,
             run_timeout,

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use kand::{ohlcv, stats, KandError};
 
-use crate::pb::{
+use crate::indicator::pb::{
     float_param, int_param, out_hist, out_line, param_f64, param_source, param_usize, source_param,
     validate_bars, Bars, IndicatorError, IndicatorMeta, ParamValue, Scale, Series,
 };

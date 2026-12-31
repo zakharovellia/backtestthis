@@ -1,10 +1,10 @@
 use tonic::{Request, Response, Status};
 
-use crate::builtin::{compute_builtin, list_builtin};
-use crate::luau::{compute_custom, validate_custom, SandboxLimits};
-use crate::pb::indicator_request::Source;
-use crate::pb::indicator_service_server::IndicatorService;
-use crate::pb::{
+use crate::indicator::builtin::{compute_builtin, list_builtin};
+use crate::indicator::luau::{compute_custom, validate_custom, SandboxLimits};
+use crate::indicator::pb::indicator_request::Source;
+use crate::indicator::pb::indicator_service_server::IndicatorService;
+use crate::indicator::pb::{
     validate_bars, ComputeRequest, ComputeResponse, HealthRequest, HealthResponse, IndicatorError,
     IndicatorResult, ListBuiltinRequest, ListBuiltinResponse, ValidateCustomRequest,
     ValidateCustomResponse,

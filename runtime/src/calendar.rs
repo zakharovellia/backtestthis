@@ -47,16 +47,16 @@ impl Bar {
 }
 
 pub fn normalize_timeframe(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "1min" | "1m" | "1M" | "M1" => Some("1min"),
-        "3min" | "3m" | "M3" => Some("3min"),
-        "5min" | "5m" | "M5" => Some("5min"),
-        "15min" | "15m" | "M15" => Some("15min"),
-        "30min" | "30m" | "M30" => Some("30min"),
-        "1h" | "60min" | "H1" => Some("1h"),
-        "2h" | "H2" => Some("2h"),
-        "4h" | "H4" => Some("4h"),
-        "1D" | "1d" | "D" | "D1" => Some("1D"),
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1m" | "1min" | "m1" => Some("1min"),
+        "3m" | "3min" | "m3" => Some("3min"),
+        "5m" | "5min" | "m5" => Some("5min"),
+        "15m" | "15min" | "m15" => Some("15min"),
+        "30m" | "30min" | "m30" => Some("30min"),
+        "1h" | "60m" | "60min" | "h1" => Some("1h"),
+        "2h" | "120m" | "120min" | "h2" => Some("2h"),
+        "4h" | "240m" | "240min" | "h4" => Some("4h"),
+        "1d" | "d" | "d1" | "day" | "daily" => Some("1D"),
         _ => None,
     }
 }
@@ -184,6 +184,40 @@ impl ExchangeCalendar {
             .collect()
     }
 
+    pub fn annotate_one(&self, bar: &mut Bar, prev_trading_date: Option<&str>) {
+        let local = bar.datetime().with_timezone(&self.timezone);
+        let date = local.date_naive();
+        bar.trading_date = date.format("%Y-%m-%d").to_string();
+        bar.is_session_start = match prev_trading_date {
+            Some(prev) => prev != bar.trading_date,
+            None => true,
+        };
+        bar.is_session_end = false;
+
+        if self.is_24_7 || self.weekly.is_empty() {
+            let day_end = self
+                .local_to_utc((date + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap())
+                .timestamp_millis();
+            bar.in_session = true;
+            bar.seconds_to_session_end = ((day_end - bar.ts_ms) / 1000).max(0);
+            return;
+        }
+
+        let wins: Vec<(i64, i64)> = self
+            .windows_for_date(date)
+            .into_iter()
+            .map(|(s, e)| (s.timestamp_millis(), e.timestamp_millis()))
+            .collect();
+        let matched = wins.iter().any(|&(s, e)| bar.ts_ms >= s && bar.ts_ms < e);
+        if let Some((_, day_last_end)) = wins.last().copied() {
+            bar.in_session = matched;
+            bar.seconds_to_session_end = ((day_last_end - bar.ts_ms) / 1000).max(0);
+        } else {
+            bar.in_session = false;
+            bar.seconds_to_session_end = 0;
+        }
+    }
+
     pub fn annotate_bars(&self, bars: &mut [Bar]) {
         if bars.is_empty() {
             return;
@@ -210,15 +244,9 @@ impl ExchangeCalendar {
                     .map(|(s, e)| (s.timestamp_millis(), e.timestamp_millis()))
                     .collect()
             });
-            let mut matched: Option<(i64, i64)> = None;
-            for &(s, e) in wins.iter() {
-                if bar.ts_ms >= s && bar.ts_ms < e {
-                    matched = Some((s, e));
-                    break;
-                }
-            }
+            let matched = wins.iter().any(|&(s, e)| bar.ts_ms >= s && bar.ts_ms < e);
             if let Some((_, day_last_end)) = wins.last().copied() {
-                bar.in_session = matched.is_some();
+                bar.in_session = matched;
                 bar.seconds_to_session_end = ((day_last_end - bar.ts_ms) / 1000).max(0);
             } else {
                 bar.in_session = false;
@@ -233,42 +261,64 @@ impl ExchangeCalendar {
         }
     }
 
-    /// Aggregates finer bars into `step_secs` candles anchored to session windows
-    /// (so NYSE `:30` stays anchored and MOEX never merges across clearing).
+    /// Returns `(bucket_start_ms, bucket_end_ms)` for a bar timestamp on `step_secs`,
+    /// anchored to exchange session windows (so NYSE `:30` stays anchored and MOEX
+    /// never merges across clearing).
+    pub fn bucket_bounds_ms(&self, bar_ts_ms: i64, step_secs: i64) -> (i64, i64) {
+        let step_ms = step_secs * 1000;
+        if step_secs <= 60 {
+            let start = bar_ts_ms - bar_ts_ms.rem_euclid(60_000);
+            return (start, start + 60_000);
+        }
+        let dt = DateTime::from_timestamp_millis(bar_ts_ms).unwrap_or(DateTime::UNIX_EPOCH);
+        let date = dt.with_timezone(&self.timezone).date_naive();
+        if step_secs >= 86_400 {
+            let wins = self.windows_for_date(date);
+            if let (Some((first_s, _)), Some((_, last_e))) = (wins.first(), wins.last()) {
+                return (first_s.timestamp_millis(), last_e.timestamp_millis());
+            }
+            let s = self
+                .local_to_utc(date.and_hms_opt(0, 0, 0).unwrap())
+                .timestamp_millis();
+            let e = self
+                .local_to_utc((date + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap())
+                .timestamp_millis();
+            return (s, e);
+        }
+        if self.is_24_7 || self.weekly.is_empty() {
+            let start = bar_ts_ms - bar_ts_ms.rem_euclid(step_ms);
+            return (start, start + step_ms);
+        }
+        let wins = self.windows_for_date(date);
+        for (ws, we) in wins {
+            let s_ms = ws.timestamp_millis();
+            let e_ms = we.timestamp_millis();
+            if bar_ts_ms >= s_ms && bar_ts_ms < e_ms {
+                let offset = (bar_ts_ms - s_ms) / step_ms;
+                let b_start = s_ms + offset * step_ms;
+                let b_end = (b_start + step_ms).min(e_ms);
+                return (b_start, b_end);
+            }
+        }
+        let anchor = self
+            .local_to_utc(date.and_hms_opt(0, 0, 0).unwrap())
+            .timestamp_millis();
+        let start = anchor + ((bar_ts_ms - anchor).max(0) / step_ms) * step_ms;
+        (start, start + step_ms)
+    }
+
+    /// Aggregates finer bars into `step_secs` candles using the same `bucket_bounds_ms`
+    /// as live streaming so backtest and live produce identical candles.
     pub fn aggregate_bars(&self, source: &[Bar], step_secs: i64) -> Vec<Bar> {
         if source.is_empty() || step_secs <= 60 {
             return source.to_vec();
         }
-        let step_ms = step_secs * 1000;
         let mut out: Vec<Bar> = Vec::new();
-        let mut cur_key: Option<(String, i64)> = None;
+        let mut current_start: Option<i64> = None;
 
         for bar in source {
-            let bucket_ts = if step_secs >= 86_400 {
-                let d = bar.datetime().with_timezone(&self.timezone).date_naive();
-                self.local_to_utc(d.and_hms_opt(0, 0, 0).unwrap())
-                    .timestamp_millis()
-            } else if self.is_24_7 || self.weekly.is_empty() {
-                bar.ts_ms - bar.ts_ms.rem_euclid(step_ms)
-            } else {
-                let local = bar.datetime().with_timezone(&self.timezone);
-                let wins = self.windows_for_date(local.date_naive());
-                let anchor = wins
-                    .iter()
-                    .find_map(|(s, e)| {
-                        let sm = s.timestamp_millis();
-                        let em = e.timestamp_millis();
-                        (bar.ts_ms >= sm && bar.ts_ms < em).then_some(sm)
-                    })
-                    .unwrap_or_else(|| {
-                        self.local_to_utc(local.date_naive().and_hms_opt(0, 0, 0).unwrap())
-                            .timestamp_millis()
-                    });
-                anchor + ((bar.ts_ms - anchor).max(0) / step_ms) * step_ms
-            };
-
-            let key = (bar.trading_date.clone(), bucket_ts);
-            if cur_key.as_ref() == Some(&key) {
+            let (bucket_ts, _) = self.bucket_bounds_ms(bar.ts_ms, step_secs);
+            if current_start == Some(bucket_ts) {
                 if let Some(last) = out.last_mut() {
                     if bar.high > last.high {
                         last.high = bar.high;
@@ -280,7 +330,7 @@ impl ExchangeCalendar {
                     last.volume += bar.volume;
                 }
             } else {
-                cur_key = Some(key);
+                current_start = Some(bucket_ts);
                 out.push(Bar::new(
                     bucket_ts, bar.open, bar.high, bar.low, bar.close, bar.volume,
                 ));
@@ -292,7 +342,7 @@ impl ExchangeCalendar {
     }
 
     pub fn warmup_lookback(&self, bars_needed: usize, step_secs: i64) -> Duration {
-        let raw_secs = (bars_needed as i64).saturating_mul(step_secs);
+        let raw_secs = (bars_needed.max(1) as i64).saturating_mul(step_secs);
         if self.is_24_7 {
             Duration::seconds(raw_secs) + Duration::days(2)
         } else {

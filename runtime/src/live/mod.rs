@@ -1,12 +1,5 @@
-mod calendar;
-mod coordinator;
-mod db;
-mod engine;
-mod indicators;
-mod quotes_parquet;
-mod strategy;
-#[cfg(test)]
-mod tests;
+pub mod coordinator;
+pub mod engine;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,8 +12,8 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tracing::info;
 
-use crate::coordinator::CoordinatorConfig;
-use crate::indicators::IndicatorClient;
+use crate::indicator::IndicatorEngine;
+use crate::live::coordinator::CoordinatorConfig;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -43,17 +36,12 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(env_or("RUST_LOG", "info"))
-        .init();
-
+/// Entry point for `runtime live` (warm stateful live strategy coordinator + /health HTTP).
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| "DATABASE_URL environment variable is required")?;
     let redis_url =
         std::env::var("REDIS_URL").map_err(|_| "REDIS_URL environment variable is required")?;
-    let indicator_addr = env_or("INDICATOR_RUNTIME_ADDR", "indicator-runtime:50051");
     let health_addr: SocketAddr = env_or("HEALTH_ADDR", "0.0.0.0:8093").parse()?;
     let default_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -70,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let redis_client = redis::Client::open(redis_url)?;
-    let ind_client = IndicatorClient::connect_lazy(&indicator_addr)?;
+    let ind_engine = IndicatorEngine::from_env();
 
     let active_actors = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -79,7 +67,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let commit = option_env!("APP_COMMIT").unwrap_or("").to_string();
     let built_at = option_env!("APP_BUILT_AT").unwrap_or("").to_string();
 
-    // Lightweight /health HTTP server.
     let h_actors = active_actors.clone();
     let health_router = Router::new().route(
         "/health",
@@ -103,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shard_threads,
         node_shard_id,
         node_shard_count,
-        "live-runtime started"
+        "runtime live started"
     );
 
     let http_shutdown = shutdown.clone();
@@ -143,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     coordinator::run_coordinator(
         pool,
         redis_client,
-        ind_client,
+        ind_engine,
         CoordinatorConfig {
             shard_threads,
             node_shard_id,

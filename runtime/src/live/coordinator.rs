@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::calendar::timeframe_secs;
 use crate::db::{self, ActiveRuntime};
-use crate::engine::{shard_of, split_specs_by_tf, ActorKey, HtfState, LiveActor, TickBar};
-use crate::indicators::IndicatorClient;
+use crate::indicator::IndicatorEngine;
+use crate::live::engine::{shard_of, split_specs_by_tf, ActorKey, HtfState, LiveActor, TickBar};
 use crate::strategy::{parse_strategy_meta, LiveAction, PositionView};
 
 pub const TICK_CHANNEL_PREFIX: &str = "live:ticks:";
@@ -94,8 +94,8 @@ struct ActorBootstrap {
     calendar: crate::calendar::ExchangeCalendar,
     saved_state: Option<Value>,
     base_bars: Vec<crate::calendar::Bar>,
-    base_specs: Vec<crate::indicators::IndicatorSpec>,
-    base_inds: Vec<(String, crate::indicators::IndValue)>,
+    base_specs: Vec<crate::indicator::IndicatorSpec>,
+    base_inds: Vec<(String, crate::indicator::IndValue)>,
     htfs: Vec<HtfState>,
 }
 
@@ -104,7 +104,7 @@ type SymbolRouteMap = Arc<RwLock<HashMap<String, Vec<ActorKey>>>>;
 pub async fn run_coordinator(
     pool: PgPool,
     redis_client: redis::Client,
-    ind_client: IndicatorClient,
+    ind_engine: IndicatorEngine,
     cfg: CoordinatorConfig,
     active_actors: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -171,7 +171,7 @@ pub async fn run_coordinator(
         let (tx, rx) = mpsc::unbounded_channel::<ShardCmd>();
         shard_txs.push(tx);
         let s_pool = pool.clone();
-        let s_ind = ind_client.clone();
+        let s_ind = ind_engine.clone();
         let s_sig = sig_tx.clone();
         let s_pers = persist_tx.clone();
         let s_active = active_actors.clone();
@@ -205,7 +205,7 @@ pub async fn run_coordinator(
     reconcile_strategies(
         &pool,
         &redis_client,
-        &ind_client,
+        &ind_engine,
         &cfg,
         &shard_txs,
         &routes,
@@ -235,7 +235,7 @@ pub async fn run_coordinator(
                 reconcile_strategies(
                     &pool,
                     &redis_client,
-                    &ind_client,
+                    &ind_engine,
                     &cfg,
                     &shard_txs,
                     &routes,
@@ -249,7 +249,7 @@ pub async fn run_coordinator(
                 reconcile_strategies(
                     &pool,
                     &redis_client,
-                    &ind_client,
+                    &ind_engine,
                     &cfg,
                     &shard_txs,
                     &routes,
@@ -278,7 +278,7 @@ pub async fn run_coordinator(
 async fn run_shard_loop(
     mut rx: mpsc::UnboundedReceiver<ShardCmd>,
     pool: PgPool,
-    ind_client: IndicatorClient,
+    ind_engine: IndicatorEngine,
     sig_tx: mpsc::UnboundedSender<SignalStreamMessage>,
     persist_tx: mpsc::UnboundedSender<PersistJob>,
     active_actors: Arc<AtomicUsize>,
@@ -342,9 +342,10 @@ async fn run_shard_loop(
                         avg_price: p.avg_price,
                         stop_loss: p.stop_loss,
                         take_profit: p.take_profit,
+                        bars: None,
                     });
 
-                match actor.on_tick(&tick, Some(&ind_client), pos, 0.0).await {
+                match actor.on_tick(&tick, Some(&ind_engine), pos, 0.0).await {
                     Ok(outcome) => {
                         let bar_dt = DateTime::from_timestamp_millis(outcome.bar_ts_ms)
                             .unwrap_or_else(Utc::now);
@@ -475,7 +476,7 @@ async fn run_pubsub_loop(
 async fn reconcile_strategies(
     pool: &PgPool,
     redis_client: &redis::Client,
-    ind_client: &IndicatorClient,
+    ind_engine: &IndicatorEngine,
     cfg: &CoordinatorConfig,
     shards: &[mpsc::UnboundedSender<ShardCmd>],
     routes: &SymbolRouteMap,
@@ -522,7 +523,7 @@ async fn reconcile_strategies(
         if loaded.get(key) == Some(sig) {
             continue;
         }
-        match bootstrap_actor(pool, redis_client, ind_client, &rt, &key.symbol).await {
+        match bootstrap_actor(pool, redis_client, ind_engine, &rt, &key.symbol).await {
             Ok(spec) => {
                 let idx = shard_of(key, shards.len());
                 let _ = shards[idx].send(ShardCmd::Load {
@@ -552,7 +553,7 @@ async fn reconcile_strategies(
 async fn bootstrap_actor(
     pool: &PgPool,
     redis_client: &redis::Client,
-    ind_client: &IndicatorClient,
+    ind_engine: &IndicatorEngine,
     rt: &ActiveRuntime,
     symbol: &str,
 ) -> Result<ActorBootstrap, String> {
@@ -567,10 +568,10 @@ async fn bootstrap_actor(
         .await
         .map_err(|e| format!("load strategy source: {e}"))?;
     let mut meta =
-        parse_strategy_meta(&source, &rt.params).map_err(|e| format!("parse meta: {e}"))?;
+        parse_strategy_meta(&source, None, &rt.params).map_err(|e| format!("parse meta: {e}"))?;
 
     for ind in &mut meta.indicators {
-        if let Some(src) = db::load_custom_indicator_source(pool, &ind.code)
+        if let Some((_ver_hash, src)) = db::load_custom_indicator_source(pool, &ind.code)
             .await
             .map_err(|e| format!("load indicator {}: {e}", ind.code))?
         {
@@ -597,7 +598,7 @@ async fn bootstrap_actor(
     .await?;
 
     let (base_specs, mut htf_specs_map) = split_specs_by_tf(&meta.timeframe, &meta.indicators);
-    let base_inds = ind_client
+    let base_inds = ind_engine
         .compute_latest(&base_bars, &base_specs)
         .await
         .map_err(|e| e.to_string())?;
@@ -618,7 +619,7 @@ async fn bootstrap_actor(
         )
         .await?;
         let specs = htf_specs_map.remove(tf).unwrap_or_default();
-        let inds = ind_client
+        let inds = ind_engine
             .compute_latest(&h_bars, &specs)
             .await
             .map_err(|e| e.to_string())?;

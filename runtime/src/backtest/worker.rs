@@ -10,10 +10,10 @@ use sqlx::PgPool;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::backtest::engine::{run_backtest, BacktestConfig, TfSeries};
 use crate::calendar::{timeframe_secs, Bar, ExchangeCalendar};
 use crate::db::{self, RunJob};
-use crate::engine::{run_backtest, BacktestConfig, TfSeries};
-use crate::indicators::{IndicatorClient, IndicatorSpec};
+use crate::indicator::{IndicatorEngine, IndicatorSpec};
 use crate::strategy::{parse_strategy_meta, StrategyError};
 
 const LEASE_SECS: i64 = 120;
@@ -28,7 +28,7 @@ pub struct WorkerConfig {
 pub async fn run_loop(
     pool: PgPool,
     redis_client: Option<redis::Client>,
-    ind_client: IndicatorClient,
+    ind_engine: IndicatorEngine,
     cfg: WorkerConfig,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -37,7 +37,7 @@ pub async fn run_loop(
     while !shutdown.load(Ordering::Relaxed) {
         match db::claim_pending_run(&pool, &cfg.worker_id, LEASE_SECS).await {
             Ok(Some(job)) => {
-                process_job(&pool, redis_client.as_ref(), &ind_client, &cfg, job).await;
+                process_job(&pool, redis_client.as_ref(), &ind_engine, &cfg, job).await;
             }
             Ok(None) => {
                 wait_for_wake(redis_client.as_ref(), &shutdown).await;
@@ -87,7 +87,7 @@ async fn check_cancelled(redis_client: Option<&redis::Client>, run_id: Uuid) -> 
 async fn process_job(
     pool: &PgPool,
     redis_client: Option<&redis::Client>,
-    ind_client: &IndicatorClient,
+    ind_engine: &IndicatorEngine,
     cfg: &WorkerConfig,
     job: RunJob,
 ) {
@@ -121,7 +121,7 @@ async fn process_job(
         }
     });
 
-    let res = execute_job(pool, ind_client, &job, cfg.run_timeout, cancelled.clone()).await;
+    let res = execute_job(pool, ind_engine, &job, cfg.run_timeout, cancelled.clone()).await;
 
     hb_done.store(true, Ordering::Relaxed);
     hb_task.abort();
@@ -192,7 +192,7 @@ async fn load_tf_bars(
 
 async fn execute_job(
     pool: &PgPool,
-    ind_client: &IndicatorClient,
+    ind_engine: &IndicatorEngine,
     job: &RunJob,
     run_timeout: Duration,
     cancelled: Arc<AtomicBool>,
@@ -256,7 +256,7 @@ async fn execute_job(
     }
 
     let base_specs = by_tf.remove(&meta.timeframe).unwrap_or_default();
-    let base_inds = ind_client
+    let base_inds = ind_engine
         .compute(&base_bars, &base_specs)
         .await
         .map_err(|e| JobError::Failed(e.to_string()))?;
@@ -274,7 +274,7 @@ async fn execute_job(
         let h_from = job.date_from - calendar.warmup_lookback(meta.warmup_bars.max(100), step);
         let h_bars = load_tf_bars(pool, job.symbol_id, &calendar, tf, h_from, job.date_to).await?;
         let specs = by_tf.remove(tf).unwrap_or_default();
-        let h_inds = ind_client
+        let h_inds = ind_engine
             .compute(&h_bars, &specs)
             .await
             .map_err(|e| JobError::Failed(e.to_string()))?;

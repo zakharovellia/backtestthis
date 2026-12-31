@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 
 use crate::calendar::{timeframe_secs, Bar};
 use crate::db::{BacktestOutcome, EventRow, InstrumentSpec, SignalRow};
-use crate::indicators::IndicatorSeries;
+use crate::indicator::{IndValue, IndicatorSeries};
 use crate::strategy::{
-    Action, DrawingItem, IndValue, OrderOpts, PositionView, StrategyError, StrategyMeta, StrategyVm,
+    Action, DrawingItem, OrderOpts, PositionView, StrategyError, StrategyMeta, StrategyVm,
 };
 
 const MAX_LEVERAGE: f64 = 10.0;
@@ -431,7 +431,8 @@ pub fn run_backtest(
     cfg: BacktestConfig,
     cancelled: Arc<AtomicBool>,
 ) -> Result<BacktestOutcome, StrategyError> {
-    let mut vm = StrategyVm::new(source, meta, cfg.instrument.clone(), cfg.timeout, cancelled)?;
+    let mut vm =
+        StrategyVm::new_backtest(source, meta, cfg.instrument.clone(), cfg.timeout, cancelled)?;
 
     let mut book = Book::new(cfg.clone());
     // Collect indicator drawings from both base TF and HTFs.
@@ -645,7 +646,7 @@ pub fn run_backtest(
                 avg_price: p.avg_price,
                 stop_loss: p.stop_loss,
                 take_profit: p.take_profit,
-                bars: p.bars,
+                bars: Some(p.bars),
             })
         } else {
             None

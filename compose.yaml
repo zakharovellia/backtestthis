@@ -145,10 +145,11 @@ services:
       - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes"
     restart: unless-stopped
 
-  # Pure stateless gRPC сервис расчёта индикаторов (встроенные через kand +
-  # песочница Luau). Без БД; доступен только внутри Docker-сети по h2c :50051.
+  # Pure stateless gRPC сервис расчёта индикаторов для Go-бэкенда (графики,
+  # валидация). Запускается из единого образа runtime в режиме `indicator`.
   indicator-runtime:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/indicator-runtime:${TAG:-latest}
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    command: ["indicator"]
     environment:
       GRPC_ADDR: 0.0.0.0:50051
       MAX_MSG_MB: ${INDICATOR_MAX_MSG_MB:-64}
@@ -159,10 +160,12 @@ services:
       - "50051"
     restart: unless-stopped
 
-  # Асинхронный воркер бектестов (1 процесс = 1 прогон, таймаут 15 мин).
+  # Асинхронный воркер бектестов (1 процесс = 1 прогон, таймаут 15 мин;
+  # индикаторы считаются напрямую in-process без gRPC).
   # Масштабируется горизонтально: `docker compose up -d --scale backtest-runtime=N`.
   backtest-runtime:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/backtest-runtime:${TAG:-latest}
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    command: ["backtest"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -170,24 +173,24 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      indicator-runtime:
-        condition: service_started
     environment:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
       REDIS_URL: redis://redis:6379/0
-      INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
       QUOTES_DIR: /var/lib/backtestthis/quotes
       RUN_TIMEOUT_SECS: ${BACKTEST_RUN_TIMEOUT_SECS:-900}
+      LUAU_MEMORY_MB: ${INDICATOR_LUAU_MEMORY_MB:-16}
+      LUAU_TIMEOUT_MS: ${INDICATOR_LUAU_TIMEOUT_MS:-10000}
       RUST_LOG: ${LOG_LEVEL:-info}
     volumes:
       - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes:ro"
     restart: unless-stopped
 
   # Событийный live-воркер: держит тёплые Luau VM и state стратегий в памяти,
-  # принимает мгновенные тики из Redis Pub/Sub (live:ticks:*) и шлёт сигналы
-  # в Redis Stream (backtestthis:live:signals) для Telegram/брокера в backend.
+  # считает индикаторы напрямую in-process, принимает тики из Redis Pub/Sub
+  # (live:ticks:*) и шлёт сигналы в Redis Stream (backtestthis:live:signals).
   live-runtime:
-    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/live-runtime:${TAG:-latest}
+    image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
+    command: ["live"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -195,18 +198,17 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      indicator-runtime:
-        condition: service_started
     environment:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pass}@pgbouncer:6432/postgres?sslmode=disable
       REDIS_URL: redis://redis:6379/0
-      INDICATOR_RUNTIME_ADDR: indicator-runtime:50051
       QUOTES_DIR: /var/lib/backtestthis/quotes
       HEALTH_ADDR: 0.0.0.0:8093
       SHARD_THREADS: ${LIVE_SHARD_THREADS:-2}
       SHARD_ID: ${LIVE_SHARD_ID:-0}
       SHARD_COUNT: ${LIVE_SHARD_COUNT:-1}
       TICK_TIMEOUT_MS: ${LIVE_TICK_TIMEOUT_MS:-200}
+      LUAU_MEMORY_MB: ${INDICATOR_LUAU_MEMORY_MB:-16}
+      LUAU_TIMEOUT_MS: ${INDICATOR_LUAU_TIMEOUT_MS:-10000}
       RUST_LOG: ${LOG_LEVEL:-info}
     expose:
       - "8093"
