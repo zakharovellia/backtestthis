@@ -27,7 +27,6 @@ const TICK_MAX_AGE_SECS: i64 = 120;
 
 #[derive(Clone)]
 pub struct CoordinatorConfig {
-    pub shard_threads: usize,
     pub node_shard_id: usize,
     pub node_shard_count: usize,
     pub tick_timeout: Duration,
@@ -71,7 +70,7 @@ struct PersistJob {
     bar_ts: DateTime<Utc>,
 }
 
-enum ShardCmd {
+enum ActorCmd {
     Load {
         key: ActorKey,
         spec: Box<ActorBootstrap>,
@@ -109,11 +108,10 @@ pub async fn run_coordinator(
     active_actors: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let shard_count = cfg.shard_threads.max(1);
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SignalStreamMessage>();
     let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<PersistJob>();
 
-    // Background Redis Stream signal publisher (never blocks tick threads).
+    // Background Redis Stream signal publisher (never blocks the actor thread).
     let sig_redis = redis_client.clone();
     let sig_pool = pool.clone();
     let sig_task = tokio::spawn(async move {
@@ -164,39 +162,33 @@ pub async fn run_coordinator(
         }
     });
 
-    // Spawn dedicated OS threads for actor shards (each owns !Send Luau VMs with zero locks).
-    let mut shard_txs = Vec::with_capacity(shard_count);
-    let mut shard_handles = Vec::with_capacity(shard_count);
-    for shard_idx in 0..shard_count {
-        let (tx, rx) = mpsc::unbounded_channel::<ShardCmd>();
-        shard_txs.push(tx);
-        let s_pool = pool.clone();
-        let s_ind = ind_engine.clone();
-        let s_sig = sig_tx.clone();
-        let s_pers = persist_tx.clone();
-        let s_active = active_actors.clone();
-        let tick_timeout = cfg.tick_timeout;
+    // Single dedicated OS thread owns this container's !Send Luau VMs (scale horizontally with more containers).
+    let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
+    let a_pool = pool.clone();
+    let a_ind = ind_engine.clone();
+    let a_sig = sig_tx.clone();
+    let a_pers = persist_tx.clone();
+    let a_active = active_actors.clone();
+    let tick_timeout = cfg.tick_timeout;
 
-        let handle = std::thread::Builder::new()
-            .name(format!("live-shard-{shard_idx}"))
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("build shard runtime");
-                rt.block_on(run_shard_loop(
-                    rx,
-                    s_pool,
-                    s_ind,
-                    s_sig,
-                    s_pers,
-                    s_active,
-                    tick_timeout,
-                ));
-            })
-            .expect("spawn shard thread");
-        shard_handles.push(handle);
-    }
+    let actor_handle = std::thread::Builder::new()
+        .name("live-actors".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build actor runtime");
+            rt.block_on(run_actor_loop(
+                actor_rx,
+                a_pool,
+                a_ind,
+                a_sig,
+                a_pers,
+                a_active,
+                tick_timeout,
+            ));
+        })
+        .expect("spawn actor thread");
 
     let routes: SymbolRouteMap = Arc::new(RwLock::new(HashMap::new()));
     let mut loaded_versions: HashMap<ActorKey, String> = HashMap::new();
@@ -207,7 +199,7 @@ pub async fn run_coordinator(
         &redis_client,
         &ind_engine,
         &cfg,
-        &shard_txs,
+        &actor_tx,
         &routes,
         &mut loaded_versions,
     )
@@ -219,10 +211,10 @@ pub async fn run_coordinator(
     // Redis Pub/Sub listener for live:ticks:* and backtestthis:live:control.
     let ps_redis = redis_client.clone();
     let ps_routes = routes.clone();
-    let ps_shards = shard_txs.clone();
+    let ps_actor = actor_tx.clone();
     let ps_shutdown = shutdown.clone();
     let ps_task = tokio::spawn(async move {
-        run_pubsub_loop(ps_redis, ps_routes, ps_shards, reload_tx, ps_shutdown).await;
+        run_pubsub_loop(ps_redis, ps_routes, ps_actor, reload_tx, ps_shutdown).await;
     });
 
     // Periodic reconciliation loop + instant reload on control events.
@@ -237,7 +229,7 @@ pub async fn run_coordinator(
                     &redis_client,
                     &ind_engine,
                     &cfg,
-                    &shard_txs,
+                    &actor_tx,
                     &routes,
                     &mut loaded_versions,
                 )
@@ -251,7 +243,7 @@ pub async fn run_coordinator(
                     &redis_client,
                     &ind_engine,
                     &cfg,
-                    &shard_txs,
+                    &actor_tx,
                     &routes,
                     &mut loaded_versions,
                 )
@@ -261,22 +253,18 @@ pub async fn run_coordinator(
         }
     }
 
-    info!("live-runtime shutting down shards and flushing state snapshots");
+    info!("live-runtime shutting down and flushing state snapshots");
     ps_task.abort();
-    for tx in &shard_txs {
-        let _ = tx.send(ShardCmd::Shutdown);
-    }
-    for h in shard_handles {
-        let _ = h.join();
-    }
+    let _ = actor_tx.send(ActorCmd::Shutdown);
+    let _ = actor_handle.join();
     drop(sig_tx);
     drop(persist_tx);
     let _ = sig_task.await;
     let _ = pers_task.await;
 }
 
-async fn run_shard_loop(
-    mut rx: mpsc::UnboundedReceiver<ShardCmd>,
+async fn run_actor_loop(
+    mut rx: mpsc::UnboundedReceiver<ActorCmd>,
     pool: PgPool,
     ind_engine: IndicatorEngine,
     sig_tx: mpsc::UnboundedSender<SignalStreamMessage>,
@@ -288,7 +276,7 @@ async fn run_shard_loop(
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            ShardCmd::Load { key, spec } => {
+            ActorCmd::Load { key, spec } => {
                 let b = *spec;
                 match LiveActor::new(
                     b.version_hash,
@@ -315,7 +303,7 @@ async fn run_shard_loop(
                     }
                 }
             }
-            ShardCmd::Unload { key } => {
+            ActorCmd::Unload { key } => {
                 if let Some(actor) = actors.remove(&key) {
                     active_actors.fetch_sub(1, Ordering::Relaxed);
                     let (state_data, last_ts) = actor.export_state();
@@ -330,7 +318,7 @@ async fn run_shard_loop(
                     info!(runtime_id = %key.runtime_id, symbol = %key.symbol, "live actor unloaded");
                 }
             }
-            ShardCmd::Tick { key, tick } => {
+            ActorCmd::Tick { key, tick } => {
                 let Some(actor) = actors.get_mut(&key) else {
                     continue;
                 };
@@ -374,7 +362,7 @@ async fn run_shard_loop(
                     }
                 }
             }
-            ShardCmd::Shutdown => {
+            ActorCmd::Shutdown => {
                 for (key, actor) in actors.drain() {
                     active_actors.fetch_sub(1, Ordering::Relaxed);
                     let (state_data, last_ts) = actor.export_state();
@@ -396,7 +384,7 @@ async fn run_shard_loop(
 async fn run_pubsub_loop(
     redis_client: redis::Client,
     routes: SymbolRouteMap,
-    shards: Vec<mpsc::UnboundedSender<ShardCmd>>,
+    actor_tx: mpsc::UnboundedSender<ActorCmd>,
     reload_tx: mpsc::UnboundedSender<()>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -461,8 +449,7 @@ async fn run_pubsub_loop(
                 closed: snap.closed,
             };
             for key in keys {
-                let idx = shard_of(&key, shards.len());
-                let _ = shards[idx].send(ShardCmd::Tick {
+                let _ = actor_tx.send(ActorCmd::Tick {
                     key,
                     tick: tick.clone(),
                 });
@@ -478,7 +465,7 @@ async fn reconcile_strategies(
     redis_client: &redis::Client,
     ind_engine: &IndicatorEngine,
     cfg: &CoordinatorConfig,
-    shards: &[mpsc::UnboundedSender<ShardCmd>],
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
     routes: &SymbolRouteMap,
     loaded: &mut HashMap<ActorKey, String>,
 ) {
@@ -514,8 +501,7 @@ async fn reconcile_strategies(
         .collect();
     for key in to_remove {
         loaded.remove(&key);
-        let idx = shard_of(&key, shards.len());
-        let _ = shards[idx].send(ShardCmd::Unload { key });
+        let _ = actor_tx.send(ActorCmd::Unload { key });
     }
 
     // Load new or updated actors.
@@ -525,8 +511,7 @@ async fn reconcile_strategies(
         }
         match bootstrap_actor(pool, redis_client, ind_engine, &rt, &key.symbol).await {
             Ok(spec) => {
-                let idx = shard_of(key, shards.len());
-                let _ = shards[idx].send(ShardCmd::Load {
+                let _ = actor_tx.send(ActorCmd::Load {
                     key: key.clone(),
                     spec: Box::new(spec),
                 });

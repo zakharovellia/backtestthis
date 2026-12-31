@@ -185,9 +185,10 @@ services:
       - "${QUOTES_HOST_DIR:-/var/lib/backtestthis/quotes}:/var/lib/backtestthis/quotes:ro"
     restart: unless-stopped
 
-  # Событийный live-воркер: держит тёплые Luau VM и state стратегий в памяти,
-  # считает индикаторы напрямую in-process, принимает тики из Redis Pub/Sub
-  # (live:ticks:*) и шлёт сигналы в Redis Stream (backtestthis:live:signals).
+  # Событийный live-воркер: держит тёплые Luau VM и state стратегий в памяти
+  # (1 акторный цикл на контейнер; масштабируется поднятием доп. контейнеров с
+  # SHARD_ID/SHARD_COUNT), считает индикаторы напрямую in-process, принимает тики
+  # из Redis Pub/Sub (live:ticks:*) и шлёт сигналы в Redis Stream (backtestthis:live:signals).
   live-runtime:
     image: ghcr.io/${IMAGE_NAMESPACE:-zakharovellia/backtestthis}/runtime:${TAG:-latest}
     command: ["live"]
@@ -203,7 +204,6 @@ services:
       REDIS_URL: redis://redis:6379/0
       QUOTES_DIR: /var/lib/backtestthis/quotes
       HEALTH_ADDR: 0.0.0.0:8093
-      SHARD_THREADS: ${LIVE_SHARD_THREADS:-2}
       SHARD_ID: ${LIVE_SHARD_ID:-0}
       SHARD_COUNT: ${LIVE_SHARD_COUNT:-1}
       TICK_TIMEOUT_MS: ${LIVE_TICK_TIMEOUT_MS:-200}

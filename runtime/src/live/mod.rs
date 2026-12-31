@@ -43,10 +43,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let redis_url =
         std::env::var("REDIS_URL").map_err(|_| "REDIS_URL environment variable is required")?;
     let health_addr: SocketAddr = env_or("HEALTH_ADDR", "0.0.0.0:8093").parse()?;
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    let shard_threads = env_usize("SHARD_THREADS", default_threads).max(1);
     let node_shard_id = env_usize("SHARD_ID", 0);
     let node_shard_count = env_usize("SHARD_COUNT", 1).max(1);
     let tick_timeout = Duration::from_millis(env_u64("TICK_TIMEOUT_MS", 200));
@@ -87,7 +83,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(health_addr).await?;
     info!(
         %health_addr,
-        shard_threads,
         node_shard_id,
         node_shard_count,
         "runtime live started"
@@ -132,7 +127,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         redis_client,
         ind_engine,
         CoordinatorConfig {
-            shard_threads,
             node_shard_id,
             node_shard_count,
             tick_timeout,
